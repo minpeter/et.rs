@@ -373,6 +373,12 @@ where
     let output_join = output_worker
         .join()
         .map_err(|_| "PTY output worker panicked".to_owned());
+    // Close the last master descriptor before reaping. macOS keeps an exiting
+    // shell in tty close until its unread output drains, so holding the master
+    // here would leave waitpid blocked forever after a setup failure. ConPTY
+    // keeps its existing close order.
+    #[cfg(unix)]
+    drop(pair.master);
     let child_join = child_worker
         .join()
         .map_err(|_| "PTY child worker panicked".to_owned());

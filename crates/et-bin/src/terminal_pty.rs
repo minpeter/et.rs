@@ -230,6 +230,13 @@ where
     diag::pid(child_pid);
     #[cfg(test)]
     diag::mark(3);
+    #[cfg(test)]
+    if let Some(ms) = std::env::var("DIAG_DELAY_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        thread::sleep(Duration::from_millis(ms));
+    }
     drop(pair.slave);
     let mut killer = child.clone_killer();
     let (events_tx, events_rx) = mpsc::channel();

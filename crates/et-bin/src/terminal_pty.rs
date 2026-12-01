@@ -1430,6 +1430,69 @@ mod tests {
         drop(peer);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn setup_failure_after_unread_shell_output_still_reaps_the_shell() {
+        // macOS blocks an exiting session leader in tty close until output it
+        // already wrote drains. Fail setup only after the shell has written to
+        // the PTY so cleanup cannot depend on how fast the shell started.
+        let marker = std::env::temp_dir().join(format!(
+            "et-pty-setup-failure-{}-{:?}",
+            std::process::id(),
+            thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&marker);
+        let mut command = CommandBuilder::new("/bin/sh");
+        command.args([
+            "-c",
+            "printf 'output nobody reads\\r\\n'; : > \"$1\"; exec sleep 600",
+            "sh",
+        ]);
+        command.arg(&marker);
+        let (router, mut peer) = et_net::local::wake_pair().unwrap();
+        write_local_packet(
+            &mut peer,
+            &Packet::new(
+                TerminalPacketType::TerminalInit as u8,
+                TermInit::default().encode_to_vec(),
+            ),
+        )
+        .unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let shell_marker = marker.clone();
+        thread::spawn(move || {
+            let result = run_with_command(
+                router,
+                "xterm",
+                command,
+                Duration::ZERO,
+                RouterFraming::Upstream,
+                None,
+                |_| {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                    while !shell_marker.exists() && std::time::Instant::now() < deadline {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    if shell_marker.exists() {
+                        Err("injected setup failure".into())
+                    } else {
+                        Err("shell never wrote its output".into())
+                    }
+                },
+            );
+            let _ = done_tx.send(result);
+        });
+        let result = done_rx.recv_timeout(Duration::from_secs(15));
+        let _ = std::fs::remove_file(&marker);
+        assert_eq!(
+            result
+                .expect("PTY cleanup reaped the shell despite its unread output")
+                .unwrap_err(),
+            "injected setup failure"
+        );
+        drop(peer);
+    }
+
     #[test]
     fn no_shell_session_follows_the_negotiated_router_framing_to_close() {
         // Upstream and et.rs from 0.0.44 write the raw upstream stream, with

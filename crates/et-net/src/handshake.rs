@@ -343,11 +343,17 @@ mod tests {
         assert_eq!(software_for_log(None), "unknown");
         assert_eq!(software_for_log(Some("")), "unknown");
         assert_eq!(software_for_log(Some("et/7.1.1")), "et/7.1.1");
-        assert_eq!(software_for_log(Some("et/\n\u{1b}[31m\u{7f}é")), "et/??[31m???");
+        assert_eq!(
+            software_for_log(Some("et/\n\u{1b}[31m\u{7f}é")),
+            "et/??[31m???"
+        );
         let exact = "a".repeat(128);
         assert_eq!(software_for_log(Some(&exact)), exact);
         let long = "b".repeat(129);
-        assert_eq!(software_for_log(Some(&long)), format!("{}...", "b".repeat(128)));
+        assert_eq!(
+            software_for_log(Some(&long)),
+            format!("{}...", "b".repeat(128))
+        );
     }
 
     #[test]

@@ -320,11 +320,24 @@ fn unbindable_reverse_tunnel_reports_an_error_and_resets_the_slot() {
     let (stream, response) = server.handshake(ID_A);
     assert_eq!(response.status, Some(ConnectStatus::NewClient as i32));
     let (_, initial) = runtime_support::initialize(stream, &key, payload);
-    assert!(initial.error.is_some());
+    // EternalTerminal #924: upstream aborted the shared etserver here. It
+    // must be a reported, per-session error instead.
+    assert!(
+        initial.error.as_deref().is_some_and(
+            |error| error.ends_with("A forward needs a source or an environment variable")
+        ),
+        "{:?}",
+        initial.error
+    );
     server
         .handle
         .wait_for_state(ID_A, SessionState::Registered, TIMEOUT)
         .unwrap();
+    // The daemon keeps serving: the same client can start a valid session.
+    let (stream, response) = server.handshake(ID_A);
+    assert_eq!(response.status, Some(ConnectStatus::NewClient as i32));
+    let (_, initial) = runtime_support::initialize(stream, &key, default_payload());
+    assert_eq!(initial.error, None);
     server.runtime.shutdown().unwrap();
 }
 

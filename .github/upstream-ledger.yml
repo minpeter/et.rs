@@ -10,12 +10,12 @@
 #   note: short string
 #   et_pr: optional upstream PR number
 #
-# Classified 2026-11-04. #804 passed independent review in et.rs #100.
+# Classified 2026-12-01. #804 passed independent review in et.rs #100.
 # Baseline moved 2026-10-28 from et-v7.0.0 (7656a32) to et-v7.1.0 (0ea859f),
 # and 2026-10-30 to et-v7.1.1 (a8318ca).
 # et-v7.1.1 contains master through c3bd31b. Rows at or before that commit stay
 # as classification history and are outside compare(baseline...master).
-# Rows after c3bd31b are the classified tip through 6c26c3a.
+# Rows after c3bd31b are the classified tip through 93e7f7e (2026-12-01).
 
 baseline_sha: a8318ca4598756ca3c5f4711cce12a65faeff57d
 classified: "2026-10-30"
@@ -982,3 +982,189 @@ commits:
     status: skip
     note: "Merge #919. See a75a978, 4331c2d, 89ce4e2. PROTOCOL_VERSION stays 6."
     et_pr: 919
+  - sha: 3435c3a2ceab8801d3713ed37d11ebc894ab2ea9
+    date: "2026-10-05"
+    kind: docs
+    status: skip
+    note: "#885 README lists Mobile SSH as a third-party Android ET client. Upstream README only. PROTOCOL_VERSION stays 6."
+    et_pr: 885
+  - sha: 81e28e85eafe3b2e1d3d321a76516a78e1e47e3a
+    date: "2026-10-30"
+    kind: product
+    status: backlog
+    note: "#917 PortForwardHandler parks newly accepted forward connections while the peer is disconnected and sends their PORT_FORWARD_DESTINATION_REQUEST only once it is back; a request whose 30 s pending timeout expired meanwhile is dropped, never replayed. et.rs is affected: the forward worker emits the request at accept time; the client holds it in the outbound channel during reconnect and the server bridge writes it into the recovery buffer while disconnected, so after a long outage stale requests still reach the peer, which opens a destination for each (the parked source socket is already closed by UNASSIGNED_FD_TIMEOUT). Needs a peer-connected signal into Forwarder (Unix engine, worker thread and Windows paths) plus held-request expiry. Not ported in the #924/#936 port PR. PROTOCOL_VERSION stays 6."
+    et_pr: 917
+  - sha: 2b1287dd875d6cfc9f2f05a9bb461a4d7b1d88ac
+    date: "2026-10-30"
+    kind: product
+    status: backlog
+    note: "#917 ForwardReplayTest fails if a disconnected forward is replayed. C++ test for 81e28e8; et.rs equivalent lands with that port. PROTOCOL_VERSION stays 6."
+    et_pr: 917
+  - sha: f916c6aee1f339d30a8cb65c0d72802a5621ea30
+    date: "2026-10-30"
+    kind: product
+    status: skip
+    note: "#917 TerminalServer collects forward fds before taking the connection lock (lock order). et.rs has no connection-lock/handlerMutex pair (see a75a978): the forwarding engine never touches the connection. PROTOCOL_VERSION stays 6."
+    et_pr: 917
+  - sha: c61b5343a83f43a0fb116c359943bfdbfaedb6a2
+    date: "2026-10-30"
+    kind: other
+    status: skip
+    note: "#917 ForwardReplayTest waits for the reverse request rather than any server write. C++ test only. PROTOCOL_VERSION stays 6."
+    et_pr: 917
+  - sha: 0e040e7fd392d7e5fe813950bc859b47ca31bbd3
+    date: "2026-11-03"
+    kind: product
+    status: backlog
+    note: "#917 merge of master into the branch. Behavior as 81e28e8 (backlog); the merged master pieces are classified on their own rows. PROTOCOL_VERSION stays 6."
+    et_pr: 917
+  - sha: 2e789e916acd445727846bdc7031d3200ace3c7f
+    date: "2026-11-03"
+    kind: product
+    status: backlog
+    note: "#917 held requests reach the right connection in accept order (one-line fix plus tests). Part of 81e28e8 backlog. PROTOCOL_VERSION stays 6."
+    et_pr: 917
+  - sha: c6269abc26602dd9d4b143365a52da58a9376d07
+    date: "2026-11-03"
+    kind: product
+    status: backlog
+    note: "Merge #917. See 81e28e8 (backlog), f916c6a (skip). PROTOCOL_VERSION stays 6."
+    et_pr: 917
+  - sha: c2a1aebd41b66780446231f7e589b7fb9dd7c075
+    date: "2026-10-30"
+    kind: product
+    status: ported
+    note: "#918 accept: TCP_NODELAY (and SO_LINGER) failing with ECONNRESET/EINVAL/ENOTCONN on a peer that reset before accept() is a dead connection, not a fatal error. et.rs was affected off Linux: accept_ready returned the set_nodelay error and the runtime stopped that listener (macOS EINVAL, FreeBSD ECONNRESET). Ported: runtime_accept::peer_disconnected_sockopt_error drops that one stream and keeps accepting; genuine errors still stop the listener. Tests: runtime_accept classification unit test, runtime_adversarial clients_that_reset_before_accept_do_not_stop_the_listener. et.rs sets no SO_LINGER on accept. PROTOCOL_VERSION stays 6."
+    et_pr: 918
+  - sha: c40290801bd088c4fdd46d4eab0ba5eb1a17bf20
+    date: "2026-10-30"
+    kind: other
+    status: skip
+    note: "#918 C++ test tweak for Codecov. Test only. PROTOCOL_VERSION stays 6."
+    et_pr: 918
+  - sha: 060b18e7c4c8ac2ece6cac383282d7aefb942817
+    date: "2026-11-04"
+    kind: product
+    status: ported
+    note: "Merge #918. See c2a1aeb. PROTOCOL_VERSION stays 6."
+    et_pr: 918
+  - sha: 1d6e0cb0d4b480ae68fdc76eec59a26a9de74bf0
+    date: "2026-11-10"
+    kind: other
+    status: skip
+    note: "#920 C++ -Wall cleanups (ParseConfigFile, tests). Compiler warnings only; rustc/clippy -D warnings is the et.rs equivalent. PROTOCOL_VERSION stays 6."
+    et_pr: 920
+  - sha: 7b082827fded6d3fd850d8fb4bea91c757f4e0eb
+    date: "2026-11-10"
+    kind: product
+    status: skip
+    note: "#921 PipeSocketHandler rejects pipe paths that do not fit in sun_path (ENAMETOOLONG on connect, runtime_error on listen) instead of an unterminated strncpy. et.rs already equivalent: user_socket_ops::path_too_long guards listen_at_path/connect_at_path/listen_unix_as_user/connect_unix_as_user (tests *_rejects_oversized_path), and std/socket2 SockAddr::unix reject over-long paths with an error rather than truncating. PROTOCOL_VERSION stays 6."
+    et_pr: 921
+  - sha: 757cf16e8d40768e87d7d03853d90bf04ac4a8c2
+    date: "2026-11-10"
+    kind: ci
+    status: skip
+    note: "#920 Fedora CI builds with -Wall. CI only. PROTOCOL_VERSION stays 6."
+    et_pr: 920
+  - sha: cecbda8b6f5c92c76f8041a3736c120ac44847f3
+    date: "2026-11-10"
+    kind: other
+    status: skip
+    note: "#922 FdPollerTest raises RLIMIT_NOFILE for the FD_SETSIZE poller test. C++ test only; et.rs polls with poll(2), no FD_SETSIZE limit. PROTOCOL_VERSION stays 6."
+    et_pr: 922
+  - sha: 99b1d01d59543b96f05c0420e4b4fb46388e9fcc
+    date: "2026-11-11"
+    kind: other
+    status: skip
+    note: "#920 replaceAll() uses size_t for find(). C++ helper only; et.rs uses str::replace. PROTOCOL_VERSION stays 6."
+    et_pr: 920
+  - sha: b3bd93c340b9aeb34237f74e20f9481c8273d9ad
+    date: "2026-11-11"
+    kind: other
+    status: skip
+    note: "#922 tests for ScopedNofileLimit. C++ test helper only. PROTOCOL_VERSION stays 6."
+    et_pr: 922
+  - sha: 9b240d4cc8e2cf25bc9cec19ea89b94f6db12460
+    date: "2026-11-12"
+    kind: ci
+    status: skip
+    note: "#920 -Wall for every Linux distro in CI. CI only. PROTOCOL_VERSION stays 6."
+    et_pr: 920
+  - sha: 8360c50470f0d98299d23b4469e31b8536bab4b1
+    date: "2026-11-12"
+    kind: product
+    status: skip
+    note: "Merge #921. See 7b08282. PROTOCOL_VERSION stays 6."
+    et_pr: 921
+  - sha: 1e6ae306647e21cdb1d3f876e54b93af55649fb9
+    date: "2026-11-12"
+    kind: other
+    status: skip
+    note: "Merge #922. See cecbda8, b3bd93c. PROTOCOL_VERSION stays 6."
+    et_pr: 922
+  - sha: d9ba8cbcf8dda8ab6538853752b29c5791fb0c60
+    date: "2026-11-12"
+    kind: other
+    status: skip
+    note: "#920 merge of master into the branch. Content classified on 7b08282, cecbda8, b3bd93c. PROTOCOL_VERSION stays 6."
+    et_pr: 920
+  - sha: 730db79df7de7e63c04539a7ec5b39ceed34fd56
+    date: "2026-11-12"
+    kind: other
+    status: skip
+    note: "Merge #920. See 1d6e0cb, 757cf16, 99b1d01, 9b240d4. PROTOCOL_VERSION stays 6."
+    et_pr: 920
+  - sha: bba566ba8d526cfa0970ed568f99950f68f6bd3a
+    date: "2026-11-17"
+    kind: security
+    status: ported
+    note: "#924 five private reports. (1) Reverse tunnel with neither source nor env var hit STFATAL and aborted etserver: et.rs already rejected it per session (Endpoint::parse error in INITIAL_RESPONSE, mkdtemp/chown failures are io errors); now rejected by name with upstream's message before anything is created, and runtime_adversarial pins the error plus a following valid session. (2) Reverse-tunnel socket path chmod after listen(): et.rs bound with UnixListener::bind (bind+listen) then chmod 0600, leaving a window; ported: socket2 bind, chmod 0600 (owner-only; upstream 0700), then listen, path removed on failure (socket_path_is_owner_only_before_listen, failed_pre_listen_step_removes_the_bound_path). (3) Supplementary groups dropped on privilege drop: et.rs helper kept only the primary gid; ported: parent resolves getpwuid/getgrouplist (60 s cache per uid/gid, lookup outside the lock, capped at NGROUPS_MAX), passes the list to the re-exec helper, which setgroups to it and verifies the result; unknown user or Darwin keeps the primary group only. (4) Blocking Unix connect could hang forever on a full backlog: et.rs inline connects (non-root etserver, client destinations, ssh-agent recorder) were blocking; ported: non-blocking connect, EAGAIN retry, one 3 s deadline (connect_to_a_full_backlog_gives_up_at_the_deadline, connect_retries_a_full_backlog_until_the_listener_accepts). (5) Failed reconnect dropped a half-read packet and packets buffered while the writer was detached: et.rs not affected (recovery runs on a candidate connection; the live reader/writer are never detached and output during recovery is held and flushed to the old connection on failure); pinned by runtime_recovery_test failed_reconnect_keeps_a_half_read_packet_and_output_sent_meanwhile. PROTOCOL_VERSION stays 6."
+    et_pr: 924
+  - sha: fa6611743ed13b6f6b71ee994387c27c4e3f2d47
+    date: "2026-11-23"
+    kind: product
+    status: skip
+    note: "#933 TcpSocketHandler::connectErrorMessage gives OpenSSH wording (No route to host, Network is unreachable, Operation timed out, Connection refused) for Remote-SSH, including on Windows. et.rs already equivalent: et-bin error.rs write_connect_reason maps those io::ErrorKinds (and WSAEHOSTDOWN 10064) to the same phrases. PROTOCOL_VERSION stays 6."
+    et_pr: 933
+  - sha: 65da392de0edde023f645dc2f21407237df32144
+    date: "2026-11-23"
+    kind: ci
+    status: skip
+    note: "#933 vcpkg libunwind pinned to its release archive. C++ build/CI only. PROTOCOL_VERSION stays 6."
+    et_pr: 933
+  - sha: 60bbd410dcafe6729030676e6a8c484b8bcbcb63
+    date: "2026-11-23"
+    kind: product
+    status: skip
+    note: "Merge #933. See fa66117, 65da392. PROTOCOL_VERSION stays 6."
+    et_pr: 933
+  - sha: 33174360e181aa32e9e666f8dbf491aad150c54a
+    date: "2026-11-24"
+    kind: product
+    status: backlog
+    note: "#934 Linux: etterminal (in the SSH login session) opens forwarded Unix destination sockets and passes the connected fd to etserver over the local router (TerminalPacketType TERMINAL_SOCKET_CONNECT = 13, TerminalUserInfo.supports_socket_connect = 9), so the listener sees the login session's credentials. et.rs etserver still connects through its privilege-dropped helper. Local router only, wire-compatible either way: et.rs never sets field 9, so an upstream etserver keeps connecting itself, and et.rs ignores the unknown field from an upstream etterminal. Tags 9/13 are not used by et.rs. Feature not ported yet. PROTOCOL_VERSION stays 6."
+    et_pr: 934
+  - sha: 4f7b7867844814dbdffa667b06901b2ae320fcaf
+    date: "2026-11-30"
+    kind: protocol
+    status: ported
+    note: "#936 optional ConnectRequest.clientSoftware = 5 and ConnectResponse.serverSoftware = 7, logged bounded/printable ('unknown' when absent). Ported: ET.proto fields; et.rs sends et.rs/<version> in the challenge request and every ConnectResponse; the legacy request shape is unchanged; etserver logs clientSoftware with the client id and on protocol mismatch; clients log serverSoftware (kept from the challenge) at verbose 1. Local logs only, no telemetry. fixtures/wire.json gains three upstream-C++-encoded vectors; the same bytes parse under the pre-#936 C++ schema. PROTOCOL_VERSION stays 6."
+    et_pr: 936
+  - sha: b7eaa5a55233eccf2810cbe28609ba2199d0e385
+    date: "2026-11-30"
+    kind: protocol
+    status: ported
+    note: "Merge #936. See 4f7b786. PROTOCOL_VERSION stays 6."
+    et_pr: 936
+  - sha: b29332cb17c17cd4a2edbdedf61973ac479e8318
+    date: "2026-11-30"
+    kind: product
+    status: backlog
+    note: "Merge #934. See 3317436 (backlog). PROTOCOL_VERSION stays 6."
+    et_pr: 934
+  - sha: 93e7f7e53b64e69f8ddb2abd69a3009bfa2ef4da
+    date: "2026-11-30"
+    kind: docs
+    status: skip
+    note: "Merge #885. See 3435c3a. PROTOCOL_VERSION stays 6."
+    et_pr: 885

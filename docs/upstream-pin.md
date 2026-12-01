@@ -20,11 +20,11 @@ Recorded 2026-08-21 from GitHub (`gh` / REST). Ledger classified 2026-10-14.
 | Baseline / latest release tag | [`et-v7.1.1`](https://github.com/MisterTea/EternalTerminal/releases/tag/et-v7.1.1) (moved from `et-v7.1.0` on 2026-10-30, from `et-v7.0.0` on 2026-10-28) |
 | Baseline / release commit | [`a8318ca4598756ca3c5f4711cce12a65faeff57d`](https://github.com/MisterTea/EternalTerminal/commit/a8318ca4598756ca3c5f4711cce12a65faeff57d) |
 | Default branch | `master` |
-| Pin tip (last classified) | [`6c26c3a`](https://github.com/MisterTea/EternalTerminal/commit/6c26c3aa092e2e8888c356dbaf8c76c8945ebe0b) (merge of #919, port-forward fd snapshot lock ordering and portability CI, reviewed 2026-11-04) |
+| Pin tip (last classified) | [`93e7f7e`](https://github.com/MisterTea/EternalTerminal/commit/93e7f7e53b64e69f8ddb2abd69a3009bfa2ef4da) (merge of #885 docs, after #924 security fixes and #936 peer software identifiers, reviewed 2026-12-01) |
 | et.rs wire version | **protocol v6** (`PROTOCOL_VERSION = 6` in `crates/et-core/src/lib.rs`, README) |
 | ET wire version at this pin | still **protocol v6** (`PROTOCOL_VERSION = 6` in `src/base/Headers.hpp` on both `et-v7.1.1` and `master`) |
 
-The `et-v7.1.1` baseline contains `master` through `c3bd31b`. The reviewed tip is 9 commits later (`#914`, `#916`, `#919`); those commits are classified below. The ledger keeps all commits classified between `et-v7.0.0` and `c3bd31b` as history; unclassified commits after the baseline would be drift. The product-parity ports below passed combined Linux verification: 824 tests passed, none failed, and two existing tests were ignored. Formatting, workspace clippy, Windows GNU/macOS ARM binary cross-checks, and release/AUR packaging checks passed. Real OpenSSH mux clients exercised the Rust master; no live C++ peer, native Windows/macOS runtime, or actual VS Code sleep cycle was tested in this port. `ported` covers the behavior described in each row, including its explicit limitations, not unrestricted product parity. Protocol remains v6.
+The `et-v7.1.1` baseline contains `master` through `c3bd31b`. The reviewed tip is 40 commits later (`#914` through `#936`); those commits are classified below. The ledger keeps all commits classified between `et-v7.0.0` and `c3bd31b` as history; unclassified commits after the baseline would be drift. The product-parity ports below passed combined Linux verification: 824 tests passed, none failed, and two existing tests were ignored. Formatting, workspace clippy, Windows GNU/macOS ARM binary cross-checks, and release/AUR packaging checks passed. Real OpenSSH mux clients exercised the Rust master; no live C++ peer, native Windows/macOS runtime, or actual VS Code sleep cycle was tested in this port. `ported` covers the behavior described in each row, including its explicit limitations, not unrestricted product parity. Protocol remains v6.
 
 ## Ledger (classified 2026-10-12)
 
@@ -1516,3 +1516,140 @@ mutual queue saturation.
 `4331c2d` and `89ce4e2` are C++ link and portability-CI fixes only.
 
 No `.tegami` entry: nothing user-visible changed.
+
+## Ledger (classified 2026-12-01)
+
+Thirty-one commits after [`6c26c3a`](https://github.com/MisterTea/EternalTerminal/commit/6c26c3aa092e2e8888c356dbaf8c76c8945ebe0b).
+`et-v7.1.1` is still the latest release; no GHSA is published.
+`PROTOCOL_VERSION` stays **6** on `et-v7.1.1` and `master` (#891, protocol 7,
+is still a draft). #936 adds two optional handshake fields without a version
+bump; #924 fixes five privately reported issues.
+
+| sha | date | kind | status | note |
+| --- | --- | --- | --- | --- |
+| [`3435c3a`](https://github.com/MisterTea/EternalTerminal/commit/3435c3a2ceab8801d3713ed37d11ebc894ab2ea9) | 2026-10-05 | docs | skip | #885 README: Mobile SSH Android client |
+| [`81e28e8`](https://github.com/MisterTea/EternalTerminal/commit/81e28e85eafe3b2e1d3d321a76516a78e1e47e3a) | 2026-10-30 | product | backlog | #917 hold forward destination requests while disconnected; see below |
+| [`2b1287d`](https://github.com/MisterTea/EternalTerminal/commit/2b1287dd875d6cfc9f2f05a9bb461a4d7b1d88ac) | 2026-10-30 | product | backlog | #917 replay test |
+| [`f916c6a`](https://github.com/MisterTea/EternalTerminal/commit/f916c6aee1f339d30a8cb65c0d72802a5621ea30) | 2026-10-30 | product | skip | #917 collect forward fds before the connection lock |
+| [`c61b534`](https://github.com/MisterTea/EternalTerminal/commit/c61b5343a83f43a0fb116c359943bfdbfaedb6a2) | 2026-10-30 | other | skip | #917 test wait fix |
+| [`0e040e7`](https://github.com/MisterTea/EternalTerminal/commit/0e040e7fd392d7e5fe813950bc859b47ca31bbd3) | 2026-11-03 | product | backlog | #917 merge master into branch |
+| [`2e789e9`](https://github.com/MisterTea/EternalTerminal/commit/2e789e916acd445727846bdc7031d3200ace3c7f) | 2026-11-03 | product | backlog | #917 held requests keep accept order |
+| [`c6269ab`](https://github.com/MisterTea/EternalTerminal/commit/c6269abc26602dd9d4b143365a52da58a9376d07) | 2026-11-03 | product | backlog | Merge #917 |
+| [`c2a1aeb`](https://github.com/MisterTea/EternalTerminal/commit/c2a1aebd41b66780446231f7e589b7fb9dd7c075) | 2026-10-30 | product | ported | #918 survive TCP_NODELAY failing on a reset peer; see below |
+| [`c402908`](https://github.com/MisterTea/EternalTerminal/commit/c40290801bd088c4fdd46d4eab0ba5eb1a17bf20) | 2026-10-30 | other | skip | #918 test cleanup |
+| [`060b18e`](https://github.com/MisterTea/EternalTerminal/commit/060b18e7c4c8ac2ece6cac383282d7aefb942817) | 2026-11-04 | product | ported | Merge #918 |
+| [`1d6e0cb`](https://github.com/MisterTea/EternalTerminal/commit/1d6e0cb0d4b480ae68fdc76eec59a26a9de74bf0) | 2026-11-10 | other | skip | #920 -Wall cleanups |
+| [`7b08282`](https://github.com/MisterTea/EternalTerminal/commit/7b082827fded6d3fd850d8fb4bea91c757f4e0eb) | 2026-11-10 | product | skip | #921 reject pipe paths longer than sun_path |
+| [`757cf16`](https://github.com/MisterTea/EternalTerminal/commit/757cf16e8d40768e87d7d03853d90bf04ac4a8c2) | 2026-11-10 | ci | skip | #920 Fedora CI -Wall |
+| [`cecbda8`](https://github.com/MisterTea/EternalTerminal/commit/cecbda8b6f5c92c76f8041a3736c120ac44847f3) | 2026-11-10 | other | skip | #922 FD_SETSIZE poller test nofile limit |
+| [`99b1d01`](https://github.com/MisterTea/EternalTerminal/commit/99b1d01d59543b96f05c0420e4b4fb46388e9fcc) | 2026-11-11 | other | skip | #920 replaceAll size_t |
+| [`b3bd93c`](https://github.com/MisterTea/EternalTerminal/commit/b3bd93c340b9aeb34237f74e20f9481c8273d9ad) | 2026-11-11 | other | skip | #922 ScopedNofileLimit tests |
+| [`9b240d4`](https://github.com/MisterTea/EternalTerminal/commit/9b240d4cc8e2cf25bc9cec19ea89b94f6db12460) | 2026-11-12 | ci | skip | #920 -Wall on every Linux distro CI |
+| [`8360c50`](https://github.com/MisterTea/EternalTerminal/commit/8360c50470f0d98299d23b4469e31b8536bab4b1) | 2026-11-12 | product | skip | Merge #921 |
+| [`1e6ae30`](https://github.com/MisterTea/EternalTerminal/commit/1e6ae306647e21cdb1d3f876e54b93af55649fb9) | 2026-11-12 | other | skip | Merge #922 |
+| [`d9ba8cb`](https://github.com/MisterTea/EternalTerminal/commit/d9ba8cbcf8dda8ab6538853752b29c5791fb0c60) | 2026-11-12 | other | skip | #920 merge master into branch |
+| [`730db79`](https://github.com/MisterTea/EternalTerminal/commit/730db79df7de7e63c04539a7ec5b39ceed34fd56) | 2026-11-12 | other | skip | Merge #920 |
+| [`bba566b`](https://github.com/MisterTea/EternalTerminal/commit/bba566ba8d526cfa0970ed568f99950f68f6bd3a) | 2026-11-17 | security | ported | #924 five private reports; see below |
+| [`fa66117`](https://github.com/MisterTea/EternalTerminal/commit/fa6611743ed13b6f6b71ee994387c27c4e3f2d47) | 2026-11-23 | product | skip | #933 OpenSSH wording for TCP connect errors |
+| [`65da392`](https://github.com/MisterTea/EternalTerminal/commit/65da392de0edde023f645dc2f21407237df32144) | 2026-11-23 | ci | skip | #933 vcpkg libunwind pin |
+| [`60bbd41`](https://github.com/MisterTea/EternalTerminal/commit/60bbd410dcafe6729030676e6a8c484b8bcbcb63) | 2026-11-23 | product | skip | Merge #933 |
+| [`3317436`](https://github.com/MisterTea/EternalTerminal/commit/33174360e181aa32e9e666f8dbf491aad150c54a) | 2026-11-24 | product | backlog | #934 open forwarded Unix sockets from the login session; see below |
+| [`4f7b786`](https://github.com/MisterTea/EternalTerminal/commit/4f7b7867844814dbdffa667b06901b2ae320fcaf) | 2026-11-30 | protocol | ported | #936 peer software identifiers; see below |
+| [`b7eaa5a`](https://github.com/MisterTea/EternalTerminal/commit/b7eaa5a55233eccf2810cbe28609ba2199d0e385) | 2026-11-30 | protocol | ported | Merge #936 |
+| [`b29332c`](https://github.com/MisterTea/EternalTerminal/commit/b29332cb17c17cd4a2edbdedf61973ac479e8318) | 2026-11-30 | product | backlog | Merge #934 |
+| [`93e7f7e`](https://github.com/MisterTea/EternalTerminal/commit/93e7f7e53b64e69f8ddb2abd69a3009bfa2ef4da) | 2026-11-30 | docs | skip | Merge #885 |
+
+### #924: five privately reported issues
+
+1. **Reverse tunnel with no source and no environment variable** reached
+   `STFATAL` in `PortForwardHandler::createSource()` and aborted the shared
+   etserver. et.rs already rejected it per session (`Endpoint::parse` failed
+   and `INITIAL_RESPONSE` carried the error; temporary-directory failures were
+   `io::Error`s). It now rejects it by name, with upstream's message
+   (`A forward needs a source or an environment variable`), before creating
+   anything. `runtime_adversarial::unbindable_reverse_tunnel_reports_an_error_and_resets_the_slot`
+   checks the message and that the same client then starts a valid session.
+2. **Reverse-tunnel socket path permissions.** Upstream `fchmod`ed the socket
+   after `listen()`, which on Linux leaves the path with umask permissions.
+   et.rs used `UnixListener::bind` (bind and listen together) and then
+   `chmod 0600`, leaving a window in which the path was connectable. Now
+   `PendingUnixListener` binds with `socket2`, `chmod`s the path to `0600`
+   (owner-only; upstream uses `0700`, execute means nothing on a socket), and
+   only then listens; any failure removes the path. Tests:
+   `socket_path_is_owner_only_before_listen` (mode is `0600` and a connect is
+   refused before `listen()`), `failed_pre_listen_step_removes_the_bound_path`.
+3. **Supplementary groups on privilege drop.** Since #784 the helper kept only
+   the primary group, so a socket reachable only through a group
+   (`docker.sock` via `docker`) failed with `EACCES`. et.rs had the same
+   behavior. Now the parent resolves the user's groups (`getpwuid_r` +
+   `getgrouplist` through `nix`, primary group first, deduplicated, capped at
+   `NGROUPS_MAX`), caches them per uid/gid for 60 s with the lookup outside
+   the cache lock, and passes them to the re-exec'd helper, which
+   `setgroups` to exactly that list and verifies the result. If the user cannot
+   be looked up, or on Darwin, only the primary group is kept, as before.
+4. **Unix connect without a deadline.** A blocking `connect()` to a listener
+   with a full backlog that never accepts blocks forever on Linux. In et.rs the
+   privileged path already ran in a helper with a 5 s deadline, but inline
+   connects (non-root etserver, client-side destinations, the ssh-agent
+   session-bind recorder) were blocking. `connect_at_path` now connects
+   non-blocking, retries `EAGAIN`, and bounds everything, including an
+   `EINPROGRESS` wait, by one 3 s deadline. Tests:
+   `connect_to_a_full_backlog_gives_up_at_the_deadline`,
+   `connect_retries_a_full_backlog_until_the_listener_accepts`.
+5. **Failed reconnect.** Upstream `recoverClient()` detached the reader and
+   writer, then on failure restored them with `revive()`, which dropped a
+   half-read client packet and packets buffered meanwhile. et.rs is not
+   affected: recovery runs on a separate candidate connection, the live
+   reader and writer are never detached, and terminal output produced during
+   recovery is held and flushed to the old connection when recovery fails.
+   `runtime_recovery_test::failed_reconnect_keeps_a_half_read_packet_and_output_sent_meanwhile`
+   pins it: half a client packet reaches etserver, a legacy reconnect that
+   knows only the client id gets `RETURNING_CLIENT` and fails while the
+   terminal writes output, then that output decrypts on the old connection
+   and the rest of the half packet completes the frame there.
+
+### #936: peer software identifiers
+
+`ConnectRequest.clientSoftware = 5` and `ConnectResponse.serverSoftware = 7`
+are optional strings. et.rs sends `et.rs/<version>` in the authenticated
+(challenge) request and in every `ConnectResponse`; the legacy request shape
+used by protocol-6 peers is unchanged. etserver logs `clientSoftware` next to
+the client id and on a protocol mismatch; the client logs `serverSoftware`
+(kept from the challenge response if the final one omits it) at verbose level
+1. Peer values are logged bounded to 128 bytes with every non-printable byte
+replaced by `?`, and `unknown` when absent, as upstream `softwareForLog`. They
+are only logged locally; nothing is sent anywhere else. `fixtures/wire.json`
+gains `proto_connectrequest_clientsoftware`,
+`proto_connectresponse_challenge_serversoftware` and
+`proto_connectresponse_newclient_serversoftware`, encoded by the upstream C++
+`ET.pb.cc`; the generator also parsed those bytes with the pre-#936 C++ schema
+(unknown fields, every known field intact).
+
+### #918, #921, #933
+
+- **#918** (ported): `accept_ready` returned a failing `set_nodelay` as a
+  listener error, and the runtime stops a listener on error. Linux never fails
+  there, but macOS returns `EINVAL` and FreeBSD `ECONNRESET` for a peer that
+  reset before `accept()`. Now `ECONNRESET`/`EINVAL`/`ENOTCONN` drop that
+  stream with an info log and accepting continues.
+- **#921** (skip): et.rs already rejects over-long Unix paths
+  (`path_too_long`, and `SockAddr::unix`/std return errors rather than
+  truncating).
+- **#933** (skip): `et-bin/src/error.rs` already gives the OpenSSH phrases.
+
+### Backlog
+
+- **#917** (`81e28e8`, `2b1287d`, `0e040e7`, `2e789e9`, `c6269ab`): et.rs is
+  affected. The forward worker emits `PORT_FORWARD_DESTINATION_REQUEST` at
+  accept time; while the peer is away the client keeps it in the outbound
+  channel and the server bridge writes it into the recovery buffer, so after
+  an outage longer than the 30 s pending timeout the peer still opens a
+  destination for every stale request. Porting needs a peer-connected signal
+  into `Forwarder` (Unix engine, worker thread and Windows paths) and
+  expiry of held requests.
+- **#934** (`3317436`, `b29332c`): etterminal opening forwarded Unix sockets
+  from the login session and passing the fd to etserver
+  (`TERMINAL_SOCKET_CONNECT = 13`, `TerminalUserInfo.supports_socket_connect = 9`).
+  Local router only and compatible either way: et.rs never sets field 9, so an
+  upstream etserver keeps connecting itself, and et.rs ignores the field from
+  an upstream etterminal. et.rs does not use either tag.

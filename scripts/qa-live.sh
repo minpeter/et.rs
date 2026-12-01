@@ -15,7 +15,7 @@
 #   QA_KEEP=1     keep the scratch directory (instances are still stopped)
 #
 # Needs: Linux, passwordless sudo (root etserver, ss -K, other-user checks),
-# /usr/sbin/sshd, ssh, ssh-keygen, ssh-agent, python3, curl, ss.
+# /usr/sbin/sshd, ssh, ssh-keygen, ssh-agent, python3, curl, ss, timeout.
 # Every instance it starts lives on fresh 127.0.0.1 ports and in its own
 # directories; it never touches a system etserver, ~/.ssh or ~/.et.
 set -uo pipefail
@@ -33,7 +33,7 @@ doctor() {
   [ "$(uname -s)" = Linux ] || { echo "doctor: Linux only"; ok=1; }
   sudo -n true 2>/dev/null || { echo "doctor: passwordless sudo is required"; ok=1; }
   [ -x /usr/sbin/sshd ] || { echo "doctor: /usr/sbin/sshd missing"; ok=1; }
-  for tool in ssh ssh-keygen ssh-agent ssh-add python3 curl ss cargo; do
+  for tool in ssh ssh-keygen ssh-agent ssh-add python3 curl ss timeout cargo; do
     need "$tool" || { echo "doctor: $tool missing"; ok=1; }
   done
   need gh || [ -n "${QA_OLD_ET:-}" ] || echo "doctor: warning: no gh and no QA_OLD_ET, cross-version checks will be SKIP"
@@ -386,7 +386,7 @@ if selected N1b || selected N1c || selected N1e; then
       PIDS+=($!); client=$!
       body=; wait_for 20 listening "$LP" && body=$(curl -s -m 10 "http://127.0.0.1:$LP/")
       out=$(timeout 30 "$W/old/et" -F "$W/sshd/ssh_config" --port "$EP" --serverfifo "$RUN/router.sock" --logdir "$W/logs" -T --command 'echo N1E-OK' qa 2>&1 < /dev/null; echo "rc=$?")
-      if [[ "$body" == dest-conn-* && "$out" == *N1E-OK* ]]; then
+      if [[ "$body" == dest-conn-* && "$out" == *N1E-OK* && "$out" == *"rc=0" ]]; then
         record N1e PASS "old client ($(cat "$EVID/old-version.txt")) + new etserver/etterminal: command and -L ($body)"
       else record N1e FAIL "old client against new etserver: body=${body:-none} out=${out:-none}"; fi
       kill "$client" 2>/dev/null

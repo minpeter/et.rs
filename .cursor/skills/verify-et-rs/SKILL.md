@@ -60,7 +60,7 @@ Run it in the background with a log for long sessions:
 N2b alone waits 33 s).
 
 Requirements: Linux, passwordless `sudo`, `/usr/sbin/sshd`, `ssh`,
-`ssh-keygen`, `ssh-agent`, `python3`, `curl`, `ss`, `cargo`; `gh` (or
+`ssh-keygen`, `ssh-agent`, `python3`, `curl`, `ss`, `timeout`, `cargo`; `gh` (or
 `QA_OLD_ET`) for cross-version rows; a supplementary group for S8.
 For step 5: `protoc`, `g++`, `pkg-config` and `libprotobuf-dev`.
 

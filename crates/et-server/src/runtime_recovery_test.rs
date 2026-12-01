@@ -673,3 +673,164 @@ fn ended_terminal_keeps_the_transport_open_until_the_client_reads_its_last_outpu
     drop(client);
     runtime.shutdown().unwrap();
 }
+
+/// EternalTerminal #924 (reconnect half): upstream's failed `recoverClient`
+/// restored the old socket with `revive()`, dropping a half-read client packet
+/// (the next read started mid-frame) and any packet the server buffered while
+/// the writer was detached. et.rs never detaches the live transport for a
+/// recovery candidate; this pins that a failed legacy reconnect, which needs
+/// only the client id, leaves both directions of the old connection intact.
+#[test]
+fn failed_reconnect_keeps_a_half_read_packet_and_output_sent_meanwhile() {
+    use std::io::Write;
+
+    // Given: an active legacy session whose client bytes pass through a relay
+    // the test controls, so a packet can stop half way.
+    let directory = TestDirectory::new();
+    let router_path = select_router_path_for(
+        rustix::process::getuid().as_raw(),
+        Some(&directory.socket()),
+        None,
+        None,
+    )
+    .unwrap();
+    let mut runtime = Runtime::start(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, router_path).unwrap();
+    let address = runtime.tcp_addresses()[0];
+    let mut terminal = register(&directory.socket(), &runtime.handle());
+    terminal.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let (mut upstream, response) = handshake(address);
+    assert_eq!(response.status, Some(ConnectStatus::NewClient as i32));
+    let relay = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let client_side = TcpStream::connect(relay.local_addr().unwrap()).unwrap();
+    let (mut relay_side, _) = relay.accept().unwrap();
+    {
+        let mut from_server = upstream.try_clone().unwrap();
+        from_server.set_read_timeout(None).unwrap();
+        let mut to_client = relay_side.try_clone().unwrap();
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut from_server, &mut to_client);
+        });
+    }
+    // Everything the client has written so far, as raw wire bytes.
+    let take_written = |relay_side: &mut TcpStream| {
+        relay_side
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let mut wire = Vec::new();
+        let mut buffer = [0u8; 4096];
+        loop {
+            match relay_side.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => wire.extend_from_slice(&buffer[..read]),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    break
+                }
+                Err(error) => panic!("relay read failed: {error}"),
+            }
+        }
+        assert!(!wire.is_empty(), "client wrote nothing");
+        wire
+    };
+    let mut client = Connection::new_client(client_side, &passkey_to_key(KEY).unwrap());
+    client.set_io_timeout(Some(TIMEOUT)).unwrap();
+    let payload = InitialPayload {
+        jumphost: Some(false),
+        reversetunnels: Vec::new(),
+        environmentvariables: HashMap::new(),
+        flowcontrol: None,
+        no_pty: None,
+        command: None,
+        supports_exit_status: None,
+        no_shell: None,
+        disconnect_timeout_seconds: None,
+    };
+    client.write_packet(253, &payload.encode_to_vec()).unwrap();
+    upstream.write_all(&take_written(&mut relay_side)).unwrap();
+    let initial = client.read_packet().unwrap();
+    assert_eq!(
+        InitialResponse::decode(initial.payload()).unwrap().error,
+        None
+    );
+    assert_eq!(
+        read_local_packet(&mut terminal).unwrap().header(),
+        TerminalPacketType::TerminalInit as u8
+    );
+
+    // When: half of a client keystroke packet has reached etserver ...
+    let keystrokes = TerminalBuffer {
+        buffer: Some(b"typed-before-a-failed-reconnect".to_vec()),
+        is_stderr: None,
+    };
+    client
+        .write_packet(
+            TerminalPacketType::TerminalBuffer as u8,
+            &keystrokes.encode_to_vec(),
+        )
+        .unwrap();
+    let frame = take_written(&mut relay_side);
+    let (first_half, second_half) = frame.split_at(frame.len() / 2);
+    upstream.write_all(first_half).unwrap();
+    // ... and a reconnect that only knows the client id gets RETURNING_CLIENT,
+    // holds there while the terminal writes output, then fails.
+    let (status_tx, status_rx) = mpsc::sync_channel(1);
+    let (release_tx, release_rx) = mpsc::sync_channel(1);
+    crate::runtime_handler::install_returning_status_hook(ID, status_tx, release_rx);
+    let (returning, response) = handshake(address);
+    assert_eq!(response.status, Some(ConnectStatus::ReturningClient as i32));
+    status_rx
+        .recv_timeout(TIMEOUT)
+        .expect("recovery handler did not reach the post-status barrier");
+    let output = TerminalBuffer {
+        buffer: Some(b"output-during-the-failed-reconnect".to_vec()),
+        is_stderr: None,
+    };
+    write_local_packet(
+        &mut terminal,
+        &Packet::new(
+            TerminalPacketType::TerminalBuffer as u8,
+            output.encode_to_vec(),
+        ),
+    )
+    .unwrap();
+    drop(returning);
+    release_tx.send(()).unwrap();
+
+    // Then: the output written meanwhile reaches the old connection and
+    // decrypts in order (the recovery failed and its hold was flushed) ...
+    let delivered = loop {
+        let packet = client.read_packet().unwrap();
+        if packet.header() != TerminalPacketType::KeepAlive as u8 {
+            break packet;
+        }
+    };
+    assert_eq!(delivered.header(), TerminalPacketType::TerminalBuffer as u8);
+    assert_eq!(TerminalBuffer::decode(delivered.payload()).unwrap(), output);
+    // ... and the rest of the keystroke packet completes the frame there.
+    upstream.write_all(second_half).unwrap();
+    let forwarded = read_upstream(&mut terminal);
+    assert_eq!(forwarded.header(), TerminalPacketType::TerminalBuffer as u8);
+    assert_eq!(
+        TerminalBuffer::decode(forwarded.payload()).unwrap(),
+        keystrokes
+    );
+    // The old connection is still in sync both ways.
+    let more = TerminalBuffer {
+        buffer: Some(b"still-connected".to_vec()),
+        is_stderr: None,
+    };
+    client
+        .write_packet(
+            TerminalPacketType::TerminalBuffer as u8,
+            &more.encode_to_vec(),
+        )
+        .unwrap();
+    upstream.write_all(&take_written(&mut relay_side)).unwrap();
+    let forwarded = read_upstream(&mut terminal);
+    assert_eq!(TerminalBuffer::decode(forwarded.payload()).unwrap(), more);
+    runtime.shutdown().unwrap();
+}

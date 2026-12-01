@@ -1,3 +1,13 @@
+## et@0.0.50
+
+### A macOS terminal whose startup fails no longer hangs waiting for its shell
+
+On macOS, if terminal startup failed after the shell had already written output (such as its prompt), `etterminal` could hang forever and leave the killed shell stuck exiting. macOS keeps an exiting process in tty close until its unread output drains, and `etterminal` held the PTY master open, without reading it, while it waited for the shell. It now closes the PTY master before it waits, so the shell is reaped and the startup error is reported. Linux and Windows are unchanged.
+
+### A macOS terminal that cannot start its PTY worker threads no longer hangs
+
+If `etterminal` could not start one of its PTY worker threads after the shell had already written output, it waited for the killed shell while still holding the PTY master open. On macOS the shell cannot finish exiting until its unread output drains, so `etterminal` hung. It now closes the PTY master before it waits on these error paths too, as it already does after a startup failure. Linux and Windows are unchanged.
+
 ## et@0.0.49
 
 ### A peer software identifier that is not UTF-8 no longer fails the handshake

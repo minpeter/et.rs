@@ -1166,3 +1166,13 @@ fn forwards_accepted_while_the_peer_is_down_are_requested_once_it_is_back() {
     assert!(third.fd.unwrap() > second.fd.unwrap());
     source.shutdown().unwrap();
 }
+
+/// The reconnect nudge carries no state: one still queued when the session
+/// ends must not be reported as undeliverable forwarding data.
+#[test]
+fn a_queued_reconnect_nudge_is_not_abandoned_work() {
+    let mut forwarder = Forwarder::start(Vec::new()).unwrap();
+    forwarder.set_peer_connected(false);
+    forwarder.set_peer_connected(true);
+    assert!(!forwarder.shutdown_hard().unwrap());
+}

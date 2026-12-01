@@ -114,6 +114,10 @@ pub(crate) enum Command {
         agent_socket_path: String,
         binds: Vec<Vec<u8>>,
     },
+    /// Route Unix destination connects through this connector
+    /// (EternalTerminal #934).
+    #[cfg(unix)]
+    SetUnixConnector(Option<Arc<dyn crate::forward::UnixConnector>>),
 }
 
 struct CommandQueueState {
@@ -439,11 +443,15 @@ impl CommandSender {
         }
     }
 
+    /// No queued command carries work. A [`Command::PeerReachable`] nudge
+    /// carries no state, so one left behind at shutdown abandons nothing.
     pub(crate) fn is_empty(&self) -> bool {
-        self.queue
-            .state
-            .lock()
-            .map_or(true, |state| state.commands.is_empty())
+        self.queue.state.lock().map_or(true, |state| {
+            state
+                .commands
+                .iter()
+                .all(|command| matches!(command, Command::PeerReachable))
+        })
     }
 
     #[cfg(windows)]
@@ -888,6 +896,9 @@ struct Worker {
     ssh_agent_session_binds: Vec<Vec<u8>>,
     /// Binds snapshotted for a destination connect that has not finished.
     pending_agent_binds: HashMap<i32, crate::ssh_agent_session_bind::PendingSessionBinds>,
+    /// Opens Unix destinations from the terminal's login session.
+    #[cfg(unix)]
+    unix_connector: Option<Arc<dyn crate::forward::UnixConnector>>,
 }
 
 struct PendingAccept {
@@ -994,6 +1005,8 @@ impl Worker {
             ssh_agent_socket_path: String::new(),
             ssh_agent_session_binds: Vec::new(),
             pending_agent_binds: HashMap::new(),
+            #[cfg(unix)]
+            unix_connector: None,
         })
     }
 
@@ -1184,6 +1197,11 @@ impl Worker {
             } => {
                 self.ssh_agent_socket_path = agent_socket_path;
                 self.ssh_agent_session_binds = binds;
+                Ok(())
+            }
+            #[cfg(unix)]
+            Command::SetUnixConnector(connector) => {
+                self.unix_connector = connector;
                 Ok(())
             }
         }

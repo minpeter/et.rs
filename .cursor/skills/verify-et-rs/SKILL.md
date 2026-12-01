@@ -55,13 +55,15 @@ state:
    The log line is `instance ready: sshd :P, etserver :P (...)`.
 
 Run only some checks with `scripts/qa-live.sh run S3 N2a`; setup always runs.
+An unknown check name exits 2 before anything starts, so a typo cannot pass silently.
 Run it in the background with a log for long sessions:
 `nohup scripts/qa-live.sh run > /tmp/qa-live.log 2>&1 &` (about 2 minutes;
 N2b alone waits 33 s).
 
 Requirements: Linux, passwordless `sudo`, `/usr/sbin/sshd`, `ssh`,
 `ssh-keygen`, `ssh-agent`, `python3`, `curl`, `ss`, `timeout`, `cargo`; `gh` (or
-`QA_OLD_ET`) for cross-version rows; a supplementary group for S8.
+`QA_OLD_ET`) for cross-version rows, and for S8b (or `QA_PRE934_ET`, et 0.0.47); a
+supplementary group for S8 and S8b.
 For step 5: `protoc`, `g++`, `pkg-config` and `libprotobuf-dev`.
 
 ## Doctor
@@ -103,7 +105,8 @@ Rows (see the feature files for the user path behind each):
 | S5 | agent | `--forward-ssh-agent`: socket 0600 owned by user, dir 0700, key listed |
 | S6 | hardening | handshake fuzz; etserver still serves |
 | S7 | hardening | malformed reverse tunnel gets "A forward needs a source or an environment variable"; next session works |
-| S8 | forwarding | `-L` to a root:group 0660 socket via a supplementary group |
+| S8 | forwarding | `-L` to a root:group 0660 socket via a supplementary group (on Linux the #934 login-session path) |
+| S8b | forwarding | same socket with a pre-#934 etterminal (et@0.0.47): etserver's root helper opens it as the user and must keep the supplementary groups (#924); the peer is the helper, not the etterminal |
 | S9 | forwarding | `-r /path.sock:PORT` socket is 0600, owner works, `nobody` refused |
 | N1 | forwarding | Unix `-L` is opened by the login session's `et terminal --session-child` (uid = user) |
 | N1d | forwarding | `-L` to a missing socket: curl rc 52, client and other forwards alive |

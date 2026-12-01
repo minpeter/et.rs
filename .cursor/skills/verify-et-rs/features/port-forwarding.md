@@ -18,14 +18,15 @@
 
 ## Driving it with qa-live
 
-`scripts/qa-live.sh run S3 S4 S8 S9 N1`. (N1 also runs N1d.)
+`scripts/qa-live.sh run S3 S4 S8 S8b S9 N1`. (N1 also runs N1d.)
 Destinations are `dest_http.py` (TCP, answers `dest-conn-N`),
 `peer_socket.py` (Unix, answers with SO_PEERCRED and cmdline) and
-`group_socket.py` (root:GROUP 0660, answers `group-socket!`).
+`group_socket.py` (root:GROUP 0660, answers `group-socket!` with SO_PEERCRED and cmdline).
 S9 checks the reverse socket mode with `stat` and that `sudo -u nobody curl` is refused.
 
 ## Gotchas
 
 - S8 picks the user's first supplementary group; with none it SKIPs. A SKIP is not a proof of group handling.
+- On Linux S8 goes through #934 (the login session opens the socket), so it does not exercise etserver's root helper. S8b does: a pre-#934 etterminal (et@0.0.47) makes etserver connect via `et-user-socket-helper`, which must keep the user's supplementary groups (#924). Against an etserver from before #924 (et@0.0.47) S8b fails.
 - The reverse socket directory is 0755 on purpose: S9 must show the socket mode itself, not the directory, keeps others out.
 - Ports come from the kernel (bind to port 0); never hard-code them.

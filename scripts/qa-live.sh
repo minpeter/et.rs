@@ -4,7 +4,7 @@
 #
 #   scripts/qa-live.sh doctor     # read-only: can this host run the QA?
 #   scripts/qa-live.sh [run]      # build, launch, run every check, clean up
-#   scripts/qa-live.sh run S3 N2  # only the named checks (setup always runs)
+#   scripts/qa-live.sh run S3 N2a # only the named checks (setup always runs)
 #
 # Environment:
 #   QA_EVIDENCE   evidence directory (default /tmp/et-qa-evidence/<UTC stamp>-<pid>)
@@ -12,6 +12,7 @@
 #   QA_OLD_ET     path to an older et binary for the cross-version checks;
 #                 default: download the newest GitHub release whose version
 #                 differs from this checkout (needs `gh`)
+#   QA_PRE934_ET  et 0.0.47 (before #934) for S8b; default: download et@0.0.47
 #   QA_KEEP=1     keep the scratch directory (instances are still stopped)
 #
 # Needs: Linux, passwordless sudo (root etserver, ss -K, other-user checks),
@@ -25,6 +26,8 @@ HELPERS=$REPO/scripts/qa-live
 MODE=${1:-run}
 [ $# -gt 0 ] && shift
 ONLY=" $* "
+# Every name `run` accepts. N1d runs with N1 (and N1 with N1d).
+CHECKS="S1 S2 S2b S3 S4 S5 S6 S7 S8 S8b S9 N1 N1d N2a N2b N1b N1c N1e"
 
 need() { command -v "$1" >/dev/null 2>&1; }
 
@@ -48,7 +51,10 @@ doctor() {
 }
 
 if [ "$MODE" = doctor ]; then doctor; exit $?; fi
-[ "$MODE" = run ] || { sed -n '2,20p' "$0"; exit 2; }
+[ "$MODE" = run ] || { sed -n '2,21p' "$0"; exit 2; }
+for name in $ONLY; do
+  [[ " $CHECKS " == *" $name "* ]] || { echo "qa-live: unknown check '$name' (known: $CHECKS)" >&2; exit 2; }
+done
 doctor || exit 1
 
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
@@ -92,6 +98,7 @@ cleanup() {
   # Session children of our etservers run as us; they belong to this run only.
   pkill -u "$(id -u)" -f "$W/bin/et" 2>/dev/null
   pkill -u "$(id -u)" -f "$W/old/et" 2>/dev/null
+  pkill -u "$(id -u)" -f "$W/pre934/et" 2>/dev/null
   cp -r "$W/logs" "$EVID/logs" 2>/dev/null
   sudo -n cp -r "$RUN/logs" "$EVID/etserver-logs" 2>/dev/null
   sudo -n chown -R "$(id -u):$(id -g)" "$EVID" 2>/dev/null
@@ -283,7 +290,7 @@ if selected S9; then
   kill "$LAST_CLIENT" 2>/dev/null
 fi
 
-if selected N1; then
+if selected N1 || selected N1d; then
   python3 "$HELPERS/peer_socket.py" "$W/peer.sock" > "$W/logs/n1-listener.log" 2>&1 &
   PIDS+=($!); wait_for 5 test -S "$W/peer.sock"
   LP=$(free_port); forward n1 -L "$LP:$W/peer.sock"
@@ -344,6 +351,46 @@ held_forward() { # held_forward ID STOP_SECONDS EXPECT(deliver|expire)
 }
 selected N2a && held_forward N2a 4 deliver
 selected N2b && held_forward N2b 33 expire
+
+# ---------------------------------------------------------------- root helper groups
+if selected S8b; then
+  # EternalTerminal #924 through the root helper. An etterminal from before
+  # #934 (et@0.0.47) has no TERMINAL_SOCKET_CONNECT, so etserver opens the
+  # Unix -L destination itself, as the session user via et-user-socket-helper.
+  # The root:GROUP 0660 socket is reachable only if the helper kept the
+  # user's supplementary groups when it dropped privileges.
+  PRE=${QA_PRE934_ET:-}
+  if [ -z "$PRE" ] && need gh; then
+    triple="$(uname -m)-unknown-linux-gnu"
+    if gh release download et@0.0.47 -R minpeter/et.rs -p "et-0.0.47-$triple.tar.gz" -D "$W/pre934-dl" >/dev/null 2>&1; then
+      tar -xzf "$W"/pre934-dl/*.tar.gz -C "$W/pre934-dl"
+      PRE=$(find "$W/pre934-dl" -type f -name et -perm -u+x | head -1)
+    fi
+  fi
+  grp=$(id -Gn | tr ' ' '\n' | grep -vx "$(id -gn)" | head -1)
+  if [ -z "$PRE" ]; then record S8b SKIP "no pre-#934 et binary (set QA_PRE934_ET to et 0.0.47)"
+  elif [ -z "$grp" ]; then record S8b SKIP "no supplementary group for $(id -un)"
+  else
+    mkdir -p "$W/pre934"; cp "$PRE" "$W/pre934/et"; ln -sf et "$W/pre934/etterminal"
+    if ! sudo -n test -S "$W/group.sock"; then
+      sudo -n python3 "$HELPERS/group_socket.py" "$W/group.sock" "$grp" > "$W/logs/s8b-listener.log" 2>&1 &
+      ROOT_PIDS+=($!)
+      wait_for 5 test -S "$W/group.sock"
+    fi
+    LP=$(free_port)
+    "${ET[@]}" --terminal-path "$W/pre934/etterminal" -N -L "$LP:$W/group.sock" qa > "$W/logs/s8b.log" 2>&1 &
+    PIDS+=($!); client=$!
+    body=; wait_for 20 listening "$LP" && body=$(curl -s -m 10 "http://127.0.0.1:$LP/")
+    preterm=$(pgrep -u "$(id -u)" -f "^$W/pre934/" | tr '\n' ' ')
+    peer=$(sed -n 's/.* pid=\([0-9]*\) .*/\1/p' <<< "$body")
+    # The peer must be the helper: the session user, not the etterminal.
+    if [[ "$body" == group-socket!* && "$body" == *" uid=$(id -u) "* && "$body" != *" terminal "* ]] \
+      && [ -n "$preterm" ] && [ -n "$peer" ] && [[ " $preterm " != *" $peer "* ]]; then
+      record S8b PASS "$("$W/pre934/et" --version 2>&1 | head -1) etterminal (no #934): root helper reached root:$grp 0660 socket via supplementary group: $body"
+    else record S8b FAIL "body=${body:-none} pre934_etterminal=[${preterm}]"; fi
+    kill "$client" 2>/dev/null
+  fi
+fi
 
 # ---------------------------------------------------------------- cross-version
 if selected N1b || selected N1c || selected N1e; then

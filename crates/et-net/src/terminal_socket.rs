@@ -450,6 +450,19 @@ impl TerminalSocketRequests {
         result
     }
 
+    /// Forget a request its connect stopped waiting for, if still unsent,
+    /// so an abandoned request never reaches the terminal or holds a slot.
+    fn cancel(&self, failure: &Arc<AtomicI32>) {
+        if let Ok(mut queue) = self.queue.lock() {
+            queue.retain(|queued| !Arc::ptr_eq(&queued.failure, failure));
+        }
+    }
+
+    #[cfg(test)]
+    fn queued_count(&self) -> usize {
+        self.queue.lock().map_or(0, |queue| queue.len())
+    }
+
     fn connect_until(&self, path: &Path, deadline: Instant) -> io::Result<UnixStream> {
         loop {
             let (reply, request) = request_pair(path)?;
@@ -464,6 +477,7 @@ impl TerminalSocketRequests {
             let _ = (&self.wake_writer).write(&[1]);
             loop {
                 if !wait_readable(reply.as_fd(), deadline)? {
+                    self.cancel(&failure);
                     return Err(errno(Errno::TIMEDOUT));
                 }
                 match receive_socket(reply.as_fd()) {

@@ -120,6 +120,12 @@ impl Worker {
     /// already closed (pending timeout, teardown) is dropped unsent, whether
     /// or not the peer is back, so a reconnect never replays it.
     pub(super) fn flush_unsent_requests(&mut self) -> Result<(), ForwardError> {
+        if self.unsent_requests.is_empty() {
+            return Ok(());
+        }
+        // A reconnect nudge can arrive before the loop's own timer pass:
+        // close what timed out first so it is never requested.
+        self.expire_parked();
         let connected = self
             .peer_connected
             .load(std::sync::atomic::Ordering::Acquire);

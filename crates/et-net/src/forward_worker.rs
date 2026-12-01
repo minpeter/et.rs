@@ -1993,8 +1993,10 @@ mod parked_forward_limits {
     fn held_requests_reach_the_right_connection_in_accept_order() {
         let mut harness = harness();
         set_peer(&mut harness.worker, false);
+        #[cfg_attr(windows, allow(unused_mut))]
         let (mut first_peer, first) = pair();
         park_to(&mut harness.worker, 1, 9090, first);
+        #[cfg_attr(windows, allow(unused_mut))]
         let (mut second_peer, second) = pair();
         park_to(&mut harness.worker, 2, 9091, second);
         assert!(requests(&harness).is_empty());
@@ -2051,6 +2053,23 @@ mod parked_forward_limits {
             thread.join().unwrap();
         }
         drop((first_peer, second_peer));
+    }
+
+    #[test]
+    fn a_reconnect_after_the_deadline_never_requests_the_expired_connection() {
+        let mut harness = harness();
+        set_peer(&mut harness.worker, false);
+        let (mut expired_peer, expired) = pair();
+        park_to(&mut harness.worker, 1, 9090, expired);
+        harness.worker.expire_for_test(1);
+
+        // The reconnect nudge lands before the loop's own expiry pass.
+        set_peer(&mut harness.worker, true);
+        assert!(requests(&harness).is_empty());
+        let mut byte = [0u8; 1];
+        assert_eq!(expired_peer.read(&mut byte).unwrap(), 0);
+        assert_eq!(harness.worker.unsent_request_count(), 0);
+        assert!(!harness.worker.pending.contains_key(&1));
     }
 
     #[test]

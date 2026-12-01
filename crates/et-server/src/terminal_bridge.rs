@@ -340,6 +340,9 @@ fn run_mode_poll(
             output_state.deadline,
             output_state.wake,
         );
+        // A write above may have found the client gone: hold forwards
+        // accepted while this loop waits (EternalTerminal #917).
+        forwarder.set_peer_connected(connected);
         // A disconnected client's timeout must fire without any other event.
         if let Some(expiry) = session.disconnect_deadline(connected) {
             client_policy.1 = wait_until(client_policy.1, expiry);
@@ -815,6 +818,8 @@ fn run_mode_windows(
                 progress |= pending_terminal.is_none();
             }
         }
+        // A write above may have found the client gone (EternalTerminal #917).
+        forwarder.set_peer_connected(connected);
 
         // Connection state changes are announced through the wake channel.
         if drain_available(&mut wake)? {

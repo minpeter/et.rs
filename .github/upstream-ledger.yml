@@ -1003,8 +1003,8 @@ commits:
   - sha: f916c6aee1f339d30a8cb65c0d72802a5621ea30
     date: "2026-10-30"
     kind: product
-    status: ported
-    note: "#917 TerminalServer collects forward fds before taking the connection lock (lock order). Covered by the #917 port: et.rs has no connection-lock/handlerMutex pair (see a75a978); the bridge snapshots fast-poll routes before polling and the forwarding engine never touches the connection, so the deadlock cannot occur. PROTOCOL_VERSION stays 6."
+    status: skip
+    note: "#917 TerminalServer collects forward fds before taking the connection lock (lock order). Not applicable, nothing to port: et.rs has no connection-lock/handlerMutex pair (see a75a978); the bridge snapshots fast-poll routes before polling and the forwarding engine never touches the connection, so the deadlock cannot occur. PROTOCOL_VERSION stays 6."
     et_pr: 917
   - sha: c61b5343a83f43a0fb116c359943bfdbfaedb6a2
     date: "2026-10-30"
@@ -1028,7 +1028,7 @@ commits:
     date: "2026-11-03"
     kind: product
     status: ported
-    note: "Merge #917. See 81e28e8 (ported), f916c6a (covered). PROTOCOL_VERSION stays 6."
+    note: "Merge #917. See 81e28e8 (ported), f916c6a (skip: not applicable). PROTOCOL_VERSION stays 6."
     et_pr: 917
   - sha: c2a1aebd41b66780446231f7e589b7fb9dd7c075
     date: "2026-10-30"

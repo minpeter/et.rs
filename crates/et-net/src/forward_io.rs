@@ -500,14 +500,16 @@ pub(crate) fn spawn_connector(
     #[cfg(unix)] unix_connector: Option<Arc<dyn crate::forward::UnixConnector>>,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
+        // EternalTerminal #934: the terminal's login session opens it.
+        #[cfg(unix)]
         let result = match (&destination, unix_connector) {
-            // EternalTerminal #934: the terminal's login session opens it.
-            #[cfg(unix)]
             (Endpoint::Unix(path), Some(connector)) => {
                 connector.connect_unix(path).map(ForwardStream::Unix)
             }
             _ => destination.connect_with_user(session_user),
         };
+        #[cfg(windows)]
+        let result = destination.connect_with_user(session_user);
         if !cancellation_requested(&cancel) {
             let _ = commands.send(Command::Connected {
                 client_fd,

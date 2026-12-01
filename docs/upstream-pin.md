@@ -1532,7 +1532,7 @@ bump; #924 fixes five privately reported issues.
 | [`3435c3a`](https://github.com/MisterTea/EternalTerminal/commit/3435c3a2ceab8801d3713ed37d11ebc894ab2ea9) | 2026-10-05 | docs | skip | #885 README: Mobile SSH Android client |
 | [`81e28e8`](https://github.com/MisterTea/EternalTerminal/commit/81e28e85eafe3b2e1d3d321a76516a78e1e47e3a) | 2026-10-30 | product | ported | #917 hold forward destination requests while disconnected; see below |
 | [`2b1287d`](https://github.com/MisterTea/EternalTerminal/commit/2b1287dd875d6cfc9f2f05a9bb461a4d7b1d88ac) | 2026-10-30 | product | ported | #917 replay test |
-| [`f916c6a`](https://github.com/MisterTea/EternalTerminal/commit/f916c6aee1f339d30a8cb65c0d72802a5621ea30) | 2026-10-30 | product | ported | #917 collect forward fds before the connection lock |
+| [`f916c6a`](https://github.com/MisterTea/EternalTerminal/commit/f916c6aee1f339d30a8cb65c0d72802a5621ea30) | 2026-10-30 | product | skip | #917 collect forward fds before the connection lock (not applicable) |
 | [`c61b534`](https://github.com/MisterTea/EternalTerminal/commit/c61b5343a83f43a0fb116c359943bfdbfaedb6a2) | 2026-10-30 | other | ported | #917 test wait fix |
 | [`0e040e7`](https://github.com/MisterTea/EternalTerminal/commit/0e040e7fd392d7e5fe813950bc859b47ca31bbd3) | 2026-11-03 | product | ported | #917 merge master into branch |
 | [`2e789e9`](https://github.com/MisterTea/EternalTerminal/commit/2e789e916acd445727846bdc7031d3200ace3c7f) | 2026-11-03 | product | ported | #917 held requests keep accept order |
@@ -1650,7 +1650,7 @@ gains `proto_connectrequest_clientsoftware`,
   on recovery. The worker queues accepted requests in accept order and writes
   them only while the peer is connected (Unix engine, worker thread and
   Windows loop); a parked forward that reaches its 30 s pending timeout is
-  closed and never requested. `f916c6a` (lock order) is covered by design:
+  closed and never requested. `f916c6a` (lock order) is a skip, not applicable:
   et.rs has no connection/handler mutex pair. Tests mirror upstream's
   `ForwardReplayTest`: `crates/et-server/tests/forward_replay.rs` inspects
   the recovery `CatchupBuffer`, and the worker tests check accept order.

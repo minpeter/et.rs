@@ -200,7 +200,11 @@ fn reverse_forwards_that_expire_while_the_client_is_away_are_never_requested() {
     let mut byte = [0u8; 1];
     // etserver closes the parked connection at its pending timeout.
     let started = Instant::now();
-    assert_eq!(held.read(&mut byte).unwrap_or(0), 0);
+    match held.read(&mut byte) {
+        Ok(0) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+        other => panic!("parked forward was not closed at its timeout: {other:?}"),
+    }
     assert!(started.elapsed() >= Duration::from_secs(25));
 
     let replayed = reconnect(&mut severed);

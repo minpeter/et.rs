@@ -195,6 +195,9 @@ fn an_unanswered_request_times_out() {
         )
         .unwrap_err();
     assert_eq!(errno_of(&error), Some(Errno::TIMEDOUT.raw_os_error()));
+    // The abandoned request is never sent later.
+    assert_eq!(requests.queued_count(), 0);
+    assert!(!requests.has_queued());
 }
 
 #[test]

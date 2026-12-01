@@ -16,6 +16,12 @@ static NEXT_STACK: AtomicU64 = AtomicU64::new(1);
 
 pub struct Stack {
     pub directory: std::path::PathBuf,
+    /// A private, short `TMPDIR` for clients of this stack. `et` keeps its
+    /// SSH control master under `$TMPDIR/et-ssh-<uid>`, falling back to the
+    /// shared `/tmp/et-ssh-<uid>` when that path is too long for a socket, so
+    /// parallel tests aiming at the same fake destination would otherwise
+    /// race on one master and its startup lock.
+    pub tmp: std::path::PathBuf,
     pub router: std::path::PathBuf,
     pub terminal: std::path::PathBuf,
     pub ssh_count: std::path::PathBuf,
@@ -36,6 +42,16 @@ impl Stack {
         fs::create_dir(&directory).unwrap();
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
         let router = directory.join("router.sock");
+        // Short on every platform (Darwin's TMPDIR is long), so `et` never
+        // falls back to the shared control directory.
+        let tmp = std::path::Path::new("/tmp").join(format!(
+            "etk-{}-{}",
+            std::process::id(),
+            NEXT_STACK.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir(&tmp).unwrap();
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o700)).unwrap();
         let reserved = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = reserved.local_addr().unwrap().port();
         drop(reserved);
@@ -77,6 +93,7 @@ impl Stack {
         symlink(env!("CARGO_BIN_EXE_et"), &terminal).unwrap();
         Self {
             directory,
+            tmp,
             router,
             terminal,
             ssh_count,
@@ -101,6 +118,7 @@ impl Drop for Stack {
             let _ = server.wait_timeout(TIMEOUT);
         }
         let _ = fs::remove_dir_all(&self.directory);
+        let _ = fs::remove_dir_all(&self.tmp);
     }
 }
 

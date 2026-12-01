@@ -62,6 +62,7 @@ fn client_retries_reconnect_through_network_outage() {
     );
     client.env("TERM", "xterm-256color");
     client.env("ET_SSH_COUNT", &stack.ssh_count);
+    client.env("TMPDIR", &stack.tmp);
     let client_ready = stack.directory.join("client-ready");
     client.env("ET_SSH_READY", &client_ready);
     let mut child = pair.slave.spawn_command(client).unwrap();
@@ -194,6 +195,7 @@ fn client_reconnects_two_keepalive_intervals_after_the_link_goes_silent() {
     );
     client.env("TERM", "xterm-256color");
     client.env("ET_SSH_COUNT", &stack.ssh_count);
+    client.env("TMPDIR", &stack.tmp);
     let client_ready = stack.directory.join("client-ready");
     client.env("ET_SSH_READY", &client_ready);
     let mut child = pair.slave.spawn_command(client).unwrap();

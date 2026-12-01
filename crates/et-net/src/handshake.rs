@@ -30,13 +30,12 @@ pub const SOFTWARE: &str = concat!("et.rs/", env!("CARGO_PKG_VERSION"));
 /// Bound a peer-supplied software identifier for a log line, as upstream
 /// `softwareForLog`: absent or empty is `unknown`; at most 128 bytes are kept,
 /// every byte outside printable ASCII becomes `?`, and a cut adds `...`.
-pub fn software_for_log(software: Option<&str>) -> String {
+pub fn software_for_log(software: Option<&[u8]>) -> String {
     const MAX_SOFTWARE_BYTES: usize = 128;
-    let software = software.unwrap_or_default();
-    if software.is_empty() {
+    let bytes = software.unwrap_or_default();
+    if bytes.is_empty() {
         return "unknown".to_owned();
     }
-    let bytes = software.as_bytes();
     let mut value: String = bytes
         .iter()
         .take(MAX_SOFTWARE_BYTES)
@@ -74,7 +73,7 @@ pub fn client_request_challenge(client_id: &str, reset_intent: bool) -> ConnectR
         version: Some(PROTOCOL_VERSION),
         reset_intent: reset_intent.then_some(true),
         supports_challenge: Some(true),
-        client_software: Some(SOFTWARE.to_owned()),
+        client_software: Some(SOFTWARE.as_bytes().to_vec()),
     }
 }
 
@@ -341,17 +340,19 @@ mod tests {
     #[test]
     fn software_for_log_bounds_and_sanitizes_peer_identifiers() {
         assert_eq!(software_for_log(None), "unknown");
-        assert_eq!(software_for_log(Some("")), "unknown");
-        assert_eq!(software_for_log(Some("et/7.1.1")), "et/7.1.1");
+        assert_eq!(software_for_log(Some(b"")), "unknown");
+        assert_eq!(software_for_log(Some(b"et/7.1.1")), "et/7.1.1");
         assert_eq!(
-            software_for_log(Some("et/\n\u{1b}[31m\u{7f}é")),
+            software_for_log(Some("et/\n\u{1b}[31m\u{7f}é".as_bytes())),
             "et/??[31m???"
         );
+        // Not UTF-8 at all: byte for byte like upstream.
+        assert_eq!(software_for_log(Some(b"et/\xff\xfe")), "et/??");
         let exact = "a".repeat(128);
-        assert_eq!(software_for_log(Some(&exact)), exact);
+        assert_eq!(software_for_log(Some(exact.as_bytes())), exact);
         let long = "b".repeat(129);
         assert_eq!(
-            software_for_log(Some(&long)),
+            software_for_log(Some(long.as_bytes())),
             format!("{}...", "b".repeat(128))
         );
     }
@@ -359,7 +360,10 @@ mod tests {
     #[test]
     fn challenge_request_names_this_build_and_legacy_request_does_not() {
         let request = client_request_challenge("client-id", false);
-        assert_eq!(request.client_software.as_deref(), Some(SOFTWARE));
+        assert_eq!(
+            request.client_software.as_deref(),
+            Some(SOFTWARE.as_bytes())
+        );
         assert!(SOFTWARE.starts_with("et.rs/"));
         assert_eq!(client_request("client-id").client_software, None);
     }
@@ -377,13 +381,16 @@ mod tests {
             let server = std::thread::spawn(move || {
                 let (mut socket, _) = listener.accept().unwrap();
                 let request: ConnectRequest = read_proto(&mut socket).unwrap();
-                assert_eq!(request.client_software.as_deref(), Some(SOFTWARE));
+                assert_eq!(
+                    request.client_software.as_deref(),
+                    Some(SOFTWARE.as_bytes())
+                );
                 let challenge = vec![7u8; AUTH_CHALLENGE_BYTES];
                 write_proto(
                     &mut socket,
                     &ConnectResponse {
                         auth_challenge: Some(challenge.clone()),
-                        server_software: challenge_software.map(str::to_owned),
+                        server_software: challenge_software.map(|s: &str| s.as_bytes().to_vec()),
                         ..Default::default()
                     },
                 )
@@ -406,7 +413,7 @@ mod tests {
                         status: Some(status),
                         reset_required: Some(false),
                         reset_proof: Some(proof.to_vec()),
-                        server_software: final_software.map(str::to_owned),
+                        server_software: final_software.map(|s: &str| s.as_bytes().to_vec()),
                         ..Default::default()
                     },
                 )
@@ -421,7 +428,10 @@ mod tests {
                 Instant::now() + std::time::Duration::from_secs(2),
             )
             .unwrap();
-            assert_eq!(response.server_software.as_deref(), expected);
+            assert_eq!(
+                response.server_software.as_deref(),
+                expected.map(str::as_bytes)
+            );
             server.join().unwrap();
         }
     }

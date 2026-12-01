@@ -973,7 +973,7 @@ fn authenticate_client(
             reset_required: None,
             reset_proof: None,
             reset_salt: None,
-            server_software: Some(SOFTWARE.to_owned()),
+            server_software: Some(SOFTWARE.as_bytes().to_vec()),
         },
     )
     .map_err(|_| AuthError::Io)?;
@@ -1006,7 +1006,7 @@ fn send_decision(
         reset_required: None,
         reset_proof: None,
         reset_salt: None,
-        server_software: Some(SOFTWARE.to_owned()),
+        server_software: Some(SOFTWARE.as_bytes().to_vec()),
     };
     if let Some(decision) = decision {
         let proof = reset_decision_proof(
@@ -1263,7 +1263,7 @@ fn reject(
             reset_required: None,
             reset_proof: None,
             reset_salt: None,
-            server_software: Some(SOFTWARE.to_owned()),
+            server_software: Some(SOFTWARE.as_bytes().to_vec()),
         },
     );
 }

@@ -790,19 +790,22 @@ fn connect_responses_carry_server_software_for_old_and_new_clients() {
     assert_eq!(response.status, Some(ConnectStatus::InvalidKey as i32));
     assert_eq!(
         response.server_software.as_deref(),
-        Some(et_net::handshake::SOFTWARE)
+        Some(et_net::handshake::SOFTWARE.as_bytes())
     );
 
     let mut current = TcpStream::connect(server.address).unwrap();
     bound(&current);
     let mut request = et_net::handshake::client_request_challenge(ID_A, false);
-    request.client_software = Some(format!("et/\u{1b}[2J{}", "x".repeat(4000)));
+    // Not even UTF-8: upstream's parser accepts it, so must this one.
+    let mut software = b"et/\xff\x1b[2J".to_vec();
+    software.extend(std::iter::repeat_n(b'x', 4000));
+    request.client_software = Some(software);
     write_proto(&mut current, &request).unwrap();
     let challenge: ConnectResponse = read_proto_limited(&mut current, 64 * 1024).unwrap();
     assert!(challenge.auth_challenge.is_some());
     assert_eq!(
         challenge.server_software.as_deref(),
-        Some(et_net::handshake::SOFTWARE)
+        Some(et_net::handshake::SOFTWARE.as_bytes())
     );
     server.runtime.shutdown().unwrap();
 }

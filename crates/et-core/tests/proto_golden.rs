@@ -378,7 +378,7 @@ fn connect_handshake_software_identifiers_match_upstream_and_stay_optional() {
         version: Some(6),
         reset_intent: None,
         supports_challenge: Some(true),
-        client_software: Some("et/7.1.1".into()),
+        client_software: Some(b"et/7.1.1".to_vec()),
     };
     let request_bytes = f.get("proto_connectrequest_clientsoftware").unwrap();
     assert_eq!(enc(&request), *request_bytes);
@@ -389,7 +389,7 @@ fn connect_handshake_software_identifiers_match_upstream_and_stay_optional() {
 
     let challenge = et::ConnectResponse {
         auth_challenge: Some(vec![0x5a; 4]),
-        server_software: Some("et/7.1.1".into()),
+        server_software: Some(b"et/7.1.1".to_vec()),
         ..Default::default()
     };
     let challenge_bytes = f
@@ -403,7 +403,7 @@ fn connect_handshake_software_identifiers_match_upstream_and_stay_optional() {
 
     let new_client = et::ConnectResponse {
         status: Some(et::ConnectStatus::NewClient as i32),
-        server_software: Some("et.rs/0.0.47".into()),
+        server_software: Some(b"et.rs/0.0.47".to_vec()),
         ..Default::default()
     };
     assert_eq!(
@@ -426,6 +426,24 @@ fn connect_handshake_software_identifiers_match_upstream_and_stay_optional() {
     )
     .unwrap();
     assert_eq!(legacy_response.server_software, None);
+}
+
+/// EternalTerminal #936: the identifiers are log-only, and upstream's C++
+/// (proto2) parser accepts any bytes in them; `softwareForLog` then replaces
+/// every byte outside printable ASCII. A peer whose identifier is not UTF-8
+/// must still complete the handshake here, not fail to decode.
+#[test]
+fn connect_handshake_accepts_non_utf8_software_identifiers_like_upstream() {
+    // clientId "c", version 6, supportsChallenge, clientSoftware "et/\xff".
+    let request = b"\x0a\x01c\x10\x06\x20\x01\x2a\x04et/\xff";
+    let request = <et::ConnectRequest as prost::Message>::decode(&request[..]).unwrap();
+    assert_eq!(request.client_id.as_deref(), Some("c"));
+    assert_eq!(request.client_software.as_deref(), Some(&b"et/\xff"[..]));
+    // authChallenge "ZZZZ", serverSoftware "e\xfe".
+    let response = b"\x1a\x04ZZZZ\x3a\x02e\xfe";
+    let response = <et::ConnectResponse as prost::Message>::decode(&response[..]).unwrap();
+    assert_eq!(response.auth_challenge.as_deref(), Some(&b"ZZZZ"[..]));
+    assert_eq!(response.server_software.as_deref(), Some(&b"e\xfe"[..]));
 }
 
 /// EternalTerminal #934: `TerminalUserInfo.supports_socket_connect = 9` and

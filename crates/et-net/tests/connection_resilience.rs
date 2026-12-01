@@ -98,7 +98,27 @@ fn recovery_protobuf_limit_is_explicit_and_enforced() {
 /// soft-disconnect within roughly [`DEFAULT_LIVE_WRITE_TIMEOUT`].
 #[test]
 fn blackholed_peer_write_soft_disconnects_within_live_timeout() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    // The peer's receive buffer is small too (inherited from the listener,
+    // so it is in place before the window is negotiated): together with the
+    // 4 KiB send buffer the blackhole fills after a few frames instead of
+    // after megabytes of loopback autotuning.
+    let listener = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )
+    .unwrap();
+    listener.set_recv_buffer_size(4 * 1024).unwrap();
+    listener
+        .bind(
+            &"127.0.0.1:0"
+                .parse::<std::net::SocketAddr>()
+                .unwrap()
+                .into(),
+        )
+        .unwrap();
+    listener.listen(1).unwrap();
+    let listener: TcpListener = listener.into();
     let address = listener.local_addr().unwrap();
     // Peer that accepts but never reads — fills the sender's TCP buffer.
     let sink = thread::spawn(move || {
@@ -109,11 +129,21 @@ fn blackholed_peer_write_soft_disconnects_within_live_timeout() {
     shrink_send_buffer(&stream);
     let mut connection = Connection::new_server(stream, &[9; 32]);
     let payload = vec![0u8; 32 * 1024];
-    let started = Instant::now();
     let mut disconnected = false;
-    // Fill the socket send buffer until the bounded write times out.
+    // Fill the socket send buffer until the bounded write times out. The
+    // bound is per write: no single `write_packet` may block longer than the
+    // live write timeout (plus scheduling slack). Time spent encrypting and
+    // queueing the frames that still fit is not blocking, so it is not
+    // charged to the bound; under a loaded parallel run it used to be.
     for _ in 0..4_096 {
-        match connection.write_packet(7, &payload) {
+        let call_started = Instant::now();
+        let result = connection.write_packet(7, &payload);
+        let call = call_started.elapsed();
+        assert!(
+            call < DEFAULT_LIVE_WRITE_TIMEOUT + Duration::from_secs(3),
+            "write_packet blocked for {call:?} without soft-disconnect"
+        );
+        match result {
             Ok(()) if connection.connected() => {}
             Ok(()) => {
                 disconnected = true;
@@ -134,20 +164,10 @@ fn blackholed_peer_write_soft_disconnects_within_live_timeout() {
             }
             Err(error) => panic!("blackhole write failed unexpectedly: {error}"),
         }
-        assert!(
-            started.elapsed() < DEFAULT_LIVE_WRITE_TIMEOUT + Duration::from_secs(3),
-            "write_packet blocked for {:?} without soft-disconnect",
-            started.elapsed()
-        );
     }
     assert!(
         disconnected,
         "expected soft-disconnect after blackhole write timeout"
-    );
-    assert!(
-        started.elapsed() < DEFAULT_LIVE_WRITE_TIMEOUT + Duration::from_secs(3),
-        "soft-disconnect took {:?}, longer than live write bound",
-        started.elapsed()
     );
     // Further output buffers for reconnect instead of hanging.
     connection.write_packet(8, b"buffered").unwrap();

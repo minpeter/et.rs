@@ -29,6 +29,15 @@ const ID: &str = "flowpause0000001";
 const KEY: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef";
 const TIMEOUT: Duration = Duration::from_secs(3);
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
+/// The returning-status hook is process-global; tests that install it run
+/// one at a time even under a parallel test harness.
+static RETURNING_STATUS_HOOK_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn returning_status_hook_guard() -> std::sync::MutexGuard<'static, ()> {
+    RETURNING_STATUS_HOOK_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 struct TestDirectory(PathBuf);
 
@@ -57,6 +66,7 @@ impl Drop for TestDirectory {
 
 #[test]
 fn terminal_hup_after_returning_status_delivers_final_output_only_to_recovered_connection() {
+    let _hook = returning_status_hook_guard();
     // Given: an active flow-controlled session and a recovery handler blocked
     // immediately after exposing ReturningClient but before permit completion.
     let directory = TestDirectory::new();
@@ -682,6 +692,7 @@ fn ended_terminal_keeps_the_transport_open_until_the_client_reads_its_last_outpu
 /// only the client id, leaves both directions of the old connection intact.
 #[test]
 fn failed_reconnect_keeps_a_half_read_packet_and_output_sent_meanwhile() {
+    let _hook = returning_status_hook_guard();
     use std::io::Write;
 
     // Given: an active legacy session whose client bytes pass through a relay

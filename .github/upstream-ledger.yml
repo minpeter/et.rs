@@ -18,7 +18,7 @@
 # Rows after c3bd31b are the classified tip through 93e7f7e (2026-12-01).
 
 baseline_sha: a8318ca4598756ca3c5f4711cce12a65faeff57d
-classified: "2026-10-30"
+classified: "2026-12-01"
 
 commits:
   - sha: f6cf43707bde07eb6d11495586a35b9f2d64b032

@@ -264,9 +264,12 @@ fn accept_ready(listener: &TcpListener, core: &Arc<RuntimeCore>) -> Result<(), R
                     // ECONNRESET, macOS EINVAL). That is one dead connection,
                     // not a broken listener: drop it and keep accepting.
                     if peer_disconnected_sockopt_error(&source) {
-                        crate::diag::info(format!(
-                            "drop accepted TCP connection: peer already disconnected: {source}"
-                        ));
+                        crate::diag::verbose(
+                            1,
+                            format!(
+                                "drop accepted TCP connection: peer already disconnected: {source}"
+                            ),
+                        );
                         continue;
                     }
                     return Err(RuntimeError::Io {

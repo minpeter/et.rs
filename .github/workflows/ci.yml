@@ -70,6 +70,14 @@ jobs:
         run: cargo build -p et-net --bin et-user-socket-helper
 
       - if: runner.os == 'macOS'
+        continue-on-error: true
+        run: DIAG_ITER=3000 cargo test -p et --bin et diag_setup_failure_loop -- --ignored --nocapture --test-threads=1
+
+      - if: runner.os == 'macOS'
+        continue-on-error: true
+        run: cargo test -p et --bin et -- --include-ignored --test-threads=1 terminal_pty
+
+      - if: runner.os == 'macOS'
         run: cargo test --workspace --lib --bins -- --test-threads=1
 
       - name: Exercise HTM protocol and state on macOS

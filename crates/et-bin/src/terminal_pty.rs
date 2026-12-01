@@ -132,6 +132,8 @@ where
     F: FnOnce(&mut LocalStream) -> Result<(), String>,
 {
     let initialization = read_initialization(&mut router)?;
+    #[cfg(test)]
+    diag::mark(1);
     if let Some(resume) = resume.as_mut() {
         resume.had_reverse_tunnels = initialization.had_reverse_tunnels;
         resume.disconnect_timeout_seconds = initialization.disconnect_timeout_seconds;
@@ -159,6 +161,8 @@ where
             pixel_height: 0,
         })
         .map_err(|error| format!("could not open PTY: {error}"))?;
+    #[cfg(test)]
+    diag::mark(2);
     command.env("TERM", term);
     for (name, value) in initialization.environment {
         #[cfg(windows)]
@@ -222,6 +226,10 @@ where
         .spawn_command(command)
         .map_err(|error| format!("could not spawn terminal shell: {error}"))?;
     let child_pid = child.process_id();
+    #[cfg(test)]
+    diag::pid(child_pid);
+    #[cfg(test)]
+    diag::mark(3);
     drop(pair.slave);
     let mut killer = child.clone_killer();
     let (events_tx, events_rx) = mpsc::channel();
@@ -277,6 +285,8 @@ where
                         .ok_or_else(|| "terminal shell is not owned".to_owned())
                 })
                 .and_then(reap_shell);
+            #[cfg(test)]
+            diag::mark(100);
             let _ = events_tx.send(WorkerEvent::Child(result));
             signal(wake_writer);
         }) {
@@ -317,6 +327,8 @@ where
             Ok(())
         });
     let output_started = setup.is_ok();
+    #[cfg(test)]
+    diag::mark(4);
     if output_started {
         let (ready, changed) = &*output_gate;
         if let Ok(mut ready) = ready.lock() {
@@ -339,6 +351,8 @@ where
     });
     let graceful_drain = result.as_ref().is_ok_and(|completion| completion.drained);
     kill_process_group(child_pid);
+    #[cfg(test)]
+    diag::mark(5);
     // Preserve normal output through PTY EOF. If the bounded fallback elapsed,
     // cancel the output worker before writing exit status so it releases
     // router_writer instead of blocking forever on a full socket buffer.
@@ -369,13 +383,19 @@ where
     if result.is_err() {
         let _ = killer.kill();
     }
+    #[cfg(test)]
+    diag::mark(6);
     drop(pty_writer);
     let output_join = output_worker
         .join()
         .map_err(|_| "PTY output worker panicked".to_owned());
+    #[cfg(test)]
+    diag::mark(7);
     let child_join = child_worker
         .join()
         .map_err(|_| "PTY child worker panicked".to_owned());
+    #[cfg(test)]
+    diag::mark(8);
     let completion = result?;
     output_join?;
     child_join?;
@@ -1097,8 +1117,12 @@ fn kill_process_group(process_id: Option<u32>) {
         return;
     };
     let _ = kill(Pid::from_raw(-process_id), Signal::SIGKILL);
+    #[cfg(test)]
+    diag::mark(51);
     let mut system = System::new();
     system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+    #[cfg(test)]
+    diag::mark(52);
     let session = SystemPid::from_u32(process_id.cast_unsigned());
     for process in system
         .processes()
@@ -1106,6 +1130,26 @@ fn kill_process_group(process_id: Option<u32>) {
         .filter(|process| process.session_id() == Some(session))
     {
         let _ = process.kill_with(SystemSignal::Kill);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod diag {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Mutex;
+    use std::time::Instant;
+    pub static PID: AtomicU32 = AtomicU32::new(0);
+    pub static LOG: Mutex<Vec<(u32, Instant)>> = Mutex::new(Vec::new());
+    pub fn mark(phase: u32) {
+        if let Ok(mut log) = LOG.lock() {
+            log.push((phase, Instant::now()));
+        }
+    }
+    pub fn pid(pid: Option<u32>) {
+        PID.store(pid.unwrap_or(0), Ordering::SeqCst);
+    }
+    pub fn take() -> Vec<(u32, Instant)> {
+        LOG.lock().map(|mut log| std::mem::take(&mut *log)).unwrap_or_default()
     }
 }
 
@@ -1428,6 +1472,61 @@ mod tests {
             STARTUP_STATUS
         );
         drop(peer);
+    }
+
+    #[test]
+    #[ignore]
+    fn diag_setup_failure_loop() {
+        let iterations: usize = std::env::var("DIAG_ITER").ok().and_then(|v| v.parse().ok()).unwrap_or(300);
+        let mut worst = (Duration::ZERO, Vec::new());
+        for iteration in 0..iterations {
+            let _ = diag::take();
+            let (router, mut peer) = et_net::local::wake_pair().unwrap();
+            write_local_packet(
+                &mut peer,
+                &Packet::new(TerminalPacketType::TerminalInit as u8, TermInit::default().encode_to_vec()),
+            )
+            .unwrap();
+            let (done_tx, done_rx) = mpsc::channel();
+            let start = std::time::Instant::now();
+            thread::spawn(move || {
+                let result = run_with_startup(router, "xterm", RouterFraming::Upstream, |_| {
+                    Err("injected setup failure".into())
+                });
+                let _ = done_tx.send(result);
+            });
+            let fmt = |log: &[(u32, std::time::Instant)]| {
+                log.iter().map(|(p, t)| format!("{p}@{:?}", t.duration_since(start))).collect::<Vec<_>>().join(" ")
+            };
+            match done_rx.recv_timeout(Duration::from_secs(3)) {
+                Ok(_) => {
+                    let elapsed = start.elapsed();
+                    if elapsed > worst.0 {
+                        worst = (elapsed, diag::take());
+                    }
+                }
+                Err(_) => {
+                    let pid = diag::PID.load(std::sync::atomic::Ordering::SeqCst);
+                    eprintln!("DIAG HANG iteration={iteration} pid={pid} phases: {}", fmt(&diag::take()));
+                    let ps = std::process::Command::new("ps").args(["-axo", "pid,ppid,pgid,sess,stat,wchan,etime,command"]).output().unwrap();
+                    for line in String::from_utf8_lossy(&ps.stdout).lines() {
+                        if line.contains(&pid.to_string()) || line.contains("PID") {
+                            eprintln!("DIAG PS {line}");
+                        }
+                    }
+                    let late = done_rx.recv_timeout(Duration::from_secs(60));
+                    eprintln!("DIAG LATE after={:?} ok={} phases: {}", start.elapsed(), late.is_ok(), fmt(&diag::take()));
+                    let ps = std::process::Command::new("ps").args(["-axo", "pid,ppid,pgid,sess,stat,wchan,etime,command"]).output().unwrap();
+                    for line in String::from_utf8_lossy(&ps.stdout).lines() {
+                        if line.contains(&pid.to_string()) {
+                            eprintln!("DIAG PS2 {line}");
+                        }
+                    }
+                    panic!("hang reproduced at iteration {iteration}");
+                }
+            }
+        }
+        eprintln!("DIAG OK iterations={iterations} worst={:?}", worst.0);
     }
 
     #[test]

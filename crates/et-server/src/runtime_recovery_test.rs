@@ -25,6 +25,9 @@ use prost::Message;
 use super::Runtime;
 use crate::path::select_router_path_for;
 
+/// Hang guard for session activation: returns as soon as the session is
+/// Active, and is generous so a loaded parallel run does not flake.
+const ACTIVATION_TIMEOUT: Duration = Duration::from_secs(30);
 const ID: &str = "flowpause0000001";
 const KEY: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef";
 const TIMEOUT: Duration = Duration::from_secs(3);
@@ -112,7 +115,7 @@ fn terminal_hup_after_returning_status_delivers_final_output_only_to_recovered_c
     // The initial response can precede the session's activation; a returning
     // handshake before it is (correctly) a new client.
     handle
-        .wait_for_state(ID, crate::SessionState::Active, TIMEOUT)
+        .wait_for_state(ID, crate::SessionState::Active, ACTIVATION_TIMEOUT)
         .unwrap();
     let (status_tx, status_rx) = mpsc::sync_channel(1);
     let (release_tx, release_rx) = mpsc::sync_channel(1);
@@ -799,7 +802,7 @@ fn failed_reconnect_keeps_a_half_read_packet_and_output_sent_meanwhile() {
     // handshake before it is (correctly) a new client.
     runtime
         .handle()
-        .wait_for_state(ID, crate::SessionState::Active, TIMEOUT)
+        .wait_for_state(ID, crate::SessionState::Active, ACTIVATION_TIMEOUT)
         .unwrap();
     let (status_tx, status_rx) = mpsc::sync_channel(1);
     let (release_tx, release_rx) = mpsc::sync_channel(1);

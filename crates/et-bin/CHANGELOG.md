@@ -1,3 +1,32 @@
+## et@0.0.48
+
+### The Arch `et-rs-bin` package restarts `etserver` on upgrade
+
+Like ET C++ #912, upgrading `et-rs-bin` runs `systemctl daemon-reload` and `systemctl try-restart et.service`, so the running `etserver` is the one just installed. Before, the old daemon kept running until you restarted it yourself.
+
+### Forwards accepted while the other side is disconnected are held, not replayed
+
+Like ET C++ #917, a port forward accepted while `et` and `etserver` are disconnected no longer has its destination request queued for replay. The request waits until the connection is back and is sent then, in accept order. If the forward times out first (30 seconds), it is closed and never requested. Before, a long outage ended with the other side opening a destination for every forward that had already been closed.
+
+### Security fixes from ET C++ #924 for forwarded Unix sockets
+
+- A reverse tunnel's Unix socket path is restricted to its owner (`0600`) before the socket starts listening. Before, the path was briefly connectable by other local users between `listen()` and `chmod`.
+- When `etserver` runs as root and connects to or listens on a forwarded Unix socket as the session user, it now keeps that user's supplementary groups, so a socket reachable only through a group (for example `docker.sock` through the `docker` group) works. Before, only the primary group was kept. Group lists are cached for 60 seconds per user. Darwin still keeps only the primary group.
+- Connecting to a forwarded Unix socket gives up after 3 seconds. Before, a listener with a full backlog that never accepted could hang the session forever.
+- A reverse tunnel with neither a source nor an environment variable is rejected with `A forward needs a source or an environment variable`. `etserver` already rejected it for that session only; ET C++ aborted the whole daemon.
+
+### On Linux, forwarded Unix sockets are opened from the SSH login session
+
+Like ET C++ #934, when a forward's destination is a Unix socket on a Linux server, `etterminal` opens it from your SSH login session and hands the connected socket to `etserver`, which relays the data. The listening program now sees the login session's process as the peer (credentials, cgroup, security label), not `etserver`.
+
+- The protocol tags match ET C++ (`TERMINAL_SOCKET_CONNECT = 13`, `TerminalUserInfo.supports_socket_connect = 9`), so any mix of ET C++ and et.rs `etserver` and `etterminal` keeps working. When the terminal does not support it, `etserver` connects as the session user as before.
+- An open that does not finish within 5 seconds fails with `Connection timed out`.
+
+### `et` and `etserver` report their software version during the handshake, and `etserver` survives peers that reset before accept
+
+- Like ET C++ #936, `et` and `etserver` send `et.rs/<version>` in two new optional handshake fields. `etserver` logs the client's version next to the client id, and `et` logs the server's at verbose level 1. A missing value is logged as `unknown`, and peer values are cut to 128 printable characters. Nothing else is done with them: the protocol stays version 6, and ET C++ peers with or without the fields keep working.
+- Like ET C++ #918, `etserver` keeps accepting when setting `TCP_NODELAY` fails because a client reset before its connection was accepted. On macOS (`EINVAL`) and FreeBSD (`ECONNRESET`), such a client used to stop that listener.
+
 ## et@0.0.47
 
 ### Ctrl+C brings the prompt back sooner on slow and lossy links

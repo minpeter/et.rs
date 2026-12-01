@@ -139,7 +139,9 @@ impl Endpoint {
         match self {
             Self::Tcp { host, port } => connect_tcp(host, *port).map(ForwardStream::Tcp),
             #[cfg(unix)]
-            Self::Unix(path) => UnixStream::connect(path).map(ForwardStream::Unix),
+            Self::Unix(path) => {
+                crate::user_socket_ops::connect_at_path(path).map(ForwardStream::Unix)
+            }
         }
     }
 

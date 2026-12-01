@@ -21,6 +21,8 @@ use std::process::{Command, Stdio};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use socket2::{Domain, SockAddr, Socket, Type};
+
 use rustix::net::{
     recvmsg, sendmsg, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
     SendAncillaryMessage, SendFlags,
@@ -40,6 +42,12 @@ const UNIX_PATH_MAX: usize = 108;
 #[cfg(target_os = "macos")]
 const UNIX_PATH_MAX: usize = 104;
 const HELPER_TIMEOUT: Duration = Duration::from_secs(5);
+/// Upstream `CONNECT_TIMEOUT_MS` for Unix socket connects (EternalTerminal #924).
+pub(crate) const UNIX_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const UNIX_CONNECT_RETRY: Duration = Duration::from_millis(10);
+/// Owner-only. Upstream uses 0700; execute has no meaning on a socket.
+const SOCKET_PATH_MODE: u32 = 0o600;
+const LISTEN_BACKLOG: i32 = 128;
 const ATOMIC_SCM_RIGHTS_CLOEXEC: bool = cfg!(any(target_os = "linux", target_os = "android"));
 static HELPER_SPAWN_LOCK: HelperSpawnLock = HelperSpawnLock {
     held: Mutex::new(false),
@@ -136,21 +144,35 @@ struct PendingUnixListener {
 
 impl PendingUnixListener {
     fn bind(path: &Path) -> io::Result<Self> {
+        Self::bind_with(path, |_| Ok(()))
+    }
+
+    fn bind_with(
+        path: &Path,
+        before_listen: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<Self> {
         if path_too_long(path) {
             return Err(io::Error::from_raw_os_error(
                 rustix::io::Errno::NAMETOOLONG.raw_os_error(),
             ));
         }
-        let listener = UnixListener::bind(path)?;
+        // EternalTerminal #924: restrict the path to its owner after bind()
+        // and before listen(), so no other local user can connect in between
+        // (a permissive umask leaves the bound path world-connectable), and
+        // fail, removing the path, if that does not work.
+        let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+        socket.bind(&SockAddr::unix(path)?)?;
         let metadata = fs::symlink_metadata(path)?;
         let cleanup = PendingSocketPath {
             path: Some(path.to_path_buf()),
             device: metadata.dev(),
             inode: metadata.ino(),
         };
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        fs::set_permissions(path, fs::Permissions::from_mode(SOCKET_PATH_MODE))?;
+        before_listen(path)?;
+        socket.listen(LISTEN_BACKLOG)?;
         Ok(Self {
-            listener: Some(listener),
+            listener: Some(UnixListener::from(OwnedFd::from(socket))),
             cleanup,
         })
     }
@@ -223,14 +245,77 @@ impl Drop for PendingSocketPath {
     }
 }
 
-/// connect() to a UNIX socket path with the current credentials.
+/// connect() to a UNIX socket path with the current credentials, giving up
+/// after [`UNIX_CONNECT_TIMEOUT`].
 pub fn connect_at_path(path: &Path) -> io::Result<UnixStream> {
+    connect_at_path_until(path, Instant::now() + UNIX_CONNECT_TIMEOUT)
+}
+
+/// EternalTerminal #924: a blocking connect() to a listener whose backlog is
+/// full and that never accepts waits forever on Linux, hanging the session
+/// thread (and later shutdown, which joins it). Connect non-blocking, retry
+/// `EAGAIN` (Linux's answer for a full backlog; nothing is left in progress)
+/// and bound any `EINPROGRESS` wait by what is left of the same deadline.
+pub(crate) fn connect_at_path_until(path: &Path, deadline: Instant) -> io::Result<UnixStream> {
     if path_too_long(path) {
         return Err(io::Error::from_raw_os_error(
             rustix::io::Errno::NAMETOOLONG.raw_os_error(),
         ));
     }
-    UnixStream::connect(path)
+    let address = SockAddr::unix(path)?;
+    let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+    socket.set_nonblocking(true)?;
+    loop {
+        let error = match socket.connect(&address) {
+            Ok(()) => break,
+            Err(error) => error,
+        };
+        match error
+            .raw_os_error()
+            .map(rustix::io::Errno::from_raw_os_error)
+        {
+            Some(rustix::io::Errno::INTR) => {}
+            Some(rustix::io::Errno::AGAIN) => {
+                let remaining = remaining_until(deadline).map_err(|_| unix_connect_timeout())?;
+                std::thread::sleep(remaining.min(UNIX_CONNECT_RETRY));
+            }
+            Some(rustix::io::Errno::INPROGRESS) => {
+                wait_writable_until(&socket, deadline)?;
+                if let Some(error) = socket.take_error()? {
+                    return Err(error);
+                }
+                break;
+            }
+            _ => return Err(error),
+        }
+    }
+    socket.set_nonblocking(false)?;
+    Ok(UnixStream::from(OwnedFd::from(socket)))
+}
+
+fn unix_connect_timeout() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        "timed out connecting to the Unix socket",
+    )
+}
+
+fn wait_writable_until(socket: &Socket, deadline: Instant) -> io::Result<()> {
+    loop {
+        let remaining = remaining_until(deadline).map_err(|_| unix_connect_timeout())?;
+        let timeout = rustix::event::Timespec::try_from(remaining)
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let mut descriptors = [rustix::event::PollFd::new(
+            socket,
+            rustix::event::PollFlags::OUT,
+        )];
+        match rustix::event::poll(&mut descriptors, Some(&timeout)) {
+            Ok(0) => return Err(unix_connect_timeout()),
+            Ok(_) => return Ok(()),
+            Err(rustix::io::Errno::INTR) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
 }
 
 /// Bind/listen as `uid`/`gid`, returning the listening socket.
@@ -1051,6 +1136,102 @@ mod tests {
         accepted.read_exact(&mut buf).unwrap();
         assert_eq!(&buf, b"ok");
         drop(listener);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn socket_path_is_owner_only_before_listen() {
+        // EternalTerminal #924: the path must already be owner-only when the
+        // socket starts accepting, not chmod-ed afterwards.
+        let dir = temp_dir();
+        let path = dir.join("sock");
+        let mut observed = None;
+        let pending = PendingUnixListener::bind_with(&path, |bound| {
+            let mode = fs::metadata(bound)?.permissions().mode() & 0o777;
+            let early = UnixStream::connect(bound).map(|_| ());
+            observed = Some((mode, early));
+            Ok(())
+        })
+        .unwrap();
+        let (mode, early) = observed.unwrap();
+        assert_eq!(mode, 0o600);
+        assert_eq!(
+            early.unwrap_err().kind(),
+            io::ErrorKind::ConnectionRefused,
+            "nothing may connect before listen()"
+        );
+        let listener = pending.into_listener();
+        let _client = connect_at_path(&path).unwrap();
+        drop(listener);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn failed_pre_listen_step_removes_the_bound_path() {
+        let dir = temp_dir();
+        let path = dir.join("sock");
+        let error = PendingUnixListener::bind_with(&path, |_| {
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        })
+        .err()
+        .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(fs::symlink_metadata(&path).is_err());
+        let _ = fs::remove_dir(&dir);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn full_backlog_listener(path: &Path) -> (Socket, UnixStream) {
+        let listener = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+        listener.bind(&SockAddr::unix(path).unwrap()).unwrap();
+        listener.listen(0).unwrap();
+        // Linux admits one queued connection at backlog 0; the next connect
+        // finds the backlog full.
+        let queued = UnixStream::connect(path).unwrap();
+        (listener, queued)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn connect_to_a_full_backlog_gives_up_at_the_deadline() {
+        // EternalTerminal #924: a listener that never accepts must not hang
+        // the caller forever.
+        let dir = temp_dir();
+        let path = dir.join("sock");
+        let (_listener, _queued) = full_backlog_listener(&path);
+        let started = Instant::now();
+        let error = connect_at_path_until(&path, started + Duration::from_millis(300)).unwrap_err();
+        let elapsed = started.elapsed();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+        assert!(elapsed >= Duration::from_millis(250), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_dir(&dir);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn connect_retries_a_full_backlog_until_the_listener_accepts() {
+        let dir = temp_dir();
+        let path = dir.join("sock");
+        let (listener, queued) = full_backlog_listener(&path);
+        let acceptor = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            let first = listener.accept().unwrap();
+            let second = listener.accept().unwrap();
+            (listener, first, second)
+        });
+        let mut client =
+            connect_at_path_until(&path, Instant::now() + UNIX_CONNECT_TIMEOUT).unwrap();
+        let (_listener, _first, (second, _)) = acceptor.join().unwrap();
+        client.write_all(b"ok").unwrap();
+        let mut second = UnixStream::from(OwnedFd::from(second));
+        let mut buffer = [0u8; 2];
+        second.read_exact(&mut buffer).unwrap();
+        assert_eq!(&buffer, b"ok");
+        drop(queued);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_dir(&dir);
     }

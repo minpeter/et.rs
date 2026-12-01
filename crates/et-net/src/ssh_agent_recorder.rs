@@ -365,7 +365,7 @@ mod unix {
         if path.as_os_str().is_empty() || stop.load(Ordering::Acquire) {
             return None;
         }
-        match UnixStream::connect(path) {
+        match crate::user_socket_ops::connect_at_path(path) {
             Ok(stream) => {
                 let _ = stream.set_nonblocking(true);
                 Some(stream)

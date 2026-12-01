@@ -257,6 +257,13 @@ where
         Err(error) => {
             kill_process_group(child_pid);
             let _ = killer.kill();
+            // As in the main cleanup path: macOS cannot finish the shell's
+            // exit while its unread output sits behind an open master.
+            #[cfg(unix)]
+            {
+                drop(pty_writer);
+                drop(pair.master);
+            }
             let _ = child.wait();
             return Err(format!("could not start PTY output worker: {error}"));
         }
@@ -280,6 +287,7 @@ where
         Err(error) => {
             kill_process_group(child_pid);
             let _ = killer.kill();
+            #[cfg(not(unix))]
             if let Ok(mut owner) = child_owner.lock() {
                 if let Some(mut child) = owner.take() {
                     let _ = child.wait();
@@ -293,6 +301,17 @@ where
             }
             drop(pty_writer);
             let _ = output_worker.join();
+            // Reap only after the output worker's reader and the master are
+            // closed, as in the main cleanup path.
+            #[cfg(unix)]
+            {
+                drop(pair.master);
+                if let Ok(mut owner) = child_owner.lock() {
+                    if let Some(mut child) = owner.take() {
+                        let _ = child.wait();
+                    }
+                }
+            }
             return Err(format!("could not start PTY child worker: {error}"));
         }
     };

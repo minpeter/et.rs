@@ -18,7 +18,10 @@ message ConnectRequest {
   optional bool supportsChallenge = 4 [default = false];
   // Field 5 matches EternalTerminal #936. Optional peer software identifier,
   // logged only (bounded, printable). Peers that omit it log as "unknown".
-  optional string clientSoftware = 5;
+  // Upstream declares it `string`; et.rs reads it as `bytes` (same wire type)
+  // because upstream's proto2 parser accepts any bytes and prost would reject
+  // a non-UTF-8 value, failing the whole handshake over a log-only field.
+  optional bytes clientSoftware = 5;
 }
 
 enum ConnectStatus {
@@ -42,7 +45,8 @@ message ConnectResponse {
   // resetProof and must be echoed by both SequenceHeaders.
   optional bytes resetSalt = 6;
   // Field 7 matches EternalTerminal #936. Logged only, never trusted.
-  optional string serverSoftware = 7;
+  // `bytes` here for the same reason as clientSoftware; upstream: `string`.
+  optional bytes serverSoftware = 7;
 }
 
 message ConnectAuth {

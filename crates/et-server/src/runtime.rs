@@ -399,8 +399,12 @@ mod tests {
         let (release_tx, release_rx) = mpsc::sync_channel(1);
         let (scan_tx, scan_rx) = mpsc::sync_channel(1);
         let identity = runtime.core.registry.get(ID).unwrap().unwrap().identity();
-        crate::runtime_handler::install_raw_assignment_hook(identity, assignment_tx, release_rx);
-        crate::runtime_lifecycle::install_raw_scan_hook(ID, scan_tx);
+        crate::runtime_handler::install_raw_assignment_hook(
+            identity.clone(),
+            assignment_tx,
+            release_rx,
+        );
+        crate::runtime_lifecycle::install_raw_scan_hook(identity, scan_tx);
 
         let mut client = connect_request(address);
         assignment_rx

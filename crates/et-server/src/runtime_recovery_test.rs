@@ -25,6 +25,9 @@ use prost::Message;
 use super::Runtime;
 use crate::path::select_router_path_for;
 
+/// Hang guard for session activation: returns as soon as the session is
+/// Active, and is generous so a loaded parallel run does not flake.
+const ACTIVATION_TIMEOUT: Duration = Duration::from_secs(30);
 const ID: &str = "flowpause0000001";
 const KEY: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef";
 const TIMEOUT: Duration = Duration::from_secs(3);
@@ -109,6 +112,11 @@ fn terminal_hup_after_returning_status_delivers_final_output_only_to_recovered_c
     );
     let mut old_stream = client.try_clone_stream().unwrap();
     old_stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+    // The initial response can precede the session's activation; a returning
+    // handshake before it is (correctly) a new client.
+    handle
+        .wait_for_state(ID, crate::SessionState::Active, ACTIVATION_TIMEOUT)
+        .unwrap();
     let (status_tx, status_rx) = mpsc::sync_channel(1);
     let (release_tx, release_rx) = mpsc::sync_channel(1);
     crate::runtime_handler::install_returning_status_hook(ID, status_tx, release_rx);
@@ -154,7 +162,8 @@ fn terminal_hup_after_returning_status_delivers_final_output_only_to_recovered_c
         .recv_timeout(TIMEOUT)
         .expect("terminal output was not admitted to the flow queue");
     let (scan_tx, scan_rx) = mpsc::sync_channel(1);
-    crate::runtime_lifecycle::install_raw_scan_hook(ID, scan_tx);
+    let identity = runtime.core.registry.get(ID).unwrap().unwrap().identity();
+    crate::runtime_lifecycle::install_raw_scan_hook(identity, scan_tx);
     drop(terminal);
     scan_rx
         .recv_timeout(TIMEOUT)
@@ -789,6 +798,12 @@ fn failed_reconnect_keeps_a_half_read_packet_and_output_sent_meanwhile() {
     upstream.write_all(first_half).unwrap();
     // ... and a reconnect that only knows the client id gets RETURNING_CLIENT,
     // holds there while the terminal writes output, then fails.
+    // The initial response can precede the session's activation; a returning
+    // handshake before it is (correctly) a new client.
+    runtime
+        .handle()
+        .wait_for_state(ID, crate::SessionState::Active, ACTIVATION_TIMEOUT)
+        .unwrap();
     let (status_tx, status_rx) = mpsc::sync_channel(1);
     let (release_tx, release_rx) = mpsc::sync_channel(1);
     crate::runtime_handler::install_returning_status_hook(ID, status_tx, release_rx);

@@ -181,7 +181,7 @@ fn terminal_disconnected(
         first_error.get_or_insert(error);
     }
     #[cfg(test)]
-    notify_raw_scan_complete(identity.id());
+    notify_raw_scan_complete(identity);
     match core.sessions.remove_registration_with(identity, |_| {}) {
         Ok(Some(removed)) => {
             crate::diag::info(format!(
@@ -325,26 +325,36 @@ pub(crate) fn expire_unclaimed_resumes(
     Ok(())
 }
 
+/// Scan-complete hooks, keyed by registration generation rather than bare
+/// id: parallel tests reuse ids, and another runtime's terminal with the same
+/// id must not complete this test's barrier.
 #[cfg(test)]
-fn raw_scan_hooks(
-) -> &'static std::sync::Mutex<std::collections::HashMap<String, std::sync::mpsc::SyncSender<()>>> {
-    static HOOKS: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<String, std::sync::mpsc::SyncSender<()>>>,
-    > = std::sync::OnceLock::new();
-    HOOKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+type RawScanHooks = Vec<(RegistrationIdentity, std::sync::mpsc::SyncSender<()>)>;
+
+#[cfg(test)]
+fn raw_scan_hooks() -> &'static std::sync::Mutex<RawScanHooks> {
+    static HOOKS: std::sync::OnceLock<std::sync::Mutex<RawScanHooks>> = std::sync::OnceLock::new();
+    HOOKS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
 
 #[cfg(test)]
-pub(crate) fn install_raw_scan_hook(id: &str, complete: std::sync::mpsc::SyncSender<()>) {
-    raw_scan_hooks()
-        .lock()
-        .unwrap()
-        .insert(id.to_owned(), complete);
+pub(crate) fn install_raw_scan_hook(
+    identity: RegistrationIdentity,
+    complete: std::sync::mpsc::SyncSender<()>,
+) {
+    raw_scan_hooks().lock().unwrap().push((identity, complete));
 }
 
 #[cfg(test)]
-fn notify_raw_scan_complete(id: &str) {
-    if let Some(complete) = raw_scan_hooks().lock().unwrap().remove(id) {
+fn notify_raw_scan_complete(identity: &RegistrationIdentity) {
+    let complete = {
+        let mut hooks = raw_scan_hooks().lock().unwrap();
+        hooks
+            .iter()
+            .position(|(hooked, _)| hooked.same_generation(identity))
+            .map(|index| hooks.swap_remove(index).1)
+    };
+    if let Some(complete) = complete {
         let _ = complete.send(());
     }
 }

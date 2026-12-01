@@ -6,3 +6,4 @@ Cargo.lock.bak
 /coverage
 /.omo
 /.amp/portals/*
+__pycache__/

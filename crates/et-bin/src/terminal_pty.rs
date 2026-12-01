@@ -1149,7 +1149,9 @@ pub(crate) mod diag {
         PID.store(pid.unwrap_or(0), Ordering::SeqCst);
     }
     pub fn take() -> Vec<(u32, Instant)> {
-        LOG.lock().map(|mut log| std::mem::take(&mut *log)).unwrap_or_default()
+        LOG.lock()
+            .map(|mut log| std::mem::take(&mut *log))
+            .unwrap_or_default()
     }
 }
 
@@ -1477,14 +1479,20 @@ mod tests {
     #[test]
     #[ignore]
     fn diag_setup_failure_loop() {
-        let iterations: usize = std::env::var("DIAG_ITER").ok().and_then(|v| v.parse().ok()).unwrap_or(300);
+        let iterations: usize = std::env::var("DIAG_ITER")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(300);
         let mut worst = (Duration::ZERO, Vec::new());
         for iteration in 0..iterations {
             let _ = diag::take();
             let (router, mut peer) = et_net::local::wake_pair().unwrap();
             write_local_packet(
                 &mut peer,
-                &Packet::new(TerminalPacketType::TerminalInit as u8, TermInit::default().encode_to_vec()),
+                &Packet::new(
+                    TerminalPacketType::TerminalInit as u8,
+                    TermInit::default().encode_to_vec(),
+                ),
             )
             .unwrap();
             let (done_tx, done_rx) = mpsc::channel();
@@ -1496,27 +1504,51 @@ mod tests {
                 let _ = done_tx.send(result);
             });
             let fmt = |log: &[(u32, std::time::Instant)]| {
-                log.iter().map(|(p, t)| format!("{p}@{:?}", t.duration_since(start))).collect::<Vec<_>>().join(" ")
+                log.iter()
+                    .map(|(p, t)| format!("{p}@{:?}", t.duration_since(start)))
+                    .collect::<Vec<_>>()
+                    .join(" ")
             };
             match done_rx.recv_timeout(Duration::from_secs(3)) {
                 Ok(_) => {
                     let elapsed = start.elapsed();
+                    let log = diag::take();
+                    if elapsed > Duration::from_millis(150) {
+                        eprintln!(
+                            "DIAG SLOW iteration={iteration} elapsed={elapsed:?} phases: {}",
+                            fmt(&log)
+                        );
+                    }
                     if elapsed > worst.0 {
-                        worst = (elapsed, diag::take());
+                        worst = (elapsed, log);
                     }
                 }
                 Err(_) => {
                     let pid = diag::PID.load(std::sync::atomic::Ordering::SeqCst);
-                    eprintln!("DIAG HANG iteration={iteration} pid={pid} phases: {}", fmt(&diag::take()));
-                    let ps = std::process::Command::new("ps").args(["-axo", "pid,ppid,pgid,sess,stat,wchan,etime,command"]).output().unwrap();
+                    eprintln!(
+                        "DIAG HANG iteration={iteration} pid={pid} phases: {}",
+                        fmt(&diag::take())
+                    );
+                    let ps = std::process::Command::new("ps")
+                        .args(["-axo", "pid,ppid,pgid,sess,stat,wchan,etime,command"])
+                        .output()
+                        .unwrap();
                     for line in String::from_utf8_lossy(&ps.stdout).lines() {
                         if line.contains(&pid.to_string()) || line.contains("PID") {
                             eprintln!("DIAG PS {line}");
                         }
                     }
                     let late = done_rx.recv_timeout(Duration::from_secs(60));
-                    eprintln!("DIAG LATE after={:?} ok={} phases: {}", start.elapsed(), late.is_ok(), fmt(&diag::take()));
-                    let ps = std::process::Command::new("ps").args(["-axo", "pid,ppid,pgid,sess,stat,wchan,etime,command"]).output().unwrap();
+                    eprintln!(
+                        "DIAG LATE after={:?} ok={} phases: {}",
+                        start.elapsed(),
+                        late.is_ok(),
+                        fmt(&diag::take())
+                    );
+                    let ps = std::process::Command::new("ps")
+                        .args(["-axo", "pid,ppid,pgid,sess,stat,wchan,etime,command"])
+                        .output()
+                        .unwrap();
                     for line in String::from_utf8_lossy(&ps.stdout).lines() {
                         if line.contains(&pid.to_string()) {
                             eprintln!("DIAG PS2 {line}");

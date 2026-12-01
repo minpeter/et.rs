@@ -58,6 +58,7 @@ fn info_with_capability(
         hadreversetunnels: None,
         disconnect_timeout_seconds: None,
         upstream_router_stream: None,
+        supports_socket_connect: None,
     }
 }
 

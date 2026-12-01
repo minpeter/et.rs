@@ -106,6 +106,11 @@ pub(crate) fn validate(
         pty_active: user_info.ptyactive.unwrap_or(false),
         had_reverse_tunnels: user_info.hadreversetunnels.unwrap_or(false),
         disconnect_timeout_seconds: user_info.disconnect_timeout_seconds,
+        // Upstream sends TERMINAL_SOCKET_CONNECT only from a Linux server to
+        // a terminal that asked; it rides the upstream router stream.
+        socket_connect: cfg!(target_os = "linux")
+            && router_framing == RouterFraming::Upstream
+            && user_info.supports_socket_connect == Some(true),
         identity: Arc::new(()),
     })
 }
@@ -125,6 +130,7 @@ mod tests {
             hadreversetunnels: None,
             disconnect_timeout_seconds: None,
             upstream_router_stream: None,
+            supports_socket_connect: None,
         }
     }
 

@@ -1277,3 +1277,72 @@ fn unread_server_data_after_held_output_is_no_dead_link_verdict() {
     assert!(keepalive_verdict(&keepalive, later, true, false));
     assert!(!keepalive_verdict(&keepalive, later, false, false));
 }
+
+/// EternalTerminal #917 (2b1287d): the client loop tells its forwarder the
+/// peer is down for the whole reconnect, so a local forward accepted then
+/// writes no destination request into the buffer recovery would replay.
+#[test]
+fn forwards_accepted_while_reconnecting_write_no_destination_request() {
+    let (client, server) = tcp_streams();
+    let source_port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut forwarder = Forwarder::start(vec![et_core::proto::PortForwardSourceRequest {
+        source: Some(et_core::proto::SocketEndpoint {
+            name: Some("127.0.0.1".to_owned()),
+            port: Some(i32::from(source_port)),
+        }),
+        destination: Some(et_core::proto::SocketEndpoint {
+            name: Some("127.0.0.1".to_owned()),
+            port: Some(9),
+        }),
+        environmentvariable: None,
+    }])
+    .unwrap();
+    let link = forwarder.peer_link();
+    let mut connection = Connection::new_client(client, &[23; 32]);
+    // The server goes away: the loop starts reconnecting.
+    drop(server);
+    let (mut wake, _writer) = UnixStream::pair().unwrap();
+    wake.set_nonblocking(true).unwrap();
+    let (stdin, _typist) = UnixStream::pair().unwrap();
+    let mut seen_while_reconnecting = None;
+    let mut held = None;
+    let result = pump_with_stdin(
+        &mut connection,
+        &mut wake,
+        PumpOptions {
+            read_stdin: false,
+            keepalive_seconds: 5,
+            flow_control: et_cli::client::FlowControlMode::None,
+            terminal_enabled: false,
+            auto_cursor_report: false,
+            binary_stdio: false,
+            terminal_modes: &mut TerminalModeState::default(),
+            hangup: &crate::client_hangup::HangupClose::disabled(),
+            remote_exit: &crate::client_terminal::RemoteExit::new(false),
+            stdio_forward: false,
+        },
+        &mut forwarder,
+        |_connection| {
+            seen_while_reconnecting = Some(link.connected());
+            // Accepted while the transport is down; the forwarding worker
+            // runs on its own thread meanwhile.
+            held = Some(TcpStream::connect((Ipv4Addr::LOCALHOST, source_port)).unwrap());
+            thread::sleep(Duration::from_millis(500));
+            Ok(ReconnectOutcome::SessionEnded)
+        },
+        stdin,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(seen_while_reconnecting, Some(false));
+    assert!(held.is_some());
+    // An unfixed loop leaves the request queued: the session end then has
+    // forwarding output it cannot deliver.
+    assert!(
+        !matches!(forwarder.try_outbound(), Ok(Some(_))),
+        "a destination request was produced while reconnecting"
+    );
+}

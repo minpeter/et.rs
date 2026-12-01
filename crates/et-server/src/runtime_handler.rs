@@ -651,12 +651,14 @@ fn handle_new(
     active.start_output();
     let identity = start.registration().identity();
     let framing = start.registration().router_framing;
+    let socket_connect = start.registration().socket_connect;
     if start.activate(active.clone()).is_err() {
         crate::diag::info(format!("id={id}: could not activate session for {peer}"));
         return;
     }
     crate::diag::info(format!("id={id}: terminal bridge running for {peer}"));
-    let _ = crate::terminal_bridge::run(active.clone(), terminal, forwarder, framing);
+    let _ =
+        crate::terminal_bridge::run(active.clone(), terminal, forwarder, framing, socket_connect);
     crate::diag::info(format!("id={id}: terminal bridge ended for {peer}"));
     finish_ended_session(core, &active, &identity);
 }
@@ -1153,6 +1155,7 @@ fn resume_pty_session(
         terminal,
         forwarder,
         registration.router_framing,
+        registration.socket_connect,
     );
     finish_ended_session(core, &active, &identity);
 }
@@ -1386,6 +1389,7 @@ mod tests {
                 hadreversetunnels: None,
                 disconnect_timeout_seconds: None,
                 upstream_router_stream: None,
+                supports_socket_connect: None,
             }
             .encode_to_vec(),
         );

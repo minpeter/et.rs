@@ -223,10 +223,16 @@ where
     let keepalive = crate::keepalive_clock::KeepaliveClock::new(interval, Instant::now());
     // Every recovery, whichever write or verdict started it, gives the new
     // transport a fresh keep-alive interval.
+    // EternalTerminal #917: while the transport is down, the forwarder holds
+    // newly accepted forwards instead of queueing destination requests that
+    // recovery would replay long after they expired.
+    let peer_link = forwarder.peer_link();
     let mut reconnect = |connection: &mut Connection| -> Result<ReconnectOutcome, ClientError> {
+        peer_link.set_connected(false);
         let outcome = reconnect_transport(connection)?;
         if outcome == ReconnectOutcome::Recovered {
             keepalive.alive(Instant::now());
+            peer_link.set_connected(true);
         }
         Ok(outcome)
     };

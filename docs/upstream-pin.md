@@ -1428,8 +1428,8 @@ handshake, or security change.
 | sha | date | kind | status | note |
 | --- | --- | --- | --- | --- |
 | [`be65906`](https://github.com/MisterTea/EternalTerminal/commit/be65906628154accbbdacfbf0f9186af31721271) | 2026-10-29 | ci | skip | #908 C++ link order: libgcc_s ahead of libunwind; see below |
-| [`c03dd64`](https://github.com/MisterTea/EternalTerminal/commit/c03dd644c997269980c51407e2d526367c0cd3ba) | 2026-10-29 | ci | backlog | #912 AUR restarts etserver on upgrade; see below |
-| [`c6bbb7e`](https://github.com/MisterTea/EternalTerminal/commit/c6bbb7ec49cfa440e49a6a17685e15d61326348c) | 2026-10-29 | ci | backlog | Merge #912 |
+| [`c03dd64`](https://github.com/MisterTea/EternalTerminal/commit/c03dd644c997269980c51407e2d526367c0cd3ba) | 2026-10-29 | ci | ported | #912 AUR restarts etserver on upgrade; see below |
+| [`c6bbb7e`](https://github.com/MisterTea/EternalTerminal/commit/c6bbb7ec49cfa440e49a6a17685e15d61326348c) | 2026-10-29 | ci | ported | Merge #912 |
 | [`01c6333`](https://github.com/MisterTea/EternalTerminal/commit/01c6333fe9bf715a87b3b7128a69a5d17efc9e2c) | 2026-10-29 | other | skip | #913 project version 7.1.1 |
 | [`c3bd31b`](https://github.com/MisterTea/EternalTerminal/commit/c3bd31b2627b725cea2c21668a2ea388fed64ee9) | 2026-10-29 | other | skip | Merge #913 |
 | [`b255ebf`](https://github.com/MisterTea/EternalTerminal/commit/b255ebff53e9522cd2a0cb37830c22549244ef5b) | 2026-10-29 | ci | skip | #914 Debian arm64 on native runners |
@@ -1451,10 +1451,12 @@ et.service`) to upstream's `eternalterminal` AUR package, because the old
 daemon kept running after an upgrade and a new C++ `etterminal` then spoke a
 mismatched IPC protocol (#911). That corruption does not apply to et.rs:
 mixed-version et.rs `etserver`/`etterminal` pairs negotiate the router stream
-(see "Local router stream" above). The restart itself is not ported: et.rs's
-own `et-rs-bin` package (`scripts/generate-pkgbuild.sh`) has no install script,
-so the previous `etserver` keeps running until the documented manual
-`sudo systemctl restart et` (README). Kept as `backlog`.
+(see "Local router stream" above), but the old daemon still kept running after
+an upgrade. Ported: `scripts/aur/et-systemd.install` carries the same
+`post_upgrade`, `scripts/generate-pkgbuild.sh` names it with `install=`, and
+`release.yml` ships it to the AUR beside the PKGBUILD (deploy-aur `assets`).
+`scripts/test-release-package.sh` checks the `install=` line and runs the hook
+against a stub `systemctl`.
 
 **Release baseline moved to `et-v7.1.1`.** The tag points at
 [`a8318ca`](https://github.com/MisterTea/EternalTerminal/commit/a8318ca4598756ca3c5f4711cce12a65faeff57d)
@@ -1528,13 +1530,13 @@ bump; #924 fixes five privately reported issues.
 | sha | date | kind | status | note |
 | --- | --- | --- | --- | --- |
 | [`3435c3a`](https://github.com/MisterTea/EternalTerminal/commit/3435c3a2ceab8801d3713ed37d11ebc894ab2ea9) | 2026-10-05 | docs | skip | #885 README: Mobile SSH Android client |
-| [`81e28e8`](https://github.com/MisterTea/EternalTerminal/commit/81e28e85eafe3b2e1d3d321a76516a78e1e47e3a) | 2026-10-30 | product | backlog | #917 hold forward destination requests while disconnected; see below |
-| [`2b1287d`](https://github.com/MisterTea/EternalTerminal/commit/2b1287dd875d6cfc9f2f05a9bb461a4d7b1d88ac) | 2026-10-30 | product | backlog | #917 replay test |
-| [`f916c6a`](https://github.com/MisterTea/EternalTerminal/commit/f916c6aee1f339d30a8cb65c0d72802a5621ea30) | 2026-10-30 | product | skip | #917 collect forward fds before the connection lock |
-| [`c61b534`](https://github.com/MisterTea/EternalTerminal/commit/c61b5343a83f43a0fb116c359943bfdbfaedb6a2) | 2026-10-30 | other | skip | #917 test wait fix |
-| [`0e040e7`](https://github.com/MisterTea/EternalTerminal/commit/0e040e7fd392d7e5fe813950bc859b47ca31bbd3) | 2026-11-03 | product | backlog | #917 merge master into branch |
-| [`2e789e9`](https://github.com/MisterTea/EternalTerminal/commit/2e789e916acd445727846bdc7031d3200ace3c7f) | 2026-11-03 | product | backlog | #917 held requests keep accept order |
-| [`c6269ab`](https://github.com/MisterTea/EternalTerminal/commit/c6269abc26602dd9d4b143365a52da58a9376d07) | 2026-11-03 | product | backlog | Merge #917 |
+| [`81e28e8`](https://github.com/MisterTea/EternalTerminal/commit/81e28e85eafe3b2e1d3d321a76516a78e1e47e3a) | 2026-10-30 | product | ported | #917 hold forward destination requests while disconnected; see below |
+| [`2b1287d`](https://github.com/MisterTea/EternalTerminal/commit/2b1287dd875d6cfc9f2f05a9bb461a4d7b1d88ac) | 2026-10-30 | product | ported | #917 replay test |
+| [`f916c6a`](https://github.com/MisterTea/EternalTerminal/commit/f916c6aee1f339d30a8cb65c0d72802a5621ea30) | 2026-10-30 | product | skip | #917 collect forward fds before the connection lock (not applicable) |
+| [`c61b534`](https://github.com/MisterTea/EternalTerminal/commit/c61b5343a83f43a0fb116c359943bfdbfaedb6a2) | 2026-10-30 | other | ported | #917 test wait fix |
+| [`0e040e7`](https://github.com/MisterTea/EternalTerminal/commit/0e040e7fd392d7e5fe813950bc859b47ca31bbd3) | 2026-11-03 | product | ported | #917 merge master into branch |
+| [`2e789e9`](https://github.com/MisterTea/EternalTerminal/commit/2e789e916acd445727846bdc7031d3200ace3c7f) | 2026-11-03 | product | ported | #917 held requests keep accept order |
+| [`c6269ab`](https://github.com/MisterTea/EternalTerminal/commit/c6269abc26602dd9d4b143365a52da58a9376d07) | 2026-11-03 | product | ported | Merge #917 |
 | [`c2a1aeb`](https://github.com/MisterTea/EternalTerminal/commit/c2a1aebd41b66780446231f7e589b7fb9dd7c075) | 2026-10-30 | product | ported | #918 survive TCP_NODELAY failing on a reset peer; see below |
 | [`c402908`](https://github.com/MisterTea/EternalTerminal/commit/c40290801bd088c4fdd46d4eab0ba5eb1a17bf20) | 2026-10-30 | other | skip | #918 test cleanup |
 | [`060b18e`](https://github.com/MisterTea/EternalTerminal/commit/060b18e7c4c8ac2ece6cac383282d7aefb942817) | 2026-11-04 | product | ported | Merge #918 |
@@ -1553,10 +1555,10 @@ bump; #924 fixes five privately reported issues.
 | [`fa66117`](https://github.com/MisterTea/EternalTerminal/commit/fa6611743ed13b6f6b71ee994387c27c4e3f2d47) | 2026-11-23 | product | skip | #933 OpenSSH wording for TCP connect errors |
 | [`65da392`](https://github.com/MisterTea/EternalTerminal/commit/65da392de0edde023f645dc2f21407237df32144) | 2026-11-23 | ci | skip | #933 vcpkg libunwind pin |
 | [`60bbd41`](https://github.com/MisterTea/EternalTerminal/commit/60bbd410dcafe6729030676e6a8c484b8bcbcb63) | 2026-11-23 | product | skip | Merge #933 |
-| [`3317436`](https://github.com/MisterTea/EternalTerminal/commit/33174360e181aa32e9e666f8dbf491aad150c54a) | 2026-11-24 | product | backlog | #934 open forwarded Unix sockets from the login session; see below |
+| [`3317436`](https://github.com/MisterTea/EternalTerminal/commit/33174360e181aa32e9e666f8dbf491aad150c54a) | 2026-11-24 | product | ported | #934 open forwarded Unix sockets from the login session; see below |
 | [`4f7b786`](https://github.com/MisterTea/EternalTerminal/commit/4f7b7867844814dbdffa667b06901b2ae320fcaf) | 2026-11-30 | protocol | ported | #936 peer software identifiers; see below |
 | [`b7eaa5a`](https://github.com/MisterTea/EternalTerminal/commit/b7eaa5a55233eccf2810cbe28609ba2199d0e385) | 2026-11-30 | protocol | ported | Merge #936 |
-| [`b29332c`](https://github.com/MisterTea/EternalTerminal/commit/b29332cb17c17cd4a2edbdedf61973ac479e8318) | 2026-11-30 | product | backlog | Merge #934 |
+| [`b29332c`](https://github.com/MisterTea/EternalTerminal/commit/b29332cb17c17cd4a2edbdedf61973ac479e8318) | 2026-11-30 | product | ported | Merge #934 |
 | [`93e7f7e`](https://github.com/MisterTea/EternalTerminal/commit/93e7f7e53b64e69f8ddb2abd69a3009bfa2ef4da) | 2026-11-30 | docs | skip | Merge #885 |
 
 ### #924: five privately reported issues
@@ -1637,19 +1639,40 @@ gains `proto_connectrequest_clientsoftware`,
   truncating).
 - **#933** (skip): `et-bin/src/error.rs` already gives the OpenSSH phrases.
 
-### Backlog
+### Ported in the #917/#934/#912 pass
 
-- **#917** (`81e28e8`, `2b1287d`, `0e040e7`, `2e789e9`, `c6269ab`): et.rs is
-  affected. The forward worker emits `PORT_FORWARD_DESTINATION_REQUEST` at
-  accept time; while the peer is away the client keeps it in the outbound
-  channel and the server bridge writes it into the recovery buffer, so after
-  an outage longer than the 30 s pending timeout the peer still opens a
-  destination for every stale request. Porting needs a peer-connected signal
-  into `Forwarder` (Unix engine, worker thread and Windows paths) and
-  expiry of held requests.
-- **#934** (`3317436`, `b29332c`): etterminal opening forwarded Unix sockets
-  from the login session and passing the fd to etserver
-  (`TERMINAL_SOCKET_CONNECT = 13`, `TerminalUserInfo.supports_socket_connect = 9`).
-  Local router only and compatible either way: et.rs never sets field 9, so an
-  upstream etserver keeps connecting itself, and et.rs ignores the field from
-  an upstream etterminal. et.rs does not use either tag.
+- **#917** (`81e28e8`, `2b1287d`, `f916c6a`, `c61b534`, `0e040e7`,
+  `2e789e9`, `c6269ab`): forward destination requests are held while the
+  peer is disconnected. `forward::PeerLink` is a shared flag plus a
+  non-owning nudge of the worker's command queue; the server terminal bridge
+  sets it from its connection state every pass, and the client reconnect
+  loops (Unix, Windows, local session) clear it before reconnecting and set it
+  on recovery. The worker queues accepted requests in accept order and writes
+  them only while the peer is connected (Unix engine, worker thread and
+  Windows loop); a parked forward that reaches its 30 s pending timeout is
+  closed and never requested. `f916c6a` (lock order) is a skip, not applicable:
+  et.rs has no connection/handler mutex pair. Tests mirror upstream's
+  `ForwardReplayTest`: `crates/et-server/tests/forward_replay.rs` inspects
+  the recovery `CatchupBuffer`, and the worker tests check accept order.
+- **#934** (`3317436`, `b29332c`): on Linux, etterminal opens forwarded Unix
+  destinations from the SSH login session. Upstream's tags are used exactly
+  (`TERMINAL_SOCKET_CONNECT = 13`, `TerminalUserInfo.supports_socket_connect
+  = 9`; vectors in `fixtures/wire.json` come from the C++ encoder and parse
+  under the pre-#934 C++ schema). `et_net::terminal_socket` implements both
+  ends: etserver makes a `SOCK_SEQPACKET` reply pair, writes the path, and
+  the terminal bridge (the only router writer) sends the bare type byte with
+  `SCM_RIGHTS` between router messages; the forwarding thread waits up to 5 s,
+  retries `EAGAIN` after 50 ms, caps 64 pending, and accepts only a connected
+  `AF_UNIX` stream. etterminal reads the type byte with
+  `recvmsg(MSG_CMSG_CLOEXEC)`, keeps a descriptor only on 13, and opens on one
+  worker thread (64 pending). A Linux et.rs etterminal advertises field 9;
+  etserver uses it only for a Linux terminal on the upstream router stream,
+  and otherwise keeps connecting through its privilege-dropped helper, so
+  old and new C++ and et.rs peers interoperate in every pairing. One
+  deliberate refinement: a refusal reads the queued path before answering
+  `EAGAIN`, because closing a `SOCK_SEQPACKET` end with unread data resets
+  its peer and would turn the retry into `ECONNRESET`.
+- **#912** (`c03dd64`, `c6bbb7e`): see above; `et-rs-bin` restarts
+  `et.service` on upgrade.
+
+No upstream commit through `93e7f7e` remains in `backlog`.

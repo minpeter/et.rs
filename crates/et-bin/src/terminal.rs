@@ -287,6 +287,9 @@ pub(crate) fn register(
         hadreversetunnels: had_reverse_tunnels.then_some(true),
         ptyactive: pty_active.then_some(true),
         upstream_router_stream: registration_ack.then_some(true),
+        // Upstream #934: on Linux this terminal opens forwarded Unix
+        // destinations from the SSH login session (TERMINAL_SOCKET_CONNECT).
+        supports_socket_connect: cfg!(target_os = "linux").then_some(true),
     };
     let packet = Packet::new(
         TerminalPacketType::TerminalUserInfo as u8,

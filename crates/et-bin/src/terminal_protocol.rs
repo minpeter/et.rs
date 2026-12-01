@@ -109,7 +109,43 @@ pub fn read_ready_packet(
     router: &mut LocalStream,
     decoder: &mut RouterStreamDecoder,
 ) -> Result<Option<Packet>, String> {
-    match decoder.read_from(router) {
+    loop {
+        #[cfg(unix)]
+        let read = decoder.read_from_socket(router);
+        #[cfg(not(unix))]
+        let read = decoder.read_from(router);
+        match read {
+            Ok(Some(packet))
+                if packet.header() == TerminalPacketType::TerminalSocketConnect as u8 =>
+            {
+                // EternalTerminal #934: open the requested Unix socket from
+                // this login session. A request without its descriptor, or on
+                // another platform, is ignored like upstream's idle session.
+                #[cfg(target_os = "linux")]
+                if let Some(request) = decoder.take_socket_request() {
+                    submit_socket_request(request);
+                }
+            }
+            read => return router_read_result(read),
+        }
+    }
+}
+
+/// One process-wide opener: `etterminal` serves a single session.
+#[cfg(target_os = "linux")]
+fn submit_socket_request(request: std::os::fd::OwnedFd) {
+    use std::sync::{Mutex, OnceLock};
+    static OPENER: OnceLock<Mutex<et_net::terminal_socket::SocketOpener>> = OnceLock::new();
+    let opener = OPENER.get_or_init(|| Mutex::new(et_net::terminal_socket::SocketOpener::new()));
+    if let Ok(mut opener) = opener.lock() {
+        opener.submit(request);
+    }
+}
+
+fn router_read_result(
+    read: Result<Option<Packet>, et_net::local_packet::LocalPacketError>,
+) -> Result<Option<Packet>, String> {
+    match read {
         Ok(packet) => Ok(packet),
         Err(et_net::local_packet::LocalPacketError::Io(error))
             if error.kind() == io::ErrorKind::UnexpectedEof =>
@@ -448,5 +484,51 @@ mod tests {
         .unwrap();
         let error = read_initialization(&mut terminal).unwrap_err();
         assert!(error.contains("no_pty and no_shell"));
+    }
+
+    /// EternalTerminal #934: a `TERMINAL_SOCKET_CONNECT` between messages is
+    /// served from this login session and never reaches the session loop.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn socket_connect_is_served_and_the_stream_continues() {
+        use et_net::local_packet::{write_router_message, RouterFraming};
+        use et_net::terminal_socket::{receive_socket, request_pair, send_request, wait_readable};
+        use std::io::{Read, Write};
+        use std::os::fd::AsFd;
+        use std::os::unix::net::UnixListener;
+
+        let directory =
+            std::env::temp_dir().join(format!("et-terminal-socket-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("dest.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+
+        let (server, mut terminal) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (reply, request) = request_pair(&path).unwrap();
+        send_request(server.as_fd(), request.as_fd()).unwrap();
+        drop(request);
+        let close = Packet::new(TerminalPacketType::TerminalClose as u8, Vec::new());
+        let mut wire = Vec::new();
+        write_router_message(&mut wire, &close, RouterFraming::Upstream).unwrap();
+        (&server).write_all(&wire).unwrap();
+
+        let mut decoder = RouterStreamDecoder::new(RouterFraming::Upstream);
+        assert_eq!(
+            read_ready_packet(&mut terminal, &mut decoder).unwrap(),
+            Some(close)
+        );
+        assert!(wait_readable(
+            reply.as_fd(),
+            std::time::Instant::now() + std::time::Duration::from_secs(5)
+        )
+        .unwrap());
+        let mut stream = receive_socket(reply.as_fd()).unwrap().unwrap();
+        let (mut accepted, _) = listener.accept().unwrap();
+        stream.write_all(b"hi").unwrap();
+        let mut buffer = [0u8; 2];
+        accepted.read_exact(&mut buffer).unwrap();
+        assert_eq!(&buffer, b"hi");
+        let _ = std::fs::remove_dir_all(&directory);
     }
 }

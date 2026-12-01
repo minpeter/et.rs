@@ -208,6 +208,8 @@ jobs:
         with:
           pkgname: et-rs-bin
           pkgbuild: ./PKGBUILD
+          # pacman post_upgrade hook named by the PKGBUILD's install= line.
+          assets: ./scripts/aur/et-systemd.install
           commit_username: github-actions[bot]
           commit_email: 41898282+github-actions[bot]@users.noreply.github.com
           ssh_private_key: ${{ secrets.AUR_SSH_PRIVATE_KEY }}

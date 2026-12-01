@@ -234,6 +234,7 @@ fn register_resume(
             hadreversetunnels: None,
             disconnect_timeout_seconds: timeout,
             upstream_router_stream: None,
+            supports_socket_connect: None,
         }
         .encode_to_vec(),
     );

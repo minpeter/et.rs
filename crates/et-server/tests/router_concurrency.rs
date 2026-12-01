@@ -35,6 +35,7 @@ fn register(
         hadreversetunnels: None,
         disconnect_timeout_seconds: None,
         upstream_router_stream: None,
+        supports_socket_connect: None,
     };
     let packet = Packet::new(
         TerminalPacketType::TerminalUserInfo as u8,

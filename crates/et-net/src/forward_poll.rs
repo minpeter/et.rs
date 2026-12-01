@@ -1073,6 +1073,7 @@ impl Worker {
             self.defer_outbound_wake = true;
             self.flush_outbound_spill()?;
             self.expire_parked();
+            self.flush_unsent_requests()?;
             self.flush_held();
             self.flush_due_credits()?;
             self.defer_outbound_wake = false;
@@ -1673,6 +1674,7 @@ impl Engine {
         let prepared = self.guard(|engine| {
             engine.drain_commands(false)?;
             engine.worker.expire_parked();
+            engine.worker.flush_unsent_requests()?;
             engine.worker.flush_held();
             engine.worker.flush_due_credits()
         });
@@ -1780,6 +1782,18 @@ impl Engine {
                 engine.read_fresh_sources()?;
             }
             Ok(())
+        })
+    }
+
+    pub(crate) fn set_unix_connector(
+        &mut self,
+        connector: Option<std::sync::Arc<dyn crate::forward::UnixConnector>>,
+    ) -> Result<(), ForwardError> {
+        self.guard(|engine| {
+            engine.drain_commands(false)?;
+            engine
+                .worker
+                .handle_command(Command::SetUnixConnector(connector))
         })
     }
 

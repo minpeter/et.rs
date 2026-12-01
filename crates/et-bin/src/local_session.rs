@@ -854,10 +854,13 @@ where
                 }
             }
         }
+        // EternalTerminal #917: hold new forwards while the transport is down.
+        forwarder.set_peer_connected(connection.connected());
         if !connection.connected() {
             if runtime.stopping.is_none() && Instant::now() >= retry {
                 match reconnect(connection) {
                     Ok(ReconnectOutcome::Recovered) => {
+                        forwarder.set_peer_connected(true);
                         stream = connection.try_clone_stream().map_err(error)?;
                         clock.alive(Instant::now());
                         progressed = true;

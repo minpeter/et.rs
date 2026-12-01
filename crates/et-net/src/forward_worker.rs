@@ -103,12 +103,21 @@ pub(crate) enum Command {
         socket_id: i32,
         error: io::Error,
     },
+    /// The peer is reachable again: send the destination requests held while
+    /// it was not (EternalTerminal #917). Carries no state; the flag lives in
+    /// [`PeerLink`], so a dropped nudge only delays the flush to the next
+    /// command or timer.
+    PeerReachable,
     /// Replace the recorded OpenSSH session binds replayed on new connections
     /// to `agent_socket_path`. An empty list leaves forwarding unchanged.
     SetSshAgentSessionBinds {
         agent_socket_path: String,
         binds: Vec<Vec<u8>>,
     },
+    /// Route Unix destination connects through this connector
+    /// (EternalTerminal #934).
+    #[cfg(unix)]
+    SetUnixConnector(Option<Arc<dyn crate::forward::UnixConnector>>),
 }
 
 struct CommandQueueState {
@@ -192,6 +201,50 @@ pub(crate) fn command_channel(capacity: usize) -> (CommandSender, CommandReceive
     )
 }
 
+/// Whether the session's transport to the peer is live, shared between the
+/// session loop and the forwarding worker (EternalTerminal #917).
+///
+/// While it is down, newly accepted forwards stay parked locally and no
+/// destination request is written: one written then would sit in the
+/// recovery buffer and be replayed long after its connection expired.
+/// Held requests are sent, in accept order, once the link is back; a parked
+/// connection that hits its pending timeout first is closed and its request
+/// is never sent. Holds only a weak reference to the worker's queue, so a
+/// clone never keeps a stopped worker alive.
+#[derive(Clone)]
+pub struct PeerLink {
+    connected: Arc<AtomicBool>,
+    queue: std::sync::Weak<CommandQueue>,
+}
+
+impl PeerLink {
+    pub(crate) fn new(sender: &CommandSender) -> Self {
+        Self {
+            connected: Arc::new(AtomicBool::new(true)),
+            queue: Arc::downgrade(&sender.queue),
+        }
+    }
+
+    pub(crate) fn flag(&self) -> Arc<AtomicBool> {
+        self.connected.clone()
+    }
+
+    /// Record the transport state. Going from down to up wakes the worker
+    /// so it sends what it held. Cheap enough to call on every loop pass.
+    pub fn set_connected(&self, connected: bool) {
+        let was = self.connected.swap(connected, Ordering::AcqRel);
+        if connected && !was {
+            if let Some(queue) = self.queue.upgrade() {
+                queue.nudge();
+            }
+        }
+    }
+
+    pub fn connected(&self) -> bool {
+        self.connected.load(Ordering::Acquire)
+    }
+}
+
 impl Clone for CommandSender {
     fn clone(&self) -> Self {
         let mut state = self.queue.state.lock().unwrap();
@@ -212,6 +265,24 @@ impl Drop for CommandSender {
 }
 
 impl CommandQueue {
+    /// Queue a [`Command::PeerReachable`] without blocking and without
+    /// counting as a sender. A full queue means the worker is about to run
+    /// anyway, and it flushes held requests on every pass.
+    fn nudge(&self) {
+        let mut state = self.state.lock().unwrap();
+        if state.shutdown || !state.receiver_alive || state.commands.len() >= self.capacity {
+            return;
+        }
+        let was_empty = state.commands.is_empty();
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        state.commands.push_back(Command::PeerReachable);
+        if was_empty {
+            self.changed.notify_all();
+        }
+        #[cfg(unix)]
+        self.signal_wake(was_empty);
+    }
+
     /// Wake the Unix poll loop when a push transitions the queue from empty.
     /// Must be called with the state lock held; the byte write itself is
     /// non-blocking and idempotent because of the signalled flag.
@@ -372,11 +443,15 @@ impl CommandSender {
         }
     }
 
+    /// No queued command carries work. A [`Command::PeerReachable`] nudge
+    /// carries no state, so one left behind at shutdown abandons nothing.
     pub(crate) fn is_empty(&self) -> bool {
-        self.queue
-            .state
-            .lock()
-            .map_or(true, |state| state.commands.is_empty())
+        self.queue.state.lock().map_or(true, |state| {
+            state
+                .commands
+                .iter()
+                .all(|command| matches!(command, Command::PeerReachable))
+        })
     }
 
     #[cfg(windows)]
@@ -604,6 +679,7 @@ impl Drop for CommandReceiver {
 }
 
 pub(crate) struct WorkerChannels {
+    pub(crate) peer_connected: Arc<AtomicBool>,
     pub(crate) receiver: CommandReceiver,
     pub(crate) sender: CommandSender,
     pub(crate) outbound: channel::Sender<Outbound>,
@@ -635,6 +711,7 @@ pub(crate) fn run(
     #[cfg(windows)] control: (ListenerStop, Option<(u32, u32)>, Arc<AtomicBool>),
 ) {
     let WorkerChannels {
+        peer_connected,
         receiver: commands,
         sender: command_sender,
         outbound,
@@ -668,6 +745,7 @@ pub(crate) fn run(
         abandoned,
     )
     .and_then(|mut worker| {
+        worker.peer_connected = peer_connected;
         worker.listeners = listeners;
         worker.next_client_fd = next_client_fd;
         worker.wake_signalled = wake_signalled.clone();
@@ -698,6 +776,7 @@ pub(crate) fn run(
         abandoned,
     )
     .and_then(|mut worker| {
+        worker.peer_connected = peer_connected;
         worker.routes = routes;
         worker.direct_enabled = true;
         worker.run(
@@ -783,6 +862,11 @@ struct Worker {
     #[cfg(unix)]
     pub(super) outbound_wake_needed: bool,
     pending: HashMap<i32, PendingAccept>,
+    /// See [`PeerLink`]: false while the session's transport is down.
+    peer_connected: Arc<AtomicBool>,
+    /// Parked accepts whose destination request is not written yet, in
+    /// accept order (EternalTerminal #917).
+    unsent_requests: VecDeque<(i32, SocketEndpoint)>,
     connecting: HashSet<i32>,
     #[cfg(unix)]
     sources: HashMap<i32, poll::SocketIo>,
@@ -812,6 +896,9 @@ struct Worker {
     ssh_agent_session_binds: Vec<Vec<u8>>,
     /// Binds snapshotted for a destination connect that has not finished.
     pending_agent_binds: HashMap<i32, crate::ssh_agent_session_bind::PendingSessionBinds>,
+    /// Opens Unix destinations from the terminal's login session.
+    #[cfg(unix)]
+    unix_connector: Option<Arc<dyn crate::forward::UnixConnector>>,
 }
 
 struct PendingAccept {
@@ -900,6 +987,8 @@ impl Worker {
             #[cfg(unix)]
             outbound_wake_needed: false,
             pending: HashMap::new(),
+            peer_connected: Arc::new(AtomicBool::new(true)),
+            unsent_requests: VecDeque::new(),
             connecting: HashSet::new(),
             sources: HashMap::new(),
             destinations: HashMap::new(),
@@ -916,6 +1005,8 @@ impl Worker {
             ssh_agent_socket_path: String::new(),
             ssh_agent_session_binds: Vec::new(),
             pending_agent_binds: HashMap::new(),
+            #[cfg(unix)]
+            unix_connector: None,
         })
     }
 
@@ -1028,6 +1119,7 @@ impl Worker {
     fn run_loop(&mut self, commands: CommandReceiver) -> Result<(), ForwardError> {
         loop {
             self.expire_parked();
+            self.flush_unsent_requests()?;
             let command = match commands.recv_until(self.next_park_deadline()) {
                 RecvStatus::Command(command) => command,
                 RecvStatus::Timeout => continue,
@@ -1098,12 +1190,18 @@ impl Worker {
                 self.remove(role, socket_id);
                 self.send_data(role, socket_id, Vec::new(), true, Some(error.to_string()))
             }
+            Command::PeerReachable => self.flush_unsent_requests(),
             Command::SetSshAgentSessionBinds {
                 agent_socket_path,
                 binds,
             } => {
                 self.ssh_agent_socket_path = agent_socket_path;
                 self.ssh_agent_session_binds = binds;
+                Ok(())
+            }
+            #[cfg(unix)]
+            Command::SetUnixConnector(connector) => {
+                self.unix_connector = connector;
                 Ok(())
             }
         }
@@ -1646,7 +1744,8 @@ mod parked_forward_limits {
     use crossbeam_channel as channel;
     use et_core::packet::Packet;
     use et_core::proto::{
-        PortForwardData, PortForwardDestinationResponse, SocketEndpoint, TerminalPacketType,
+        PortForwardData, PortForwardDestinationRequest, PortForwardDestinationResponse,
+        SocketEndpoint, TerminalPacketType,
     };
     use prost::Message;
 
@@ -1804,5 +1903,228 @@ mod parked_forward_limits {
         for thread in harness.worker.threads.drain(..) {
             thread.join().unwrap();
         }
+    }
+
+    // EternalTerminal #917 (81e28e8, 2e789e9): accepted forwards are held
+    // while the peer is unreachable, sent in accept order once it is back,
+    // and dropped unsent if their connection closes first.
+
+    fn endpoint(port: i32) -> SocketEndpoint {
+        SocketEndpoint {
+            name: None,
+            port: Some(port),
+        }
+    }
+
+    fn park_to(worker: &mut Worker, client_fd: i32, port: i32, accepted: TcpStream) {
+        worker
+            .accepted(
+                client_fd,
+                endpoint(port),
+                PendingAccept::park(ForwardStream::Tcp(accepted), Vec::new(), None, false, false),
+            )
+            .unwrap();
+    }
+
+    fn set_peer(worker: &mut Worker, connected: bool) {
+        worker
+            .peer_connected
+            .store(connected, std::sync::atomic::Ordering::Release);
+        worker.flush_unsent_requests().unwrap();
+    }
+
+    fn requests(harness: &Harness) -> Vec<PortForwardDestinationRequest> {
+        let mut requests = Vec::new();
+        while let Ok(packet) = harness.outbound.try_recv() {
+            let packet = packet.unwrap();
+            assert_eq!(
+                packet.header(),
+                TerminalPacketType::PortForwardDestinationRequest as u8
+            );
+            requests.push(PortForwardDestinationRequest::decode(packet.payload()).unwrap());
+        }
+        requests
+    }
+
+    fn answer(worker: &mut Worker, client_fd: i32, socket_id: i32) {
+        worker
+            .handle_packet(Packet::new(
+                TerminalPacketType::PortForwardDestinationResponse as u8,
+                PortForwardDestinationResponse {
+                    clientfd: Some(client_fd),
+                    socketid: Some(socket_id),
+                    error: None,
+                    window: None,
+                }
+                .encode_to_vec(),
+            ))
+            .unwrap();
+    }
+
+    #[test]
+    fn destination_requests_are_held_while_the_peer_is_disconnected() {
+        let mut harness = harness();
+        set_peer(&mut harness.worker, false);
+        let (mut peer, accepted) = pair();
+        park_to(&mut harness.worker, 1, 9090, accepted);
+        assert!(requests(&harness).is_empty());
+        assert!(harness.worker.pending.contains_key(&1));
+        // The held connection stays open.
+        peer.set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let mut byte = [0u8; 1];
+        assert!(peer.read(&mut byte).is_err());
+        // Passes that keep the peer away do not leak the request either.
+        harness.worker.flush_unsent_requests().unwrap();
+        assert!(requests(&harness).is_empty());
+
+        set_peer(&mut harness.worker, true);
+        let sent = requests(&harness);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].fd, Some(1));
+        assert_eq!(sent[0].destination, Some(endpoint(9090)));
+        // Sent once; later passes do not repeat it.
+        harness.worker.flush_unsent_requests().unwrap();
+        assert!(requests(&harness).is_empty());
+        assert_eq!(harness.worker.unsent_request_count(), 0);
+    }
+
+    #[test]
+    fn held_requests_reach_the_right_connection_in_accept_order() {
+        let mut harness = harness();
+        set_peer(&mut harness.worker, false);
+        #[cfg_attr(windows, allow(unused_mut))]
+        let (mut first_peer, first) = pair();
+        park_to(&mut harness.worker, 1, 9090, first);
+        #[cfg_attr(windows, allow(unused_mut))]
+        let (mut second_peer, second) = pair();
+        park_to(&mut harness.worker, 2, 9091, second);
+        assert!(requests(&harness).is_empty());
+
+        set_peer(&mut harness.worker, true);
+        let sent = requests(&harness);
+        let order: Vec<_> = sent
+            .iter()
+            .map(|request| (request.fd, request.destination.clone()))
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                (Some(1), Some(endpoint(9090))),
+                (Some(2), Some(endpoint(9091)))
+            ]
+        );
+        answer(&mut harness.worker, sent[0].fd.unwrap(), 7);
+        answer(&mut harness.worker, sent[1].fd.unwrap(), 8);
+        assert!(harness.worker.sources.contains_key(&7));
+        assert!(harness.worker.sources.contains_key(&8));
+        #[cfg(unix)]
+        {
+            for (socket_id, text) in [(7, b"first".as_slice()), (8, b"second".as_slice())] {
+                harness
+                    .worker
+                    .handle_packet(Packet::new(
+                        TerminalPacketType::PortForwardData as u8,
+                        PortForwardData {
+                            sourcetodestination: Some(false),
+                            socketid: Some(socket_id),
+                            buffer: Some(text.to_vec()),
+                            error: None,
+                            closed: None,
+                            half_close: None,
+                            window: None,
+                        }
+                        .encode_to_vec(),
+                    ))
+                    .unwrap();
+            }
+            harness.worker.flush_queued_writes().unwrap();
+            let mut buffer = [0u8; 16];
+            let read = first_peer.read(&mut buffer).unwrap();
+            assert_eq!(&buffer[..read], b"first");
+            let read = second_peer.read(&mut buffer).unwrap();
+            assert_eq!(&buffer[..read], b"second");
+        }
+        harness.worker.flush_unsent_requests().unwrap();
+        assert!(requests(&harness).is_empty());
+        harness.worker.remove(super::Role::Source, 7);
+        harness.worker.remove(super::Role::Source, 8);
+        for thread in harness.worker.threads.drain(..) {
+            thread.join().unwrap();
+        }
+        drop((first_peer, second_peer));
+    }
+
+    #[test]
+    fn a_reconnect_after_the_deadline_never_requests_the_expired_connection() {
+        let mut harness = harness();
+        set_peer(&mut harness.worker, false);
+        let (mut expired_peer, expired) = pair();
+        park_to(&mut harness.worker, 1, 9090, expired);
+        harness.worker.expire_for_test(1);
+
+        // The reconnect nudge lands before the loop's own expiry pass.
+        set_peer(&mut harness.worker, true);
+        assert!(requests(&harness).is_empty());
+        let mut byte = [0u8; 1];
+        assert_eq!(expired_peer.read(&mut byte).unwrap(), 0);
+        assert_eq!(harness.worker.unsent_request_count(), 0);
+        assert!(!harness.worker.pending.contains_key(&1));
+    }
+
+    #[test]
+    fn held_requests_that_expire_while_disconnected_are_never_sent() {
+        let mut harness = harness();
+        set_peer(&mut harness.worker, false);
+        let (mut expired_peer, expired) = pair();
+        park_to(&mut harness.worker, 1, 9090, expired);
+        assert!(requests(&harness).is_empty());
+
+        harness.worker.expire_for_test(1);
+        harness.worker.expire_parked();
+        harness.worker.flush_unsent_requests().unwrap();
+        let mut byte = [0u8; 1];
+        assert_eq!(expired_peer.read(&mut byte).unwrap(), 0);
+        assert_eq!(harness.worker.unsent_request_count(), 0);
+
+        // A connection accepted after the peer returns is still requested,
+        // and only it.
+        set_peer(&mut harness.worker, true);
+        assert!(requests(&harness).is_empty());
+        let (_peer, accepted) = pair();
+        park_to(&mut harness.worker, 2, 9090, accepted);
+        let sent = requests(&harness);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].fd, Some(2));
+        answer(&mut harness.worker, 2, 7);
+        assert!(harness.worker.sources.contains_key(&7));
+        assert!(!harness.worker.pending.contains_key(&1));
+        harness.worker.remove(super::Role::Source, 7);
+        for thread in harness.worker.threads.drain(..) {
+            thread.join().unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn peer_link_wakes_the_worker_only_when_the_peer_comes_back() {
+        let (commands, receiver) = command_channel(4);
+        let link = super::PeerLink::new(&commands);
+        assert!(link.connected());
+        link.set_connected(false);
+        assert!(!link.connected());
+        assert!(receiver.recv_timeout(Duration::from_millis(20)).is_err());
+        link.set_connected(true);
+        assert!(matches!(
+            receiver.recv_timeout(Duration::from_secs(1)),
+            Ok(super::Command::PeerReachable)
+        ));
+        // Already connected: no second nudge.
+        link.set_connected(true);
+        assert!(receiver.recv_timeout(Duration::from_millis(20)).is_err());
+        // A stopped worker is never kept alive by the link.
+        drop((commands, receiver));
+        link.set_connected(false);
+        link.set_connected(true);
     }
 }

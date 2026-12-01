@@ -276,7 +276,8 @@ enum UpstreamMessage {
     Close,
 }
 
-/// Upstream `TerminalServer` writes exactly these three types to a terminal.
+/// Upstream `TerminalServer` writes exactly these three types to a terminal,
+/// plus the bare `TERMINAL_SOCKET_CONNECT` (#934) the decoder reads itself.
 fn upstream_router_message(header: u8) -> Option<UpstreamMessage> {
     use et_core::proto::TerminalPacketType;
     if header == TerminalPacketType::TerminalBuffer as u8
@@ -825,7 +826,36 @@ impl RouterStreamDecoder {
                 }
                 Ok(packet)
             }
-            RouterStream::Upstream(decoder) => decoder.read_from(reader),
+            RouterStream::Upstream(decoder) => decoder.read_from(reader, None),
+        }
+    }
+
+    /// [`read_from`](Self::read_from) for the router socket itself. On Linux
+    /// the upstream type byte is read with `recvmsg`, so the request
+    /// descriptor `etserver` attaches to `TERMINAL_SOCKET_CONNECT`
+    /// (EternalTerminal #934) is kept for
+    /// [`take_socket_request`](Self::take_socket_request); any other
+    /// descriptor is closed.
+    #[cfg(unix)]
+    pub fn read_from_socket(
+        &mut self,
+        socket: &std::os::unix::net::UnixStream,
+    ) -> Result<Option<Packet>, LocalPacketError> {
+        use std::os::fd::AsFd;
+        if let RouterStream::Upstream(decoder) = &mut self.0 {
+            return decoder.read_from(&mut &*socket, Some(socket.as_fd()));
+        }
+        self.read_from(&mut &*socket)
+    }
+
+    /// The request descriptor that came with the last
+    /// `TERMINAL_SOCKET_CONNECT` read by
+    /// [`read_from_socket`](Self::read_from_socket).
+    #[cfg(target_os = "linux")]
+    pub fn take_socket_request(&mut self) -> Option<std::os::fd::OwnedFd> {
+        match &mut self.0 {
+            RouterStream::Packets(_) => None,
+            RouterStream::Upstream(decoder) => decoder.socket_request.take(),
         }
     }
 }
@@ -840,16 +870,47 @@ struct UpstreamRouterDecoder {
     body_len: Option<usize>,
     payload: Vec<u8>,
     filled: usize,
+    /// Descriptor attached to the last `TERMINAL_SOCKET_CONNECT`.
+    #[cfg(target_os = "linux")]
+    socket_request: Option<std::os::fd::OwnedFd>,
 }
 
 impl UpstreamRouterDecoder {
-    fn read_from<R: Read>(&mut self, reader: &mut R) -> Result<Option<Packet>, LocalPacketError> {
+    fn read_from<R: Read>(
+        &mut self,
+        reader: &mut R,
+        #[cfg(unix)] socket: Option<std::os::fd::BorrowedFd<'_>>,
+        #[cfg(not(unix))] _socket: Option<()>,
+    ) -> Result<Option<Packet>, LocalPacketError> {
         let header = match self.header {
             Some(header) => header,
             None => {
                 let mut byte = [0u8; 1];
-                if read_ready(reader, &mut byte)?.is_none() {
+                #[cfg(target_os = "linux")]
+                if let Some(socket) = socket {
+                    match crate::terminal_socket::read_command(socket) {
+                        Ok(None) => return Ok(None),
+                        Ok(Some((command, request))) => {
+                            byte[0] = command;
+                            self.socket_request = request;
+                        }
+                        Err(error) => return Err(LocalPacketError::Io(error)),
+                    }
+                } else if read_ready(reader, &mut byte)?.is_none() {
                     return Ok(None);
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    #[cfg(unix)]
+                    let _ = socket;
+                    if read_ready(reader, &mut byte)?.is_none() {
+                        return Ok(None);
+                    }
+                }
+                // EternalTerminal #934: a bare type byte; its descriptor, if
+                // any, rode along with it.
+                if byte[0] == et_core::proto::TerminalPacketType::TerminalSocketConnect as u8 {
+                    return Ok(Some(Packet::new(byte[0], Vec::new())));
                 }
                 match upstream_router_message(byte[0]) {
                     Some(UpstreamMessage::Close) => {

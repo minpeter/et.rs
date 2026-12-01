@@ -29,6 +29,9 @@ provides=('et-rs')
 conflicts=('et-rs' 'eternal-terminal' 'eternal-terminal-git')
 options=('!strip' '!debug')
 backup=('etc/et.cfg')
+# Restart a running etserver on upgrade (EternalTerminal #912). The release
+# workflow ships scripts/aur/et-systemd.install beside this PKGBUILD.
+install=et-systemd.install
 source_x86_64=("\$pkgname-\$pkgver-x86_64.tar.gz::\$url/releases/download/et@\$pkgver/et-\$pkgver-x86_64-unknown-linux-gnu.tar.gz")
 source_aarch64=("\$pkgname-\$pkgver-aarch64.tar.gz::\$url/releases/download/et@\$pkgver/et-\$pkgver-aarch64-unknown-linux-gnu.tar.gz")
 sha256sums_x86_64=('${x86}')

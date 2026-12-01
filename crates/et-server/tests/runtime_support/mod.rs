@@ -130,6 +130,18 @@ impl TestRuntime {
     }
 
     pub fn register_as(&self, id: &str, passkey: &str, kind: TerminalKind) -> UnixStream {
+        self.register_with(id, passkey, kind, false)
+    }
+
+    /// [`register_as`](Self::register_as), advertising EternalTerminal #934's
+    /// `supports_socket_connect` when `socket_connect` is set.
+    pub fn register_with(
+        &self,
+        id: &str,
+        passkey: &str,
+        kind: TerminalKind,
+        socket_connect: bool,
+    ) -> UnixStream {
         let mut stream = UnixStream::connect(self.dir.socket()).unwrap();
         let uid = i64::from(rustix::process::getuid().as_raw());
         let gid = i64::from(rustix::process::getgid().as_raw());
@@ -143,6 +155,7 @@ impl TestRuntime {
             hadreversetunnels: None,
             disconnect_timeout_seconds: None,
             upstream_router_stream: (kind == TerminalKind::Etrs).then_some(true),
+            supports_socket_connect: socket_connect.then_some(true),
         };
         let packet = Packet::new(
             TerminalPacketType::TerminalUserInfo as u8,

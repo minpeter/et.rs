@@ -113,6 +113,7 @@ fn register_resumed(
         ptyactive: Some(true),
         disconnect_timeout_seconds: timeout,
         upstream_router_stream: (kind == TerminalKind::Etrs).then_some(true),
+        supports_socket_connect: None,
         ..TerminalUserInfo::default()
     };
     write_local_packet(

@@ -107,8 +107,22 @@ pub(crate) fn run(
     terminal: LocalStream,
     forwarder: Forwarder,
     framing: RouterFraming,
+    socket_connect: bool,
 ) -> Result<(), SessionError> {
-    run_mode(session, terminal, forwarder, BridgeMode::Terminal(framing))
+    let mode = BridgeMode::Terminal(framing);
+    #[cfg(unix)]
+    {
+        let sockets = TerminalSockets::new(
+            &forwarder,
+            socket_connect && framing == RouterFraming::Upstream,
+        );
+        run_mode_poll(session, terminal, forwarder, mode, sockets)
+    }
+    #[cfg(windows)]
+    {
+        let _ = socket_connect;
+        run_mode_windows(session, terminal, forwarder, mode)
+    }
 }
 
 pub(crate) fn run_mode(
@@ -118,9 +132,80 @@ pub(crate) fn run_mode(
     mode: BridgeMode,
 ) -> Result<(), SessionError> {
     #[cfg(unix)]
-    return run_mode_poll(session, terminal, forwarder, mode);
+    return run_mode_poll(
+        session,
+        terminal,
+        forwarder,
+        mode,
+        TerminalSockets::default(),
+    );
     #[cfg(windows)]
     return run_mode_windows(session, terminal, forwarder, mode);
+}
+
+/// Forwarded Unix destinations opened from the terminal's SSH login session
+/// (EternalTerminal #934). Forwarding threads queue requests; this bridge,
+/// the only writer of the router stream, sends them between messages.
+#[cfg(unix)]
+#[derive(Default)]
+struct TerminalSockets {
+    #[cfg(target_os = "linux")]
+    requests: Option<Arc<et_net::terminal_socket::TerminalSocketRequests>>,
+}
+
+#[cfg(unix)]
+impl TerminalSockets {
+    fn new(forwarder: &Forwarder, enabled: bool) -> Self {
+        #[cfg(target_os = "linux")]
+        if enabled {
+            if let Ok(requests) = et_net::terminal_socket::TerminalSocketRequests::new() {
+                let requests = Arc::new(requests);
+                let connector: Arc<dyn et_net::forward::UnixConnector> = requests.clone();
+                if forwarder.set_unix_connector(Some(connector)).is_ok() {
+                    return Self {
+                        requests: Some(requests),
+                    };
+                }
+            }
+        }
+        let _ = (forwarder, enabled);
+        Self::default()
+    }
+
+    fn wake(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        #[cfg(target_os = "linux")]
+        return self.requests.as_ref().map(|requests| requests.wake());
+        #[cfg(not(target_os = "linux"))]
+        None
+    }
+
+    fn wants_write(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        return self
+            .requests
+            .as_ref()
+            .is_some_and(|requests| requests.has_queued());
+        #[cfg(not(target_os = "linux"))]
+        false
+    }
+
+    fn drain_wake(&self) {
+        #[cfg(target_os = "linux")]
+        if let Some(requests) = &self.requests {
+            requests.drain_wake();
+        }
+    }
+
+    /// Send queued requests. Only at a router message boundary.
+    fn flush(&self, terminal: &LocalStream) {
+        #[cfg(target_os = "linux")]
+        if let Some(requests) = &self.requests {
+            use std::os::fd::AsFd;
+            requests.flush(terminal.as_fd());
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = terminal;
+    }
 }
 
 /// Readiness-driven bridge, mirroring upstream's `select()` loop.
@@ -135,6 +220,7 @@ fn run_mode_poll(
     mut terminal: LocalStream,
     forwarder: Forwarder,
     mode: BridgeMode,
+    sockets: TerminalSockets,
 ) -> Result<(), SessionError> {
     terminal.set_nonblocking(true).map_err(SessionError::Io)?;
     let mut wake = session.take_wake_reader()?;
@@ -176,6 +262,9 @@ fn run_mode_poll(
         if session.is_shutting_down() || session.retire_if_unreachable()? {
             return Ok(());
         }
+        // EternalTerminal #917: while the client is away, accepted forwards
+        // are held instead of queueing requests a reconnect would replay.
+        forwarder.set_peer_connected(connected);
         // Retry the held packet first: draining the forwarder's outbound
         // queue below is what frees worker capacity, so this makes progress
         // every iteration instead of deadlocking on a blocking send.
@@ -226,7 +315,7 @@ fn run_mode_poll(
             pending_terminal.is_none()
                 && held_terminal.is_empty()
                 && session.can_buffer_write((READ_BUFFER * 2) as i64)?,
-            pending_local.is_some(),
+            pending_local.is_some() || sockets.wants_write(),
             terminal_closing,
         );
         if pending_outbound.is_empty() {
@@ -251,6 +340,9 @@ fn run_mode_poll(
             output_state.deadline,
             output_state.wake,
         );
+        // A write above may have found the client gone: hold forwards
+        // accepted while this loop waits (EternalTerminal #917).
+        forwarder.set_peer_connected(connected);
         // A disconnected client's timeout must fire without any other event.
         if let Some(expiry) = session.disconnect_deadline(connected) {
             client_policy.1 = wait_until(client_policy.1, expiry);
@@ -271,8 +363,12 @@ fn run_mode_poll(
             terminal_flags,
             client_policy,
             pending_outbound.is_empty().then_some(&fast_poll),
+            sockets.wake(),
         )?;
         idle.after_wait(ready, Instant::now());
+        // Requests are sent below, at a message boundary; POLLOUT covers a
+        // router that is full.
+        sockets.drain_wake();
         let woken = wake_events.intersects(PollFlags::IN | PollFlags::HUP);
         if woken {
             drain(&mut wake)?;
@@ -286,6 +382,7 @@ fn run_mode_poll(
             }
             (connected, connection_generation) = session.connection_state()?;
             session.note_bridge_generation(connection_generation)?;
+            forwarder.set_peer_connected(connected);
         }
         terminal_closing |= terminal_events.intersects(PollFlags::HUP | PollFlags::ERR);
         if pending_local.is_some() && terminal_events.contains(PollFlags::OUT) {
@@ -310,6 +407,9 @@ fn run_mode_poll(
                 }
                 Err(error) => return Err(SessionError::Io(error)),
             }
+        }
+        if pending_local.is_none() {
+            sockets.flush(&terminal);
         }
         if pending_terminal.is_none()
             && (!terminal_eof || !held_terminal.is_empty())
@@ -663,6 +763,9 @@ fn run_mode_windows(
         if session.is_shutting_down() || session.retire_if_unreachable()? {
             return Ok(());
         }
+        // EternalTerminal #917: while the client is away, accepted forwards
+        // are held instead of queueing requests a reconnect would replay.
+        forwarder.set_peer_connected(connected);
         if close_expired_disconnect(
             &session,
             &mut terminal,
@@ -715,6 +818,8 @@ fn run_mode_windows(
                 progress |= pending_terminal.is_none();
             }
         }
+        // A write above may have found the client gone (EternalTerminal #917).
+        forwarder.set_peer_connected(connected);
 
         // Connection state changes are announced through the wake channel.
         if drain_available(&mut wake)? {
@@ -723,6 +828,7 @@ fn run_mode_windows(
             }
             (connected, connection_generation) = session.connection_state()?;
             session.note_bridge_generation(connection_generation)?;
+            forwarder.set_peer_connected(connected);
             progress = true;
         }
 
@@ -1093,6 +1199,7 @@ fn connection_ended(error: &io::Error) -> bool {
 /// One poll; returns the terminal, wake, forwarding wake and client events,
 /// and whether any descriptor (forwarded sockets included) was ready.
 #[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
 fn wait(
     terminal: &LocalStream,
     wake: &LocalStream,
@@ -1101,6 +1208,7 @@ fn wait(
     terminal_flags: Option<PollFlags>,
     client_policy: (PollFlags, Option<Duration>),
     fast_poll: Option<&et_net::forward::FastPollState>,
+    socket_wake: Option<std::os::fd::BorrowedFd<'_>>,
 ) -> Result<(PollFlags, PollFlags, PollFlags, PollFlags, bool), SessionError> {
     let (client_flags, timeout) = client_policy;
     // Forwarding timers (parked accepts) and packets it already holds bound
@@ -1119,6 +1227,11 @@ fn wait(
         PollFd::new(wake, PollFlags::IN | PollFlags::HUP),
         PollFd::new(forward_wake, PollFlags::IN | PollFlags::HUP),
     ];
+    // Queued terminal socket requests; the bridge drains it when it flushes.
+    if let Some(socket_wake) = socket_wake.as_ref() {
+        descriptors.push(PollFd::new(socket_wake, PollFlags::IN));
+    }
+    let terminal_index = descriptors.len();
     if let Some(flags) = terminal_flags {
         descriptors.push(PollFd::new(terminal, flags));
     }
@@ -1143,7 +1256,7 @@ fn wait(
         fast_poll.record_revents(&descriptors[fast_offset..]);
     }
     let terminal_events = match terminal_flags {
-        Some(_) => descriptors[2].revents(),
+        Some(_) => descriptors[terminal_index].revents(),
         None => PollFlags::empty(),
     };
     Ok((

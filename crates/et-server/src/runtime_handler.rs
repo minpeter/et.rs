@@ -15,8 +15,8 @@ use et_core::proto::{
 use et_core::PROTOCOL_VERSION;
 use et_net::connection::{Connection, RecoveryExchange, DEFAULT_RECOVERY_TIMEOUT};
 use et_net::handshake::{
-    protocol_matches, read_request_deadline, reset_intent, supports_challenge, write_response,
-    HANDSHAKE_TIMEOUT, MAX_HANDSHAKE_PROTO_LEN,
+    protocol_matches, read_request_deadline, reset_intent, software_for_log, supports_challenge,
+    write_response, HANDSHAKE_TIMEOUT, MAX_HANDSHAKE_PROTO_LEN, SOFTWARE,
 };
 use et_net::local_packet::{write_local_packet, write_local_packet_cancelled};
 use prost::Message;
@@ -94,7 +94,13 @@ pub(crate) fn handle(
             return;
         }
     };
+    // EternalTerminal #936: log-only, bounded and printable; never trusted.
+    let client_software = software_for_log(request.client_software.as_deref());
     if !protocol_matches(&request) {
+        crate::diag::info(format!(
+            "client protocol {} != server {PROTOCOL_VERSION} from {peer} clientSoftware={client_software}",
+            request.version.unwrap_or_default()
+        ));
         let client_id = request
             .client_id
             .as_deref()
@@ -133,6 +139,9 @@ pub(crate) fn handle(
         );
         return;
     };
+    crate::diag::info(format!(
+        "Got client with id: {id} from {peer} clientSoftware={client_software}"
+    ));
     let mut registration = match core.registry.get(&id) {
         Ok(Some(registration)) => registration,
         Ok(None) | Err(_) => {
@@ -962,6 +971,7 @@ fn authenticate_client(
             reset_required: None,
             reset_proof: None,
             reset_salt: None,
+            server_software: Some(SOFTWARE.to_owned()),
         },
     )
     .map_err(|_| AuthError::Io)?;
@@ -994,6 +1004,7 @@ fn send_decision(
         reset_required: None,
         reset_proof: None,
         reset_salt: None,
+        server_software: Some(SOFTWARE.to_owned()),
     };
     if let Some(decision) = decision {
         let proof = reset_decision_proof(
@@ -1249,6 +1260,7 @@ fn reject(
             reset_required: None,
             reset_proof: None,
             reset_salt: None,
+            server_software: Some(SOFTWARE.to_owned()),
         },
     );
 }

@@ -16,6 +16,9 @@ message ConnectRequest {
   // Set by clients that implement the authChallenge/ConnectAuth exchange.
   // Servers answer requests without it using the protocol-6 handshake.
   optional bool supportsChallenge = 4 [default = false];
+  // Field 5 matches EternalTerminal #936. Optional peer software identifier,
+  // logged only (bounded, printable). Peers that omit it log as "unknown".
+  optional string clientSoftware = 5;
 }
 
 enum ConnectStatus {
@@ -38,6 +41,8 @@ message ConnectResponse {
   // Exact salt used by the following reset recovery. It is authenticated by
   // resetProof and must be echoed by both SequenceHeaders.
   optional bytes resetSalt = 6;
+  // Field 7 matches EternalTerminal #936. Logged only, never trusted.
+  optional string serverSoftware = 7;
 }
 
 message ConnectAuth {

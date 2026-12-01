@@ -74,6 +74,7 @@ fn fresh_bootstrap_rejects_returning_status() {
         reset_proof: None,
         reset_required: None,
         reset_salt: None,
+        server_software: None,
     };
     assert!(matches!(
         accept_response(response),
@@ -91,6 +92,7 @@ fn reconnect_accepts_only_returning_or_ended_sessions() {
             reset_proof: None,
             reset_required: None,
             reset_salt: None,
+            server_software: None,
         })
         .unwrap(),
         ReconnectStatus::Recover { salt: None }
@@ -103,6 +105,7 @@ fn reconnect_accepts_only_returning_or_ended_sessions() {
             reset_proof: None,
             reset_required: None,
             reset_salt: None,
+            server_software: None,
         })
         .unwrap(),
         ReconnectStatus::SessionEnded
@@ -115,6 +118,7 @@ fn reconnect_accepts_only_returning_or_ended_sessions() {
             reset_proof: None,
             reset_required: None,
             reset_salt: None,
+            server_software: None,
         }),
         Err(ClientError::ServerRejected { .. })
     ));
@@ -126,6 +130,7 @@ fn reconnect_accepts_only_returning_or_ended_sessions() {
             reset_proof: None,
             reset_required: None,
             reset_salt: None,
+            server_software: None,
         }),
         Err(ClientError::ProtocolMismatch(_))
     ));

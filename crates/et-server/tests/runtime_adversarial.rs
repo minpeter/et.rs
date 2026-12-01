@@ -750,6 +750,7 @@ fn capped_malformed_unknown_and_mismatched_handshakes_are_typed() {
             version: Some(5),
             reset_intent: None,
             supports_challenge: None,
+            client_software: None,
         },
     )
     .unwrap();
@@ -757,6 +758,38 @@ fn capped_malformed_unknown_and_mismatched_handshakes_are_typed() {
     assert_eq!(
         response.status,
         Some(ConnectStatus::MismatchedProtocol as i32)
+    );
+    server.runtime.shutdown().unwrap();
+}
+
+/// EternalTerminal #936: every ConnectResponse names this server build, for
+/// both peers that send `clientSoftware` and pre-#936 peers that do not, and
+/// an absurd identifier is only logged, never rejected.
+#[test]
+fn connect_responses_carry_server_software_for_old_and_new_clients() {
+    let mut server = TestRuntime::start();
+    let _terminal = server.register(ID_A, KEY_A);
+
+    let mut legacy = TcpStream::connect(server.address).unwrap();
+    bound(&legacy);
+    write_proto(&mut legacy, &client_request("unknownunknown00")).unwrap();
+    let response: ConnectResponse = read_proto_limited(&mut legacy, 64 * 1024).unwrap();
+    assert_eq!(response.status, Some(ConnectStatus::InvalidKey as i32));
+    assert_eq!(
+        response.server_software.as_deref(),
+        Some(et_net::handshake::SOFTWARE)
+    );
+
+    let mut current = TcpStream::connect(server.address).unwrap();
+    bound(&current);
+    let mut request = et_net::handshake::client_request_challenge(ID_A, false);
+    request.client_software = Some(format!("et/\u{1b}[2J{}", "x".repeat(4000)));
+    write_proto(&mut current, &request).unwrap();
+    let challenge: ConnectResponse = read_proto_limited(&mut current, 64 * 1024).unwrap();
+    assert!(challenge.auth_challenge.is_some());
+    assert_eq!(
+        challenge.server_software.as_deref(),
+        Some(et_net::handshake::SOFTWARE)
     );
     server.runtime.shutdown().unwrap();
 }

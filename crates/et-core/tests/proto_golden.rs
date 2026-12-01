@@ -29,6 +29,7 @@ fn connect_request_minimal() {
         version: Some(6),
         reset_intent: None,
         supports_challenge: None,
+        client_software: None,
     };
     assert_eq!(enc(&r), *f.get("proto_connectrequest_minimal").unwrap());
 }
@@ -41,6 +42,7 @@ fn connect_request_empty_id_serializes_field() {
         version: Some(6),
         reset_intent: None,
         supports_challenge: None,
+        client_software: None,
     };
     assert_eq!(enc(&r), *f.get("proto_connectrequest_emptyid").unwrap());
 }
@@ -55,6 +57,7 @@ fn connect_response_statuses() {
         reset_proof: None,
         reset_required: None,
         reset_salt: None,
+        server_software: None,
     };
     assert_eq!(
         enc(&s(et::ConnectStatus::NewClient)),
@@ -68,6 +71,7 @@ fn connect_response_statuses() {
             reset_proof: None,
             reset_required: None,
             reset_salt: None,
+            server_software: None,
         }),
         *f.get("proto_connectresponse_returning_err").unwrap()
     );
@@ -294,6 +298,7 @@ fn challenge_reset_and_session_fields_use_upstream_tags() {
         version: Some(6),
         reset_intent: Some(true),
         supports_challenge: Some(true),
+        client_software: None,
     };
     // Existing minimal request bytes, then field 3 bool and field 4 bool.
     let request_bytes = [
@@ -360,4 +365,65 @@ fn challenge_reset_and_session_fields_use_upstream_tags() {
     };
     assert_eq!(enc(&info), [0x30, 0x01, 0x38, 0x01]);
     expect("proto_terminalinfo_kill_v1", &enc(&info));
+}
+
+/// EternalTerminal #936: optional peer software identifiers. Bytes come from
+/// the upstream C++ encoder; the same bytes parse under the pre-#936 C++
+/// schema (unknown fields), and pre-#936 bytes parse here with the field unset.
+#[test]
+fn connect_handshake_software_identifiers_match_upstream_and_stay_optional() {
+    let f = fixtures();
+    let request = et::ConnectRequest {
+        client_id: Some("client-1".into()),
+        version: Some(6),
+        reset_intent: None,
+        supports_challenge: Some(true),
+        client_software: Some("et/7.1.1".into()),
+    };
+    let request_bytes = f.get("proto_connectrequest_clientsoftware").unwrap();
+    assert_eq!(enc(&request), *request_bytes);
+    assert_eq!(
+        <et::ConnectRequest as prost::Message>::decode(request_bytes.as_slice()).unwrap(),
+        request
+    );
+
+    let challenge = et::ConnectResponse {
+        auth_challenge: Some(vec![0x5a; 4]),
+        server_software: Some("et/7.1.1".into()),
+        ..Default::default()
+    };
+    let challenge_bytes = f
+        .get("proto_connectresponse_challenge_serversoftware")
+        .unwrap();
+    assert_eq!(enc(&challenge), *challenge_bytes);
+    assert_eq!(
+        <et::ConnectResponse as prost::Message>::decode(challenge_bytes.as_slice()).unwrap(),
+        challenge
+    );
+
+    let new_client = et::ConnectResponse {
+        status: Some(et::ConnectStatus::NewClient as i32),
+        server_software: Some("et.rs/0.0.47".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        enc(&new_client),
+        *f.get("proto_connectresponse_newclient_serversoftware")
+            .unwrap()
+    );
+
+    // A peer that predates #936 sends neither field.
+    let legacy_request = <et::ConnectRequest as prost::Message>::decode(
+        f.get("proto_connectrequest_minimal").unwrap().as_slice(),
+    )
+    .unwrap();
+    assert_eq!(legacy_request.client_software, None);
+    assert_eq!(legacy_request.client_id.as_deref(), Some("client-1"));
+    let legacy_response = <et::ConnectResponse as prost::Message>::decode(
+        f.get("proto_connectresponse_newclient_onlystatus")
+            .unwrap()
+            .as_slice(),
+    )
+    .unwrap();
+    assert_eq!(legacy_response.server_software, None);
 }

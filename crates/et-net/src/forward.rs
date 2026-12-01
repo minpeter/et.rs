@@ -22,6 +22,7 @@ use crate::forward_io::{spawn_listener, ListenerStop};
 use crate::forward_worker::poll::{
     Engine, EngineFd, HandoverLink, ListenerEntry, ListenerRegistry,
 };
+pub use crate::forward_worker::PeerLink;
 use crate::forward_worker::{
     command_channel, run, Command, CommandSender, TryCommandError, WorkerChannels,
 };
@@ -447,6 +448,8 @@ impl FastPollState {
 }
 
 pub struct Forwarder {
+    /// Transport state the session loop reports (EternalTerminal #917).
+    peer_link: PeerLink,
     commands: CommandSender,
     outbound: channel::Receiver<Outbound>,
     priority: channel::Receiver<Outbound>,
@@ -635,6 +638,8 @@ fn start_forwarder_hook(
     #[cfg(windows)]
     let listener_stop_reader = listener_stop.clone();
     let worker_commands = commands_tx.clone();
+    let peer_link = PeerLink::new(&commands_tx);
+    let worker_peer_connected = peer_link.flag();
     let stdio_open = sources
         .iter()
         .any(|source| source.stdio)
@@ -684,6 +689,7 @@ fn start_forwarder_hook(
                 run(
                     worker_sources,
                     WorkerChannels {
+                        peer_connected: worker_peer_connected,
                         receiver: commands_rx,
                         sender: worker_commands,
                         outbound: outbound_tx,
@@ -709,6 +715,7 @@ fn start_forwarder_hook(
                 run(
                     worker_sources,
                     WorkerChannels {
+                        peer_connected: worker_peer_connected,
                         receiver: commands_rx,
                         sender: worker_commands,
                         outbound: outbound_tx,
@@ -729,6 +736,7 @@ fn start_forwarder_hook(
     #[cfg(unix)]
     let _ = next_client_fd;
     let forwarder = Forwarder {
+        peer_link,
         commands: commands_tx,
         outbound: outbound_rx,
         priority: priority_rx,
@@ -1309,6 +1317,21 @@ impl Forwarder {
                 binds,
             })
             .map_err(|_| ForwardError::Unavailable)
+    }
+
+    /// Report whether the session's transport to the peer is live. While it
+    /// is not, newly accepted forwards are held locally and their
+    /// destination requests are only written once it is back, so a reconnect
+    /// never replays requests for connections that already expired
+    /// (EternalTerminal #917). Forwarders start connected.
+    pub fn set_peer_connected(&self, connected: bool) {
+        self.peer_link.set_connected(connected);
+    }
+
+    /// A handle for code that learns of disconnects without access to the
+    /// forwarder (e.g. a reconnect callback).
+    pub fn peer_link(&self) -> PeerLink {
+        self.peer_link.clone()
     }
 
     pub fn shutdown(mut self) -> Result<(), ForwardError> {

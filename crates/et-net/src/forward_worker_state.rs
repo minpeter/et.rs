@@ -111,14 +111,48 @@ impl Worker {
             return Ok(());
         }
         self.pending.insert(client_fd, pending);
-        self.emit(
-            TerminalPacketType::PortForwardDestinationRequest as u8,
-            PortForwardDestinationRequest {
-                destination: Some(destination),
-                fd: Some(client_fd),
-                window: Some(advertised_window()),
-            },
-        )
+        self.unsent_requests.push_back((client_fd, destination));
+        self.flush_unsent_requests()
+    }
+
+    /// Write the held destination requests, in accept order, if the peer is
+    /// reachable (EternalTerminal #917). A request whose parked connection
+    /// already closed (pending timeout, teardown) is dropped unsent, whether
+    /// or not the peer is back, so a reconnect never replays it.
+    pub(super) fn flush_unsent_requests(&mut self) -> Result<(), ForwardError> {
+        let connected = self
+            .peer_connected
+            .load(std::sync::atomic::Ordering::Acquire);
+        let mut held = std::collections::VecDeque::new();
+        while let Some((client_fd, destination)) = self.unsent_requests.pop_front() {
+            if !self.pending.contains_key(&client_fd) {
+                // Its connection closed before the peer was reachable.
+                continue;
+            }
+            if !connected {
+                held.push_back((client_fd, destination));
+                continue;
+            }
+            if let Err(error) = self.emit(
+                TerminalPacketType::PortForwardDestinationRequest as u8,
+                PortForwardDestinationRequest {
+                    destination: Some(destination),
+                    fd: Some(client_fd),
+                    window: Some(advertised_window()),
+                },
+            ) {
+                held.append(&mut self.unsent_requests);
+                self.unsent_requests = held;
+                return Err(error);
+            }
+        }
+        self.unsent_requests = held;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn unsent_request_count(&self) -> usize {
+        self.unsent_requests.len()
     }
 
     pub(super) fn connected(

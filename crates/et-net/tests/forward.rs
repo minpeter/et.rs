@@ -1130,3 +1130,39 @@ fn request_on(host: &str, source: u16, destination: u16) -> PortForwardSourceReq
         environmentvariable: None,
     }
 }
+
+/// EternalTerminal #917: a forward accepted while the session transport is
+/// down produces no destination request (one written then would sit in the
+/// recovery buffer and be replayed); the request goes out once, in accept
+/// order, when the transport is back.
+#[test]
+fn forwards_accepted_while_the_peer_is_down_are_requested_once_it_is_back() {
+    let port = reserve_port();
+    let source = Forwarder::start(vec![request(port, 79)]).unwrap();
+    source.set_peer_connected(false);
+    let _first = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    let _second = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    assert!(
+        source.wait_outbound(Duration::from_millis(500)).is_err(),
+        "a destination request was written while the peer was down"
+    );
+
+    source.set_peer_connected(true);
+    let first =
+        PortForwardDestinationRequest::decode(source.wait_outbound(TIMEOUT).unwrap().payload())
+            .unwrap();
+    let second =
+        PortForwardDestinationRequest::decode(source.wait_outbound(TIMEOUT).unwrap().payload())
+            .unwrap();
+    assert!(first.fd.unwrap() < second.fd.unwrap(), "accept order");
+    assert_eq!(first.destination.unwrap().port, Some(79));
+    assert!(source.wait_outbound(Duration::from_millis(200)).is_err());
+
+    // A forward accepted while connected is requested at once.
+    let _third = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    let third =
+        PortForwardDestinationRequest::decode(source.wait_outbound(TIMEOUT).unwrap().payload())
+            .unwrap();
+    assert!(third.fd.unwrap() > second.fd.unwrap());
+    source.shutdown().unwrap();
+}

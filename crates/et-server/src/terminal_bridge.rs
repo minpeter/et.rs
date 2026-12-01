@@ -176,6 +176,9 @@ fn run_mode_poll(
         if session.is_shutting_down() || session.retire_if_unreachable()? {
             return Ok(());
         }
+        // EternalTerminal #917: while the client is away, accepted forwards
+        // are held instead of queueing requests a reconnect would replay.
+        forwarder.set_peer_connected(connected);
         // Retry the held packet first: draining the forwarder's outbound
         // queue below is what frees worker capacity, so this makes progress
         // every iteration instead of deadlocking on a blocking send.
@@ -286,6 +289,7 @@ fn run_mode_poll(
             }
             (connected, connection_generation) = session.connection_state()?;
             session.note_bridge_generation(connection_generation)?;
+            forwarder.set_peer_connected(connected);
         }
         terminal_closing |= terminal_events.intersects(PollFlags::HUP | PollFlags::ERR);
         if pending_local.is_some() && terminal_events.contains(PollFlags::OUT) {
@@ -663,6 +667,9 @@ fn run_mode_windows(
         if session.is_shutting_down() || session.retire_if_unreachable()? {
             return Ok(());
         }
+        // EternalTerminal #917: while the client is away, accepted forwards
+        // are held instead of queueing requests a reconnect would replay.
+        forwarder.set_peer_connected(connected);
         if close_expired_disconnect(
             &session,
             &mut terminal,
@@ -723,6 +730,7 @@ fn run_mode_windows(
             }
             (connected, connection_generation) = session.connection_state()?;
             session.note_bridge_generation(connection_generation)?;
+            forwarder.set_peer_connected(connected);
             progress = true;
         }
 

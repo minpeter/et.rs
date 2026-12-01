@@ -15,7 +15,7 @@
 # and 2026-10-30 to et-v7.1.1 (a8318ca).
 # et-v7.1.1 contains master through c3bd31b. Rows at or before that commit stay
 # as classification history and are outside compare(baseline...master).
-# Rows after c3bd31b are the classified tip through 93e7f7e (2026-12-01).
+# Rows after c3bd31b are the classified tip through 4b2d3c9 (2026-12-01).
 
 baseline_sha: a8318ca4598756ca3c5f4711cce12a65faeff57d
 classified: "2026-12-01"
@@ -1168,3 +1168,9 @@ commits:
     status: skip
     note: "Merge #885. See 3435c3a. PROTOCOL_VERSION stays 6."
     et_pr: 885
+  - sha: 4b2d3c925818e33310e0dfb302d35ee617ad0516
+    date: "2026-12-01"
+    kind: other
+    status: skip
+    note: "#938 C++ ForwardReplayTest race: it waited for any BackedWriter sequence bump, which TERMINAL_INFO could satisfy before the destination request. et.rs forward_replay.rs waits for the decoded PortForwardDestinationRequest (next_request), so it has no such race. Test-only. PROTOCOL_VERSION stays 6."
+    et_pr: 938

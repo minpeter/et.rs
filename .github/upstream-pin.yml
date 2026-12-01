@@ -10,7 +10,7 @@ upstream_repo: EternalTerminal
 reviewed_release_tag: et-v7.1.1
 reviewed_release_sha: a8318ca4598756ca3c5f4711cce12a65faeff57d
 reviewed_default_branch: master
-reviewed_default_branch_sha: 93e7f7e53b64e69f8ddb2abd69a3009bfa2ef4da
+reviewed_default_branch_sha: 4b2d3c925818e33310e0dfb302d35ee617ad0516
 reviewed_date: "2026-12-01"
 
 # et.rs still claims protocol v6. ET product is v7.1.1; ET wire is still v6.

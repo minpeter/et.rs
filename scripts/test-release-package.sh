@@ -26,6 +26,14 @@ unset -f curl
 (
   source PKGBUILD
   [[ "${backup[*]}" == etc/et.cfg ]]
+  # EternalTerminal #912: upgrades restart the running etserver.
+  [[ "$install" == et-systemd.install ]]
+  (
+    systemctl() { printf '%s\n' "$*" >> "$work_dir/systemctl.log"; }
+    source "$work_dir/scripts/aur/et-systemd.install"
+    post_upgrade
+  )
+  [[ "$(cat "$work_dir/systemctl.log")" == $'daemon-reload\ntry-restart et.service' ]]
   CARCH=x86_64
   pkgdir="$work_dir/installed"
   cd extracted

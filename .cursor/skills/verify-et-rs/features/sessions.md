@@ -12,7 +12,7 @@ restarts (with `--name`/`--attach`), and TCP resets.
 
 ## How to get to it (user POV)
 
-`et host`, type in the shell. Kill the terminal, then `et --attach NAME`.
+`et host`, type in the shell. For a session you can come back to, start it with `et --name NAME host`, kill the terminal, then `et --attach NAME`.
 Drop the network; the shell keeps going when it returns.
 
 ## Driving it with qa-live
@@ -26,6 +26,6 @@ curl rc 52, destination accept count unchanged, a fresh forward works).
 
 ## Gotchas
 
-- `ss -K` needs root and kernel `CONFIG_INET_DIAG_DESTROY`; without it S2b and N2 fail with an empty "killed sports" list.
+- `ss -K` needs root and kernel `CONFIG_INET_DIAG_DESTROY`. Without it S2b fails with `ss_ok=False` or an empty "killed sports" list, and N2a/N2b fail with "could not reset the client's TCP connection with ss -K".
 - Saved sessions live under `$HOME/.et`; the script points `HOME` at its scratch dir so it never touches the user's sessions.
 - N2b takes 33 s by design (the hold limit is 30 s); do not shorten it.

@@ -15,7 +15,12 @@ fn main() {
         "printf '%s\\n' '{id}/{passkey}_xterm' | etterminal --verbose=0 --serverfifo={fifo}"
     );
     let out = Command::new("ssh").args(["-F", ssh_config, host, &remote]).output().unwrap();
-    println!("bootstrap: {}", String::from_utf8_lossy(&out.stdout).trim());
+    println!(
+        "bootstrap: status={} stdout={} stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout).trim(),
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
     let key = et_core::keys::passkey_to_key(&passkey).unwrap();
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();

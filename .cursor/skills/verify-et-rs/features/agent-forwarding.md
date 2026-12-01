@@ -20,4 +20,4 @@ compares the fingerprint.
 ## Gotchas
 
 - The script kills only the ssh-agent it started (`SSH_AGENT_PID`); the user's agent is untouched.
-- Earlier et.rs versions shared `/tmp/et-ssh-<uid>` between sessions; parallel tests need their own TMPDIR.
+- The agent proxy socket lives in an `et-agent-<id>` directory under the temp dir. `/tmp/et-ssh-<uid>` is a different thing: the OpenSSH ControlMaster socket directory used for the bootstrap, shared per user, so parallel tests need their own TMPDIR.

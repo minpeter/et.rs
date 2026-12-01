@@ -82,9 +82,10 @@ Record the result of each step in the PR body.
    --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
    `cargo test --workspace`, `scripts/check-cpp-wire-vectors.sh`,
    `python3 scripts/check-upstream-ledger.py --self-test` and without flags,
-   `scripts/test-release-package.sh`, and `scripts/qa-live.sh run` on a Linux
-   release build. Paste `summary.md` from the QA evidence into the PR. A wire
-   or router change must pass the C++ vector check and the N1b/N1c
+   `bash scripts/test-release-package.sh "$PWD/target/debug/et"` (after
+   `cargo build -p et`), and `scripts/qa-live.sh run` on a Linux release
+   build. Paste `summary.md` from the QA evidence into the PR. A wire or
+   router change must pass the C++ vector check and the N1b, N1c and N1e
    cross-version rows, not SKIP them. Add a feature-map entry or qa-live row
    when the port adds a user-facing behavior.
 6. **Close it.** Set the ledger row to `ported` (or keep `porting` with the

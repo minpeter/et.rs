@@ -8,6 +8,7 @@
 #include "old/ETold.pb.h"
 #include "old/ETerminalold.pb.h"
 #include <cassert>
+#include <cctype>
 #include <cstdio>
 #include <string>
 
@@ -16,6 +17,12 @@ static std::string hex(const std::string& s) {
   std::string o;
   for (unsigned char c : s) { o += d[c >> 4]; o += d[c & 15]; }
   return o;
+}
+static bool is_hex(const std::string& h) {
+  if (h.empty() || h.size() % 2) return false;
+  for (char ch : h)
+    if (!isxdigit(static_cast<unsigned char>(ch))) return false;
+  return true;
 }
 static std::string unhex(const std::string& h) {
   std::string o;
@@ -26,6 +33,7 @@ static std::string unhex(const std::string& h) {
 
 int main(int argc, char** argv) {
   CHECK(argc == 2);  // argv[1]: wire.json proto_terminaluserinfo_etrs_socket_connect
+  CHECK(is_hex(argv[1]));
   // #936: ConnectRequest.clientSoftware = 5, ConnectResponse.serverSoftware = 7.
   et::ConnectRequest r; r.set_clientid("client-1"); r.set_version(6); r.set_supportschallenge(true); r.set_clientsoftware("et/7.1.1");
   std::string req; r.SerializeToString(&req);
@@ -37,6 +45,11 @@ int main(int argc, char** argv) {
   etold::ConnectResponse ochal; CHECK(ochal.ParseFromString(chal)); CHECK(ochal.authchallenge() == std::string(4, '\x5a'));
   etold::ConnectResponse onc; CHECK(onc.ParseFromString(nc)); CHECK(onc.status() == etold::NEW_CLIENT);
   et::ConnectRequest legacy; CHECK(legacy.ParseFromString(std::string("\x0a\x08" "client-1" "\x10\x06", 12))); CHECK(!legacy.has_clientsoftware());
+  // A pre-#936 response (old schema) parses with the new schema, serverSoftware unset.
+  etold::ConnectResponse oldresp; oldresp.set_status(etold::NEW_CLIENT); oldresp.set_authchallenge(std::string(4, '\x5a'));
+  std::string oldbytes; oldresp.SerializeToString(&oldbytes);
+  et::ConnectResponse legacyresp; CHECK(legacyresp.ParseFromString(oldbytes)); CHECK(legacyresp.status() == et::NEW_CLIENT);
+  CHECK(legacyresp.authchallenge() == std::string(4, '\x5a')); CHECK(!legacyresp.has_serversoftware());
 
   // #934: TerminalUserInfo.supports_socket_connect = 9, TERMINAL_SOCKET_CONNECT = 13.
   static_assert(et::TERMINAL_SOCKET_CONNECT == 13, "upstream tag");

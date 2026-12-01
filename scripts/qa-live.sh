@@ -7,7 +7,7 @@
 #   scripts/qa-live.sh run S3 N2  # only the named checks (setup always runs)
 #
 # Environment:
-#   QA_EVIDENCE   evidence directory (default /tmp/et-qa-evidence/<UTC stamp>)
+#   QA_EVIDENCE   evidence directory (default /tmp/et-qa-evidence/<UTC stamp>-<pid>)
 #   QA_SKIP_BUILD reuse target/release/et instead of `cargo build --release -p et`
 #   QA_OLD_ET     path to an older et binary for the cross-version checks;
 #                 default: download the newest GitHub release whose version
@@ -37,6 +37,9 @@ doctor() {
     need "$tool" || { echo "doctor: $tool missing"; ok=1; }
   done
   need gh || [ -n "${QA_OLD_ET:-}" ] || echo "doctor: warning: no gh and no QA_OLD_ET, cross-version checks will be SKIP"
+  for tool in protoc g++ pkg-config; do
+    need "$tool" || echo "doctor: warning: $tool missing, scripts/check-cpp-wire-vectors.sh (gate step 5) cannot run"
+  done
   if [ -z "$(id -Gn | tr ' ' '\n' | grep -vx "$(id -gn)" | head -1)" ]; then
     echo "doctor: warning: $(id -un) has no supplementary group, S8 will be SKIP"
   fi
@@ -49,7 +52,7 @@ if [ "$MODE" = doctor ]; then doctor; exit $?; fi
 doctor || exit 1
 
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
-EVID=${QA_EVIDENCE:-/tmp/et-qa-evidence/$STAMP}
+EVID=${QA_EVIDENCE:-/tmp/et-qa-evidence/$STAMP-$$}
 W=$(mktemp -d /tmp/et-qa-live.XXXXXX)
 RUN=/run/et-qa-live-$$
 RUN_OLD=/run/et-qa-live-old-$$
@@ -60,9 +63,10 @@ ROOT_PIDS=()
 RESULTS=()
 
 log() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$EVID/run.log"; }
-record() { # record ID STATUS DETAIL
-  RESULTS+=("$1|$2|$3")
-  log "$1 $2 - $3"
+record() { # record ID STATUS DETAIL (detail flattened to one line)
+  local detail=${3//$'\n'/ }
+  RESULTS+=("$1|$2|$detail")
+  log "$1 $2 - $detail"
 }
 selected() { [ "$ONLY" = "  " ] || [[ "$ONLY" == *" $1 "* ]]; }
 free_port() { python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])'; }
@@ -309,9 +313,15 @@ held_forward() { # held_forward ID STOP_SECONDS EXPECT(deliver|expire)
   local client=$LAST_CLIENT
   wait_for 20 listening "$rp" || { record "$id" FAIL "reverse port $rp never listened"; return; }
   kill -STOP "$client"
+  local resets=0
   for sport in $(ss -tnpH | awk -v p="pid=$client," -v e=":$EP" 'index($0,p) && $5 ~ e"$" {n=split($4,a,":"); print a[n]}'); do
-    sudo -n ss -K src 127.0.0.1 sport = ":$sport" >/dev/null
+    sudo -n ss -K src 127.0.0.1 sport = ":$sport" >/dev/null && resets=$((resets + 1))
   done
+  if [ "$resets" -eq 0 ]; then
+    kill -CONT "$client"; kill "$client" 2>/dev/null
+    record "$id" FAIL "could not reset the client's TCP connection with ss -K"
+    return
+  fi
   before=$(grep -c accept "$W/logs/$id-dest.log")
   curl -s -m $((stop + 40)) -o "$W/logs/$id-curl.out" -w '%{http_code}' "http://127.0.0.1:$rp/" > "$W/logs/$id-curl.code" 2>/dev/null &
   local curl_pid=$!
@@ -336,7 +346,7 @@ selected N2a && held_forward N2a 4 deliver
 selected N2b && held_forward N2b 33 expire
 
 # ---------------------------------------------------------------- cross-version
-if selected N1b || selected N1c; then
+if selected N1b || selected N1c || selected N1e; then
   OLD=${QA_OLD_ET:-}
   if [ -z "$OLD" ] && need gh; then
     cur=$(sed -n 's/^version = "\(.*\)"/\1/p' "$REPO/Cargo.toml" | head -1)
@@ -351,6 +361,7 @@ if selected N1b || selected N1c; then
   if [ -z "$OLD" ]; then
     selected N1b && record N1b SKIP "no older et binary (set QA_OLD_ET)"
     selected N1c && record N1c SKIP "no older et binary (set QA_OLD_ET)"
+    selected N1e && record N1e SKIP "no older et binary (set QA_OLD_ET)"
   else
     mkdir -p "$W/old"; cp "$OLD" "$W/old/et"; ln -sf et "$W/old/etserver"; ln -sf et "$W/old/etterminal"
     "$W/old/et" --version 2>&1 | head -1 > "$EVID/old-version.txt"
@@ -367,6 +378,18 @@ if selected N1b || selected N1c; then
         else record N1b FAIL "no forward through old etserver"; fi
         kill "$client" 2>/dev/null
       else record N1b FAIL "old etserver did not start"; fi
+    fi
+    if selected N1e; then
+      # Server upgraded first: old client against the new etserver/etterminal.
+      LP=$(free_port)
+      "$W/old/et" -F "$W/sshd/ssh_config" --port "$EP" --serverfifo "$RUN/router.sock" --logdir "$W/logs" -N -L "$LP:127.0.0.1:$DP3" qa > "$W/logs/n1e.log" 2>&1 &
+      PIDS+=($!); client=$!
+      body=; wait_for 20 listening "$LP" && body=$(curl -s -m 10 "http://127.0.0.1:$LP/")
+      out=$(timeout 30 "$W/old/et" -F "$W/sshd/ssh_config" --port "$EP" --serverfifo "$RUN/router.sock" --logdir "$W/logs" -T --command 'echo N1E-OK' qa 2>&1 < /dev/null; echo "rc=$?")
+      if [[ "$body" == dest-conn-* && "$out" == *N1E-OK* ]]; then
+        record N1e PASS "old client ($(cat "$EVID/old-version.txt")) + new etserver/etterminal: command and -L ($body)"
+      else record N1e FAIL "old client against new etserver: body=${body:-none} out=${out:-none}"; fi
+      kill "$client" 2>/dev/null
     fi
     if selected N1c; then
       LP=$(free_port)

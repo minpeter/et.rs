@@ -46,12 +46,25 @@ ETRS=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["proto_te
 python3 - "$REPO/fixtures/wire.json" "$W/out.txt" <<'PY'
 import json, sys
 wire = json.load(open(sys.argv[1]))
+expected = {
+    "proto_connectrequest_clientsoftware",
+    "proto_connectresponse_challenge_serversoftware",
+    "proto_connectresponse_newclient_serversoftware",
+    "proto_terminaluserinfo_socket_connect",
+    "proto_terminaluserinfo_supports_socket_connect",
+    "router_terminal_socket_connect",
+}
 bad = 0
+seen = set()
 for line in open(sys.argv[2]):
     key, value = line.split()
+    seen.add(key)
     ok = wire.get(key) == value
     bad += not ok
     print(f"{'ok  ' if ok else 'DIFF'} {key}" + ("" if ok else f"\n  c++  {value}\n  json {wire.get(key)}"))
+for key in sorted(expected - seen):
+    bad += 1
+    print(f"MISSING {key} (vectors.cc did not emit it)")
 sys.exit(1 if bad else 0)
 PY
 echo "check-cpp-wire-vectors: OK (upstream ${NEW_REF:0:7} vs et-v7.1.1, old/new C++ parse each other and et.rs bytes)"

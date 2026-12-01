@@ -27,12 +27,13 @@ not proof. The feature map is in [`features/`](features/README.md).
 | 8 | Live QA (release build) | `scripts/qa-live.sh run` | every row PASS; SKIP only with a stated reason |
 
 Steps 1-3 and 7 are what CI (`.github/workflows/ci.yml`) enforces on every
-PR. Step 6 runs in `.github/workflows/upstream-watch.yml` only on a schedule
-and when the ledger, pin, or script change. Steps 5 and 8 are not in CI. The
+PR. Step 6 runs in `.github/workflows/upstream-watch.yml` on its weekday
+schedule, on `workflow_dispatch`, and on PRs that change the ledger, the pin,
+the script, or that workflow. Steps 5 and 8 are not in CI. The
 gate is not met until all eight ran on the change.
 A change that touches `fixtures/wire.json`, `crates/et-core/src/proto*`, the
-router, or the handshake must pass step 5 and the N1b/N1c cross-version rows
-of step 8, not SKIP them.
+router, or the handshake must pass step 5 and the N1b, N1c and N1e
+cross-version rows of step 8, not SKIP them.
 
 ## Launch
 
@@ -65,8 +66,9 @@ For step 5: `protoc`, `g++`, `pkg-config` and `libprotobuf-dev`.
 
 ## Doctor
 
-`scripts/qa-live.sh doctor` is read-only: platform, sudo, every tool, and
-warnings for the rows that will SKIP. Run it first, and whenever a run fails
+`scripts/qa-live.sh doctor` is read-only: platform, sudo, every live-QA
+tool, warnings for the rows that will SKIP, and warnings when the C++ vector
+step's tools (`protoc`, `g++`, `pkg-config`) are missing. Run it first, and whenever a run fails
 in setup. Per instance, the script runs `DOCTOR-OK` before any check and
 aborts with `LAUNCH FAIL` if that session does not work.
 
@@ -78,7 +80,7 @@ etserver listens on the tailscale address port 2022: leave it alone.
 
 The client is always invoked as
 `et -F <scratch>/sshd/ssh_config --port <EP> --serverfifo <run>/router.sock --logdir <scratch>/logs ... qa`.
-Helpers in `scripts/qa-live/` (all executable, called by the script):
+Helpers in `scripts/qa-live/` (the Python ones are executable; the script calls all of them):
 
 | Helper | Invocation | What it does |
 | --- | --- | --- |
@@ -109,10 +111,11 @@ Rows (see the feature files for the user path behind each):
 | N2b | sessions | same, stopped 33 s: held forward expires (rc 52), no stray destination connection, a new forward works |
 | N1b | compat | old etserver (previous release) + new client/etterminal |
 | N1c | compat | new etserver + old etterminal (`--terminal-path`) |
+| N1e | compat | old client + new etserver/etterminal (`--command` and `-L`) |
 
 ## Evidence
 
-Everything lands in `QA_EVIDENCE` (default `/tmp/et-qa-evidence/<UTC stamp>/`):
+Everything lands in `QA_EVIDENCE` (default `/tmp/et-qa-evidence/<UTC stamp>-<pid>/`):
 `summary.md` (the table you paste into the PR), `run.log`, `version.txt`
 (and `old-version.txt`), `logs/` (client logs, sshd, helper listeners, curl
 bodies, fuzz cases), `etserver-logs/`. The script exits non-zero when any
@@ -140,5 +143,7 @@ evidence dir survives. If a run was killed with SIGKILL, find leftovers with
 - `scripts/test-release-package.sh <et binary>`
 - `python3 scripts/check-upstream-ledger.py [--self-test]` (never `--file-issue` from a local run: it files a GitHub issue)
 
-Keep this skill honest with `/maintain-verification-skill` when commands,
-flags, or rows change.
+Keep this skill honest when commands, flags, or rows change: the pstack
+plugin's `maintain-verification-skill` skill (run it as
+`/maintain-verification-skill`) re-checks this file and the feature map
+against the code.

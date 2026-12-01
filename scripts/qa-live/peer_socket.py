@@ -25,12 +25,15 @@ def cmdline(pid):
 print("ready", flush=True)
 while True:
     c, _ = s.accept()
-    pid, uid, gid = struct.unpack("3i", c.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
-    info = f"peer pid={pid} uid={uid} gid={gid} cmdline=[{cmdline(pid)}]"
-    print(info, flush=True)
     try:
+        c.settimeout(5)
+        pid, uid, gid = struct.unpack("3i", c.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        info = f"peer pid={pid} uid={uid} gid={gid} cmdline=[{cmdline(pid)}]"
+        print(info, flush=True)
         c.recv(4096)
         body = (info + "\n").encode()
         c.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+    except OSError as e:
+        print("connection error:", e, flush=True)
     finally:
         c.close()

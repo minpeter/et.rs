@@ -1518,6 +1518,14 @@ fn bind_sources(
                 ));
             }
         } else {
+            // EternalTerminal #924: a tunnel with neither a source nor an
+            // environment variable is malformed client input. Reject it (the
+            // caller reports it in INITIAL_RESPONSE) before creating anything.
+            if request.source.is_none() {
+                return Err(ForwardError::Protocol(
+                    "A forward needs a source or an environment variable",
+                ));
+            }
             let endpoint = Endpoint::parse(request.source).map_err(ForwardError::Io)?;
             let resolved = endpoint.resolve_for_bind_deadline(deadline, resolver.clone());
             let source = match (resolved, origin) {

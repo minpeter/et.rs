@@ -40,6 +40,13 @@ pub fn reconnect(
         deadline.expires_at(),
     )
     .map_err(|source| classify_handshake_io(deadline, source))?;
+    et_cli::logging::verbose(
+        1,
+        format!(
+            "serverSoftware={}",
+            et_net::handshake::software_for_log(response.server_software.as_deref())
+        ),
+    );
     match accept_reconnect_response(response)? {
         ReconnectStatus::Recover { salt } => recover_connection(connection, stream, deadline, salt),
         ReconnectStatus::SessionEnded => Ok(ReconnectOutcome::SessionEnded),

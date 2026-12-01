@@ -134,6 +134,7 @@ fn accept_destination(listener: &TcpListener, key: &[u8; 32]) -> Connection {
             reset_proof: None,
             reset_required: None,
             reset_salt: None,
+            server_software: None,
         },
     )
     .unwrap();
@@ -199,6 +200,7 @@ fn assert_destination_clamped(flow_control: Option<i32>) {
                 reset_proof: None,
                 reset_required: None,
                 reset_salt: None,
+                server_software: None,
             },
         )
         .unwrap();
@@ -554,6 +556,7 @@ fn jumphost_run_bounds_router_sender_before_destination_output() {
                 reset_proof: None,
                 reset_required: None,
                 reset_salt: None,
+                server_software: None,
             },
         )
         .unwrap();

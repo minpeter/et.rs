@@ -254,11 +254,29 @@ fn accept_ready(listener: &TcpListener, core: &Arc<RuntimeCore>) -> Result<(), R
                 // sockets (Unix does not), and the handshake below is blocking.
                 stream
                     .set_nonblocking(false)
-                    .and_then(|()| stream.set_nodelay(true))
                     .map_err(|source| RuntimeError::Io {
                         operation: "configure accepted TCP stream",
                         source,
                     })?;
+                if let Err(source) = stream.set_nodelay(true) {
+                    // EternalTerminal #918: a peer that reset before accept()
+                    // makes TCP_NODELAY fail on some kernels (FreeBSD
+                    // ECONNRESET, macOS EINVAL). That is one dead connection,
+                    // not a broken listener: drop it and keep accepting.
+                    if peer_disconnected_sockopt_error(&source) {
+                        crate::diag::verbose(
+                            1,
+                            format!(
+                                "drop accepted TCP connection: peer already disconnected: {source}"
+                            ),
+                        );
+                        continue;
+                    }
+                    return Err(RuntimeError::Io {
+                        operation: "configure accepted TCP stream",
+                        source,
+                    });
+                }
                 let guard = core.raw_sockets.track(&stream)?;
                 let worker_core = core.clone();
                 let worker = thread::Builder::new()
@@ -293,6 +311,15 @@ fn accept_ready(listener: &TcpListener, core: &Arc<RuntimeCore>) -> Result<(), R
             }
         }
     }
+}
+
+/// A socket option failed only because the accepted peer is already gone
+/// (upstream `TcpSocketHandler::isPeerDisconnectedSockoptError`).
+pub(crate) fn peer_disconnected_sockopt_error(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionReset | io::ErrorKind::NotConnected | io::ErrorKind::InvalidInput
+    )
 }
 
 /// `accept` failed because descriptors or kernel memory ran out. A peer can
@@ -348,6 +375,55 @@ fn drain(wake_reader: &mut LocalStream) {
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => return,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(_) => return,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::peer_disconnected_sockopt_error;
+    use std::io;
+
+    #[test]
+    fn only_a_gone_peer_is_a_tolerated_sockopt_failure() {
+        // EternalTerminal #918: ECONNRESET (FreeBSD), EINVAL (macOS) and
+        // ENOTCONN mean the accepted peer already left.
+        for kind in [
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::InvalidInput,
+            io::ErrorKind::NotConnected,
+        ] {
+            assert!(
+                peer_disconnected_sockopt_error(&io::Error::from(kind)),
+                "{kind:?}"
+            );
+        }
+        #[cfg(unix)]
+        for errno in [
+            rustix::io::Errno::CONNRESET,
+            rustix::io::Errno::INVAL,
+            rustix::io::Errno::NOTCONN,
+        ] {
+            assert!(peer_disconnected_sockopt_error(
+                &io::Error::from_raw_os_error(errno.raw_os_error())
+            ));
+        }
+        // Genuine errors (EBADF, ENOPROTOOPT, ...) still stop the listener.
+        for kind in [
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::Unsupported,
+            io::ErrorKind::Other,
+        ] {
+            assert!(
+                !peer_disconnected_sockopt_error(&io::Error::from(kind)),
+                "{kind:?}"
+            );
+        }
+        #[cfg(unix)]
+        for errno in [rustix::io::Errno::BADF, rustix::io::Errno::NOPROTOOPT] {
+            assert!(!peer_disconnected_sockopt_error(
+                &io::Error::from_raw_os_error(errno.raw_os_error())
+            ));
         }
     }
 }

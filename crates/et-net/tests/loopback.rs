@@ -129,6 +129,7 @@ fn version_mismatch_rejected_by_server() {
             version: Some(5),
             reset_intent: None,
             supports_challenge: None,
+            client_software: None,
         };
         et_net::framing_io::write_proto(&mut client_stream, &bad).unwrap();
         let resp: et_core::proto::ConnectResponse =

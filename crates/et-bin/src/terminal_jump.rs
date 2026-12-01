@@ -223,6 +223,13 @@ where
         std::time::Instant::now() + CONNECT_TIMEOUT,
     )
     .map_err(|error| format!("could not complete the destination handshake: {error}"))?;
+    et_cli::logging::verbose(
+        1,
+        format!(
+            "serverSoftware={}",
+            et_net::handshake::software_for_log(response.server_software.as_deref())
+        ),
+    );
     match response
         .status
         .and_then(|raw| ConnectStatus::try_from(raw).ok())

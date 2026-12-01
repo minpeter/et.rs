@@ -21,6 +21,8 @@ use std::process::{Command, Stdio};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use socket2::{Domain, SockAddr, Socket, Type};
+
 use rustix::net::{
     recvmsg, sendmsg, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
     SendAncillaryMessage, SendFlags,
@@ -32,6 +34,14 @@ const PATH_ENV: &str = "ET_RS_USER_SOCKET_PATH";
 const PORT_ENV: &str = "ET_RS_USER_SOCKET_PORT";
 const UID_ENV: &str = "ET_RS_USER_SOCKET_UID";
 const GID_ENV: &str = "ET_RS_USER_SOCKET_GID";
+const GROUPS_ENV: &str = "ET_RS_USER_SOCKET_GROUPS";
+/// Groups handed to the helper. Linux `NGROUPS_MAX` is 65,536, but the list
+/// travels in one environment string and Linux caps each at 128 KiB
+/// (`MAX_ARG_STRLEN`): 8,192 ids of at most 11 bytes each stay under 90 KiB.
+/// Dropping groups past the cap only narrows the helper's access.
+const MAX_SUPPLEMENTARY_GROUPS: usize = 8_192;
+/// How long a user's resolved group list is reused (EternalTerminal #924).
+const GROUP_CACHE_TTL: Duration = Duration::from_secs(60);
 const HELPER_ENV: &str = "ET_RS_USER_SOCKET_HELPER";
 const HELPER_NAME: &str = "et-user-socket-helper";
 /// `sockaddr_un.sun_path`, including the trailing NUL.
@@ -40,6 +50,12 @@ const UNIX_PATH_MAX: usize = 108;
 #[cfg(target_os = "macos")]
 const UNIX_PATH_MAX: usize = 104;
 const HELPER_TIMEOUT: Duration = Duration::from_secs(5);
+/// Upstream `CONNECT_TIMEOUT_MS` for Unix socket connects (EternalTerminal #924).
+pub(crate) const UNIX_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const UNIX_CONNECT_RETRY: Duration = Duration::from_millis(10);
+/// Owner-only. Upstream uses 0700; execute has no meaning on a socket.
+const SOCKET_PATH_MODE: u32 = 0o600;
+const LISTEN_BACKLOG: i32 = 128;
 const ATOMIC_SCM_RIGHTS_CLOEXEC: bool = cfg!(any(target_os = "linux", target_os = "android"));
 static HELPER_SPAWN_LOCK: HelperSpawnLock = HelperSpawnLock {
     held: Mutex::new(false),
@@ -136,21 +152,35 @@ struct PendingUnixListener {
 
 impl PendingUnixListener {
     fn bind(path: &Path) -> io::Result<Self> {
+        Self::bind_with(path, |_| Ok(()))
+    }
+
+    fn bind_with(
+        path: &Path,
+        before_listen: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<Self> {
         if path_too_long(path) {
             return Err(io::Error::from_raw_os_error(
                 rustix::io::Errno::NAMETOOLONG.raw_os_error(),
             ));
         }
-        let listener = UnixListener::bind(path)?;
+        // EternalTerminal #924: restrict the path to its owner after bind()
+        // and before listen(), so no other local user can connect in between
+        // (a permissive umask leaves the bound path world-connectable), and
+        // fail, removing the path, if that does not work.
+        let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+        socket.bind(&SockAddr::unix(path)?)?;
         let metadata = fs::symlink_metadata(path)?;
         let cleanup = PendingSocketPath {
             path: Some(path.to_path_buf()),
             device: metadata.dev(),
             inode: metadata.ino(),
         };
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        fs::set_permissions(path, fs::Permissions::from_mode(SOCKET_PATH_MODE))?;
+        before_listen(path)?;
+        socket.listen(LISTEN_BACKLOG)?;
         Ok(Self {
-            listener: Some(listener),
+            listener: Some(UnixListener::from(OwnedFd::from(socket))),
             cleanup,
         })
     }
@@ -223,14 +253,79 @@ impl Drop for PendingSocketPath {
     }
 }
 
-/// connect() to a UNIX socket path with the current credentials.
+/// connect() to a UNIX socket path with the current credentials, giving up
+/// after [`UNIX_CONNECT_TIMEOUT`].
 pub fn connect_at_path(path: &Path) -> io::Result<UnixStream> {
+    connect_at_path_until(path, Instant::now() + UNIX_CONNECT_TIMEOUT)
+}
+
+/// EternalTerminal #924: a blocking connect() to a listener whose backlog is
+/// full and that never accepts waits forever on Linux, hanging the session
+/// thread (and later shutdown, which joins it). Connect non-blocking, retry
+/// `EAGAIN` (Linux's answer for a full backlog; nothing is left in progress)
+/// and bound any `EINPROGRESS` wait by what is left of the same deadline.
+pub(crate) fn connect_at_path_until(path: &Path, deadline: Instant) -> io::Result<UnixStream> {
     if path_too_long(path) {
         return Err(io::Error::from_raw_os_error(
             rustix::io::Errno::NAMETOOLONG.raw_os_error(),
         ));
     }
-    UnixStream::connect(path)
+    let address = SockAddr::unix(path)?;
+    let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+    socket.set_nonblocking(true)?;
+    loop {
+        let error = match socket.connect(&address) {
+            Ok(()) => break,
+            Err(error) => error,
+        };
+        match error
+            .raw_os_error()
+            .map(rustix::io::Errno::from_raw_os_error)
+        {
+            Some(rustix::io::Errno::INTR) => {
+                remaining_until(deadline).map_err(|_| unix_connect_timeout())?;
+            }
+            Some(rustix::io::Errno::AGAIN) => {
+                let remaining = remaining_until(deadline).map_err(|_| unix_connect_timeout())?;
+                std::thread::sleep(remaining.min(UNIX_CONNECT_RETRY));
+            }
+            Some(rustix::io::Errno::INPROGRESS) => {
+                wait_writable_until(&socket, deadline)?;
+                if let Some(error) = socket.take_error()? {
+                    return Err(error);
+                }
+                break;
+            }
+            _ => return Err(error),
+        }
+    }
+    socket.set_nonblocking(false)?;
+    Ok(UnixStream::from(OwnedFd::from(socket)))
+}
+
+fn unix_connect_timeout() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        "timed out connecting to the Unix socket",
+    )
+}
+
+fn wait_writable_until(socket: &Socket, deadline: Instant) -> io::Result<()> {
+    loop {
+        let remaining = remaining_until(deadline).map_err(|_| unix_connect_timeout())?;
+        let timeout = rustix::event::Timespec::try_from(remaining)
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let mut descriptors = [rustix::event::PollFd::new(
+            socket,
+            rustix::event::PollFlags::OUT,
+        )];
+        match rustix::event::poll(&mut descriptors, Some(&timeout)) {
+            Ok(0) => return Err(unix_connect_timeout()),
+            Ok(_) => return Ok(()),
+            Err(rustix::io::Errno::INTR) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
 }
 
 /// Bind/listen as `uid`/`gid`, returning the listening socket.
@@ -545,7 +640,8 @@ fn spawn_helper_with_executable(
         .env(OP_ENV, op.as_env())
         .env(PATH_ENV, argument)
         .env(UID_ENV, uid.to_string())
-        .env(GID_ENV, gid.to_string());
+        .env(GID_ENV, gid.to_string())
+        .env(GROUPS_ENV, encode_groups(&session_groups(uid, gid)));
     if let Some(port) = port {
         command.env(PORT_ENV, port.to_string());
     }
@@ -681,12 +777,21 @@ fn drop_helper_privileges() -> io::Result<()> {
             rustix::io::Errno::PERM.raw_os_error(),
         ));
     }
+    // The parent resolved the session user's groups (NSS stays out of this
+    // helper's privileged path); without them keep only the primary group.
+    let groups = match std::env::var(GROUPS_ENV) {
+        Ok(value) => decode_groups(&value, gid)
+            .ok_or_else(|| io::Error::from_raw_os_error(rustix::io::Errno::INVAL.raw_os_error()))?,
+        Err(_) => vec![gid],
+    };
     let uid_text = uid.to_string();
     let gid_text = gid.to_string();
+    let group_texts: Vec<String> = groups.iter().map(u32::to_string).collect();
+    let group_refs: Vec<&str> = group_texts.iter().map(String::as_str).collect();
     privdrop::PrivDrop::default()
         .user(&uid_text)
         .group(&gid_text)
-        .group_list(&[&gid_text])
+        .group_list(&group_refs)
         .fallback_to_ids_if_names_are_numeric()
         .apply()
         .map_err(privdrop_io_error)?;
@@ -698,12 +803,102 @@ fn drop_helper_privileges() -> io::Result<()> {
             .map(rustix::process::Gid::as_raw)
             .collect(),
     };
-    if !helper_identity_matches((uid, gid), &[gid], &identity) {
+    if !helper_identity_matches((uid, gid), &groups, &identity) {
         return Err(io::Error::from_raw_os_error(
             rustix::io::Errno::PERM.raw_os_error(),
         ));
     }
     Ok(())
+}
+
+/// EternalTerminal #924: keep the session user's supplementary groups when
+/// dropping privileges, so a socket reachable only through a group (for
+/// example `docker.sock` via `docker`) still works. Since #784 only the
+/// primary group was kept. Looked up in the parent and cached per uid/gid for
+/// [`GROUP_CACHE_TTL`], outside the cache lock so one slow directory lookup
+/// does not stall other users. An unknown user keeps only `gid`, as before.
+type GroupCache = std::collections::HashMap<(u32, u32), (Instant, Vec<u32>)>;
+
+fn session_groups(uid: u32, gid: u32) -> Vec<u32> {
+    static CACHE: Mutex<Option<GroupCache>> = Mutex::new(None);
+    let now = Instant::now();
+    if let Some((resolved, groups)) = CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .and_then(|cache| cache.get(&(uid, gid)))
+    {
+        if now.saturating_duration_since(*resolved) < GROUP_CACHE_TTL {
+            return groups.clone();
+        }
+    }
+    let groups = normalize_groups(lookup_groups(uid, gid).unwrap_or_default(), gid);
+    let mut cache = CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let cache = cache.get_or_insert_with(Default::default);
+    cache.retain(|_, (resolved, _)| now.saturating_duration_since(*resolved) < GROUP_CACHE_TTL);
+    cache.insert((uid, gid), (now, groups.clone()));
+    groups
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "redox",
+    target_os = "haiku"
+)))]
+fn lookup_groups(uid: u32, gid: u32) -> Option<Vec<u32>> {
+    use privdrop::reexports::nix::unistd::{getgrouplist, Gid, Uid, User};
+    let user = User::from_uid(Uid::from_raw(uid)).ok().flatten()?;
+    let name = std::ffi::CString::new(user.name).ok()?;
+    let groups = getgrouplist(&name, Gid::from_raw(gid)).ok()?;
+    Some(groups.into_iter().map(Gid::as_raw).collect())
+}
+
+/// Darwin has no `getgrouplist` in the safe API; keep the primary group.
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "redox",
+    target_os = "haiku"
+))]
+fn lookup_groups(_uid: u32, _gid: u32) -> Option<Vec<u32>> {
+    None
+}
+
+/// Primary group first, no duplicates, capped at the kernel limit.
+fn normalize_groups(groups: Vec<u32>, gid: u32) -> Vec<u32> {
+    let mut normalized = vec![gid];
+    let mut seen = std::collections::HashSet::from([gid]);
+    for group in groups {
+        if normalized.len() >= MAX_SUPPLEMENTARY_GROUPS {
+            break;
+        }
+        if seen.insert(group) {
+            normalized.push(group);
+        }
+    }
+    normalized
+}
+
+fn encode_groups(groups: &[u32]) -> String {
+    groups
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn decode_groups(value: &str, gid: u32) -> Option<Vec<u32>> {
+    let groups = value
+        .split(',')
+        .map(|group| group.parse().ok())
+        .collect::<Option<Vec<u32>>>()?;
+    if groups.len() > MAX_SUPPLEMENTARY_GROUPS || groups.first() != Some(&gid) {
+        return None;
+    }
+    Some(normalize_groups(groups, gid))
 }
 
 fn privdrop_io_error(error: privdrop::PrivDropError) -> io::Error {
@@ -1051,6 +1246,175 @@ mod tests {
         accepted.read_exact(&mut buf).unwrap();
         assert_eq!(&buf, b"ok");
         drop(listener);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn supplementary_groups_round_trip_with_the_primary_group_first() {
+        assert_eq!(normalize_groups(vec![5, 7, 5, 9], 7), vec![7, 5, 9]);
+        assert_eq!(normalize_groups(Vec::new(), 7), vec![7]);
+        assert_eq!(encode_groups(&[7, 5, 9]), "7,5,9");
+        assert_eq!(decode_groups("7,5,9", 7), Some(vec![7, 5, 9]));
+        // The list must belong to the requested primary group and parse fully.
+        assert_eq!(decode_groups("5,7", 7), None);
+        assert_eq!(decode_groups("7,x", 7), None);
+        assert_eq!(decode_groups("", 7), None);
+        let capped = normalize_groups((0..70_000).collect(), 70_001);
+        assert_eq!(capped.len(), MAX_SUPPLEMENTARY_GROUPS);
+        assert_eq!(capped[0], 70_001);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn session_groups_include_the_users_supplementary_groups() {
+        // The current user stands in for the session user: its group list
+        // from the kernel must match the one resolved for the helper.
+        let uid = rustix::process::getuid().as_raw();
+        let gid = rustix::process::getgid().as_raw();
+        if lookup_groups(uid, gid).is_none() {
+            eprintln!("skipping supplementary-group lookup test: user not in the passwd database");
+            return;
+        }
+        let mut resolved = session_groups(uid, gid);
+        assert_eq!(resolved[0], gid);
+        let mut kernel: Vec<u32> = rustix::process::getgroups()
+            .unwrap()
+            .into_iter()
+            .map(rustix::process::Gid::as_raw)
+            .chain([gid])
+            .collect();
+        resolved.sort_unstable();
+        kernel.sort_unstable();
+        kernel.dedup();
+        // The process may carry runtime-assigned groups NSS does not list
+        // (containers, service managers); compare only when they agree.
+        if resolved != kernel {
+            eprintln!("skipping kernel comparison: process groups {kernel:?} differ from NSS {resolved:?}");
+            return;
+        }
+        // Cached: an identical answer without a second lookup.
+        let mut again = session_groups(uid, gid);
+        again.sort_unstable();
+        assert_eq!(again, resolved);
+    }
+
+    #[test]
+    fn helper_identity_accepts_the_users_own_supplementary_groups() {
+        let target = (1_000, 1_000);
+        let expected = [1_000, 998, 27];
+        let dropped = HelperIdentity {
+            euid: 1_000,
+            egid: 1_000,
+            groups: vec![27, 998, 1_000],
+        };
+        let primary_only = HelperIdentity {
+            euid: 1_000,
+            egid: 1_000,
+            groups: vec![1_000],
+        };
+        let privileged = HelperIdentity {
+            euid: 1_000,
+            egid: 1_000,
+            groups: vec![0, 27, 998, 1_000],
+        };
+        assert!(helper_identity_matches(target, &expected, &dropped));
+        assert!(!helper_identity_matches(target, &expected, &primary_only));
+        assert!(!helper_identity_matches(target, &expected, &privileged));
+    }
+
+    #[test]
+    fn socket_path_is_owner_only_before_listen() {
+        // EternalTerminal #924: the path must already be owner-only when the
+        // socket starts accepting, not chmod-ed afterwards.
+        let dir = temp_dir();
+        let path = dir.join("sock");
+        let mut observed = None;
+        let pending = PendingUnixListener::bind_with(&path, |bound| {
+            let mode = fs::metadata(bound)?.permissions().mode() & 0o777;
+            let early = UnixStream::connect(bound).map(|_| ());
+            observed = Some((mode, early));
+            Ok(())
+        })
+        .unwrap();
+        let (mode, early) = observed.unwrap();
+        assert_eq!(mode, 0o600);
+        assert_eq!(
+            early.unwrap_err().kind(),
+            io::ErrorKind::ConnectionRefused,
+            "nothing may connect before listen()"
+        );
+        let listener = pending.into_listener();
+        let _client = connect_at_path(&path).unwrap();
+        drop(listener);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn failed_pre_listen_step_removes_the_bound_path() {
+        let dir = temp_dir();
+        let path = dir.join("sock");
+        let error = PendingUnixListener::bind_with(&path, |_| {
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        })
+        .err()
+        .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(fs::symlink_metadata(&path).is_err());
+        let _ = fs::remove_dir(&dir);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn full_backlog_listener(path: &Path) -> (Socket, UnixStream) {
+        let listener = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+        listener.bind(&SockAddr::unix(path).unwrap()).unwrap();
+        listener.listen(0).unwrap();
+        // Linux admits one queued connection at backlog 0; the next connect
+        // finds the backlog full.
+        let queued = UnixStream::connect(path).unwrap();
+        (listener, queued)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn connect_to_a_full_backlog_gives_up_at_the_deadline() {
+        // EternalTerminal #924: a listener that never accepts must not hang
+        // the caller forever.
+        let dir = temp_dir();
+        let path = dir.join("sock");
+        let (_listener, _queued) = full_backlog_listener(&path);
+        let started = Instant::now();
+        let error = connect_at_path_until(&path, started + Duration::from_millis(300)).unwrap_err();
+        let elapsed = started.elapsed();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+        assert!(elapsed >= Duration::from_millis(250), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_dir(&dir);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn connect_retries_a_full_backlog_until_the_listener_accepts() {
+        let dir = temp_dir();
+        let path = dir.join("sock");
+        let (listener, queued) = full_backlog_listener(&path);
+        let acceptor = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            let first = listener.accept().unwrap();
+            let second = listener.accept().unwrap();
+            (listener, first, second)
+        });
+        let mut client =
+            connect_at_path_until(&path, Instant::now() + UNIX_CONNECT_TIMEOUT).unwrap();
+        let (_listener, _first, (second, _)) = acceptor.join().unwrap();
+        client.write_all(b"ok").unwrap();
+        let mut second = UnixStream::from(OwnedFd::from(second));
+        let mut buffer = [0u8; 2];
+        second.read_exact(&mut buffer).unwrap();
+        assert_eq!(&buffer, b"ok");
+        drop(queued);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_dir(&dir);
     }

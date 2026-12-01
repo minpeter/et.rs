@@ -320,11 +320,24 @@ fn unbindable_reverse_tunnel_reports_an_error_and_resets_the_slot() {
     let (stream, response) = server.handshake(ID_A);
     assert_eq!(response.status, Some(ConnectStatus::NewClient as i32));
     let (_, initial) = runtime_support::initialize(stream, &key, payload);
-    assert!(initial.error.is_some());
+    // EternalTerminal #924: upstream aborted the shared etserver here. It
+    // must be a reported, per-session error instead.
+    assert!(
+        initial.error.as_deref().is_some_and(
+            |error| error.ends_with("A forward needs a source or an environment variable")
+        ),
+        "{:?}",
+        initial.error
+    );
     server
         .handle
         .wait_for_state(ID_A, SessionState::Registered, TIMEOUT)
         .unwrap();
+    // The daemon keeps serving: the same client can start a valid session.
+    let (stream, response) = server.handshake(ID_A);
+    assert_eq!(response.status, Some(ConnectStatus::NewClient as i32));
+    let (_, initial) = runtime_support::initialize(stream, &key, default_payload());
+    assert_eq!(initial.error, None);
     server.runtime.shutdown().unwrap();
 }
 
@@ -750,6 +763,7 @@ fn capped_malformed_unknown_and_mismatched_handshakes_are_typed() {
             version: Some(5),
             reset_intent: None,
             supports_challenge: None,
+            client_software: None,
         },
     )
     .unwrap();
@@ -758,5 +772,53 @@ fn capped_malformed_unknown_and_mismatched_handshakes_are_typed() {
         response.status,
         Some(ConnectStatus::MismatchedProtocol as i32)
     );
+    server.runtime.shutdown().unwrap();
+}
+
+/// EternalTerminal #936: every ConnectResponse names this server build, for
+/// both peers that send `clientSoftware` and pre-#936 peers that do not, and
+/// an absurd identifier is only logged, never rejected.
+#[test]
+fn connect_responses_carry_server_software_for_old_and_new_clients() {
+    let mut server = TestRuntime::start();
+    let _terminal = server.register(ID_A, KEY_A);
+
+    let mut legacy = TcpStream::connect(server.address).unwrap();
+    bound(&legacy);
+    write_proto(&mut legacy, &client_request("unknownunknown00")).unwrap();
+    let response: ConnectResponse = read_proto_limited(&mut legacy, 64 * 1024).unwrap();
+    assert_eq!(response.status, Some(ConnectStatus::InvalidKey as i32));
+    assert_eq!(
+        response.server_software.as_deref(),
+        Some(et_net::handshake::SOFTWARE)
+    );
+
+    let mut current = TcpStream::connect(server.address).unwrap();
+    bound(&current);
+    let mut request = et_net::handshake::client_request_challenge(ID_A, false);
+    request.client_software = Some(format!("et/\u{1b}[2J{}", "x".repeat(4000)));
+    write_proto(&mut current, &request).unwrap();
+    let challenge: ConnectResponse = read_proto_limited(&mut current, 64 * 1024).unwrap();
+    assert!(challenge.auth_challenge.is_some());
+    assert_eq!(
+        challenge.server_software.as_deref(),
+        Some(et_net::handshake::SOFTWARE)
+    );
+    server.runtime.shutdown().unwrap();
+}
+
+/// EternalTerminal #918: clients that reset before or right after accept()
+/// must not stop the listener; a real client still gets through afterwards.
+#[test]
+fn clients_that_reset_before_accept_do_not_stop_the_listener() {
+    let mut server = TestRuntime::start();
+    let _terminal = server.register(ID_A, KEY_A);
+    for _ in 0..32 {
+        let stream = TcpStream::connect(server.address).unwrap();
+        rustix::net::sockopt::set_socket_linger(&stream, Some(Duration::ZERO)).unwrap();
+        drop(stream);
+    }
+    let (_stream, response) = server.handshake(ID_A);
+    assert_eq!(response.status, Some(ConnectStatus::NewClient as i32));
     server.runtime.shutdown().unwrap();
 }

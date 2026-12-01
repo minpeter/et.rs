@@ -137,6 +137,13 @@ fn connect_once(
         deadline.expires_at(),
     )
     .map_err(|source| classify_handshake_io(deadline, source))?;
+    et_cli::logging::verbose(
+        1,
+        format!(
+            "serverSoftware={}",
+            et_net::handshake::software_for_log(response.server_software.as_deref())
+        ),
+    );
     if let InitialStatus::Reset(salt) = accept_response(response)? {
         let mut connection = Connection::new_client(stream, &key);
         let remaining = deadline

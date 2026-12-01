@@ -93,6 +93,8 @@ fn release(scope: ReleaseScope) {
     // arena and frees the cache itself; re-enabling builds an empty one.
     set_thread_cache(false);
     if scope == ReleaseScope::Process {
+        #[cfg(test)]
+        let _decay = decay_test_guard();
         // Objects just flushed can leave whole pages free. A quiet process
         // never advances the decay clock, so purge now instead.
         let _ = release_idle_memory();
@@ -182,6 +184,17 @@ pub(crate) fn restore_active_decay() {
 // The release policy only exists when jemalloc is the active allocator, which
 // the shipped binary installs. Unit tests install it too so they exercise the
 // real control path instead of the system allocator.
+/// jemalloc's `arenas.*_decay_ms` are process-wide, and a test binary runs
+/// many runtimes at once. Test builds hold this around every write of them
+/// (a purge then restore is one step) so tests that read them back see a
+/// settled value. One etserver has a single lifecycle thread, so release
+/// builds need no lock.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn decay_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    static DECAY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    DECAY.lock().unwrap_or_else(|error| error.into_inner())
+}
+
 #[cfg(all(test, target_os = "linux"))]
 #[global_allocator]
 static TEST_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;

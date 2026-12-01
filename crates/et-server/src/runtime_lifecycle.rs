@@ -83,6 +83,8 @@ pub(crate) fn channel() -> std::io::Result<(LifecycleSender, Lifecycle)> {
 
 impl Lifecycle {
     pub(crate) fn start(&self) {
+        #[cfg(all(test, target_os = "linux"))]
+        let _decay = crate::idle_memory::decay_test_guard();
         #[cfg(target_os = "linux")]
         restore_active_decay();
     }
@@ -231,6 +233,8 @@ fn terminal_disconnected(
     // their freed allocator pages to the kernel.
     #[cfg(target_os = "linux")]
     {
+        #[cfg(test)]
+        let _decay = crate::idle_memory::decay_test_guard();
         if let Err(error) = release_idle_memory() {
             crate::diag::info(format!(
                 "could not release allocator pages after id={}: {error}",

@@ -14,6 +14,8 @@ fn thread_cache_enabled() -> bool {
 /// actually reached.
 #[test]
 fn idle_release_reaches_at_least_one_live_arena() {
+    // Other runtimes in this test binary purge and restore concurrently.
+    let _decay = super::decay_test_guard();
     let accounting = super::release_idle_memory().expect("release must succeed under jemalloc");
     assert_eq!(accounting.dirty_decay_ms, 0);
     assert_eq!(accounting.muzzy_decay_ms, 0);
@@ -79,7 +81,11 @@ fn process_release_purges_dirty_pages_and_restores_active_decay() {
         let dirty_pages: usize = b"stats.arenas.0.pdirty\0".name().read().unwrap();
         // Other test threads may free a few pages meanwhile, never 4 MiB.
         assert!(dirty_pages < 256, "{dirty_pages} dirty pages left");
-        let dirty_decay_ms: isize = b"arenas.dirty_decay_ms\0".name().read().unwrap();
+        // Read back outside any other runtime's purge (see decay_test_guard).
+        let dirty_decay_ms: isize = {
+            let _decay = super::decay_test_guard();
+            b"arenas.dirty_decay_ms\0".name().read().unwrap()
+        };
         assert_eq!(dirty_decay_ms, 1000);
     })
     .join()

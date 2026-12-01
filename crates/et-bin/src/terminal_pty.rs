@@ -232,58 +232,62 @@ where
     let output_progress = Arc::new(AtomicUsize::new(0));
     let worker_progress = output_progress.clone();
     let can_resume = resume.is_some();
-    let output_worker = match thread::Builder::new()
-        .name("et-pty-output".to_owned())
-        .spawn(move || {
-            let result = wait_for_output_gate(&worker_gate, &worker_cancelled).and_then(|()| {
-                if !output_delay.is_zero() {
-                    thread::sleep(output_delay);
-                }
-                #[cfg(unix)]
-                let prefix = motd.as_deref();
-                #[cfg(not(unix))]
-                let prefix = None;
-                forward_output_with_progress(
-                    &mut pty_reader,
-                    &worker_writer,
-                    &worker_cancelled,
-                    prefix,
-                    Some(&worker_progress),
-                    can_resume,
-                )
-            });
-            let _ = output_tx.send(WorkerEvent::Output(result));
-            signal(output_wake);
-        }) {
+    let output_worker = match spawn_worker("et-pty-output", move || {
+        let result = wait_for_output_gate(&worker_gate, &worker_cancelled).and_then(|()| {
+            if !output_delay.is_zero() {
+                thread::sleep(output_delay);
+            }
+            #[cfg(unix)]
+            let prefix = motd.as_deref();
+            #[cfg(not(unix))]
+            let prefix = None;
+            forward_output_with_progress(
+                &mut pty_reader,
+                &worker_writer,
+                &worker_cancelled,
+                prefix,
+                Some(&worker_progress),
+                can_resume,
+            )
+        });
+        let _ = output_tx.send(WorkerEvent::Output(result));
+        signal(output_wake);
+    }) {
         Ok(worker) => worker,
         Err(error) => {
             kill_process_group(child_pid);
             let _ = killer.kill();
+            // As in the main cleanup path: macOS cannot finish the shell's
+            // exit while its unread output sits behind an open master.
+            #[cfg(unix)]
+            {
+                drop(pty_writer);
+                drop(pair.master);
+            }
             let _ = child.wait();
             return Err(format!("could not start PTY output worker: {error}"));
         }
     };
     let child_owner = Arc::new(Mutex::new(Some(child)));
     let waiter_owner = child_owner.clone();
-    let child_worker = match thread::Builder::new()
-        .name("et-pty-child".to_owned())
-        .spawn(move || {
-            let result = waiter_owner
-                .lock()
-                .map_err(|_| "terminal shell owner is unavailable".to_owned())
-                .and_then(|mut owner| {
-                    owner
-                        .take()
-                        .ok_or_else(|| "terminal shell is not owned".to_owned())
-                })
-                .and_then(reap_shell);
-            let _ = events_tx.send(WorkerEvent::Child(result));
-            signal(wake_writer);
-        }) {
+    let child_worker = match spawn_worker("et-pty-child", move || {
+        let result = waiter_owner
+            .lock()
+            .map_err(|_| "terminal shell owner is unavailable".to_owned())
+            .and_then(|mut owner| {
+                owner
+                    .take()
+                    .ok_or_else(|| "terminal shell is not owned".to_owned())
+            })
+            .and_then(reap_shell);
+        let _ = events_tx.send(WorkerEvent::Child(result));
+        signal(wake_writer);
+    }) {
         Ok(worker) => worker,
         Err(error) => {
             kill_process_group(child_pid);
             let _ = killer.kill();
+            #[cfg(not(unix))]
             if let Ok(mut owner) = child_owner.lock() {
                 if let Some(mut child) = owner.take() {
                     let _ = child.wait();
@@ -297,6 +301,17 @@ where
             }
             drop(pty_writer);
             let _ = output_worker.join();
+            // Reap only after the output worker's reader and the master are
+            // closed, as in the main cleanup path.
+            #[cfg(unix)]
+            {
+                drop(pair.master);
+                if let Ok(mut owner) = child_owner.lock() {
+                    if let Some(mut child) = owner.take() {
+                        let _ = child.wait();
+                    }
+                }
+            }
             return Err(format!("could not start PTY child worker: {error}"));
         }
     };
@@ -416,6 +431,39 @@ fn default_shell() -> String {
             .filter(|value| !value.trim().is_empty() && !value.contains('\0'))
             .unwrap_or_else(|| "cmd.exe".to_owned())
     }
+}
+
+#[cfg(test)]
+type WorkerSpawnFailure = (&'static str, Box<dyn FnOnce()>);
+
+#[cfg(test)]
+thread_local! {
+    /// Fails the named PTY worker's spawn on this thread after running the hook.
+    static INJECTED_WORKER_SPAWN_FAILURE: std::cell::RefCell<Option<WorkerSpawnFailure>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn spawn_worker<F>(name: &'static str, worker: F) -> io::Result<thread::JoinHandle<()>>
+where
+    F: FnOnce() + Send + 'static,
+{
+    #[cfg(test)]
+    {
+        let injected = INJECTED_WORKER_SPAWN_FAILURE.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.as_ref().is_some_and(|(target, _)| *target == name) {
+                slot.take()
+            } else {
+                None
+            }
+        });
+        if let Some((_, before_failure)) = injected {
+            drop(worker);
+            before_failure();
+            return Err(io::Error::other("injected worker spawn failure"));
+        }
+    }
+    thread::Builder::new().name(name.to_owned()).spawn(worker)
 }
 
 fn wait_for_output_gate(
@@ -1497,6 +1545,85 @@ mod tests {
             "injected setup failure"
         );
         drop(peer);
+    }
+
+    /// Fails `worker`'s spawn only after the shell has written output that
+    /// nobody reads, then returns how `run_with_command` finished.
+    #[cfg(all(unix, not(target_os = "linux")))]
+    fn worker_spawn_failure_after_unread_shell_output(
+        worker: &'static str,
+    ) -> Result<Result<i32, String>, mpsc::RecvTimeoutError> {
+        let marker = std::env::temp_dir().join(format!(
+            "et-pty-{worker}-spawn-failure-{}-{:?}",
+            std::process::id(),
+            thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&marker);
+        let mut command = CommandBuilder::new("/bin/sh");
+        command.args([
+            "-c",
+            "printf 'output nobody reads\\r\\n'; : > \"$1\"; exec sleep 600",
+            "sh",
+        ]);
+        command.arg(&marker);
+        let (router, mut peer) = et_net::local::wake_pair().unwrap();
+        write_local_packet(
+            &mut peer,
+            &Packet::new(
+                TerminalPacketType::TerminalInit as u8,
+                TermInit::default().encode_to_vec(),
+            ),
+        )
+        .unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let shell_marker = marker.clone();
+        thread::spawn(move || {
+            let wait_for_output: Box<dyn FnOnce()> = Box::new(move || {
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while !shell_marker.exists() && std::time::Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                assert!(shell_marker.exists(), "shell never wrote its output");
+            });
+            INJECTED_WORKER_SPAWN_FAILURE
+                .with(|slot| *slot.borrow_mut() = Some((worker, wait_for_output)));
+            let result = run_with_command(
+                router,
+                "xterm",
+                command,
+                Duration::ZERO,
+                RouterFraming::Upstream,
+                None,
+                |_| Ok(()),
+            );
+            let _ = done_tx.send(result);
+        });
+        let result = done_rx.recv_timeout(Duration::from_secs(15));
+        let _ = std::fs::remove_file(&marker);
+        drop(peer);
+        result
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    #[test]
+    fn output_worker_spawn_failure_after_unread_shell_output_still_reaps_the_shell() {
+        assert_eq!(
+            worker_spawn_failure_after_unread_shell_output("et-pty-output")
+                .expect("PTY cleanup reaped the shell despite its unread output")
+                .unwrap_err(),
+            "could not start PTY output worker: injected worker spawn failure"
+        );
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    #[test]
+    fn child_worker_spawn_failure_after_unread_shell_output_still_reaps_the_shell() {
+        assert_eq!(
+            worker_spawn_failure_after_unread_shell_output("et-pty-child")
+                .expect("PTY cleanup reaped the shell despite its unread output")
+                .unwrap_err(),
+            "could not start PTY child worker: injected worker spawn failure"
+        );
     }
 
     #[test]

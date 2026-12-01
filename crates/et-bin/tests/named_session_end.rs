@@ -91,6 +91,7 @@ fn et(stack: &Stack) -> Command {
         )
         .env("HOME", &stack.directory)
         .env("ET_SSH_COUNT", &stack.ssh_count)
+        .env("TMPDIR", &stack.tmp)
         .env("ET_SHELL", "/bin/sh")
         .env("TERM", "xterm-256color")
         .args(["--terminal-path"])

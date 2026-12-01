@@ -359,17 +359,17 @@ if selected S8b; then
   # Unix -L destination itself, as the session user via et-user-socket-helper.
   # The root:GROUP 0660 socket is reachable only if the helper kept the
   # user's supplementary groups when it dropped privileges.
+  grp=$(id -Gn | tr ' ' '\n' | grep -vx "$(id -gn)" | head -1)
   PRE=${QA_PRE934_ET:-}
-  if [ -z "$PRE" ] && need gh; then
+  if [ -z "$PRE" ] && [ -n "$grp" ] && need gh; then
     triple="$(uname -m)-unknown-linux-gnu"
     if gh release download et@0.0.47 -R minpeter/et.rs -p "et-0.0.47-$triple.tar.gz" -D "$W/pre934-dl" >/dev/null 2>&1; then
       tar -xzf "$W"/pre934-dl/*.tar.gz -C "$W/pre934-dl"
       PRE=$(find "$W/pre934-dl" -type f -name et -perm -u+x | head -1)
     fi
   fi
-  grp=$(id -Gn | tr ' ' '\n' | grep -vx "$(id -gn)" | head -1)
-  if [ -z "$PRE" ]; then record S8b SKIP "no pre-#934 et binary (set QA_PRE934_ET to et 0.0.47)"
-  elif [ -z "$grp" ]; then record S8b SKIP "no supplementary group for $(id -un)"
+  if [ -z "$grp" ]; then record S8b SKIP "no supplementary group for $(id -un)"
+  elif [ -z "$PRE" ]; then record S8b SKIP "no pre-#934 et binary (set QA_PRE934_ET to et 0.0.47)"
   else
     mkdir -p "$W/pre934"; cp "$PRE" "$W/pre934/et"; ln -sf et "$W/pre934/etterminal"
     if ! sudo -n test -S "$W/group.sock"; then

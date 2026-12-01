@@ -23,7 +23,7 @@ print("ready", flush=True)
 while True:
     c, _ = s.accept()
     try:
-        pid, uid, cgid = struct.unpack("3i", c.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        pid, uid, cgid = struct.unpack("iII", c.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
         try:
             with open(f"/proc/{pid}/cmdline", "rb") as f:
                 cmd = f.read().replace(b"\0", b" ").strip().decode(errors="replace")

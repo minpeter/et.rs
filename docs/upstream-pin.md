@@ -20,11 +20,11 @@ Recorded 2026-08-21 from GitHub (`gh` / REST). Ledger classified 2026-10-14.
 | Baseline / latest release tag | [`et-v7.1.1`](https://github.com/MisterTea/EternalTerminal/releases/tag/et-v7.1.1) (moved from `et-v7.1.0` on 2026-10-30, from `et-v7.0.0` on 2026-10-28) |
 | Baseline / release commit | [`a8318ca4598756ca3c5f4711cce12a65faeff57d`](https://github.com/MisterTea/EternalTerminal/commit/a8318ca4598756ca3c5f4711cce12a65faeff57d) |
 | Default branch | `master` |
-| Pin tip (last classified) | [`93e7f7e`](https://github.com/MisterTea/EternalTerminal/commit/93e7f7e53b64e69f8ddb2abd69a3009bfa2ef4da) (merge of #885 docs, after #924 security fixes and #936 peer software identifiers, reviewed 2026-12-01) |
+| Pin tip (last classified) | [`4b2d3c9`](https://github.com/MisterTea/EternalTerminal/commit/4b2d3c925818e33310e0dfb302d35ee617ad0516) (#938 C++ test race fix, after #924 security fixes and #936 peer software identifiers, reviewed 2026-12-01) |
 | et.rs wire version | **protocol v6** (`PROTOCOL_VERSION = 6` in `crates/et-core/src/lib.rs`, README) |
 | ET wire version at this pin | still **protocol v6** (`PROTOCOL_VERSION = 6` in `src/base/Headers.hpp` on both `et-v7.1.1` and `master`) |
 
-The `et-v7.1.1` baseline contains `master` through `c3bd31b`. The reviewed tip is 40 commits later (`#914` through `#936`); those commits are classified below. The ledger keeps all commits classified between `et-v7.0.0` and `c3bd31b` as history; unclassified commits after the baseline would be drift. The product-parity ports below passed combined Linux verification: 824 tests passed, none failed, and two existing tests were ignored. Formatting, workspace clippy, Windows GNU/macOS ARM binary cross-checks, and release/AUR packaging checks passed. Real OpenSSH mux clients exercised the Rust master; no live C++ peer, native Windows/macOS runtime, or actual VS Code sleep cycle was tested in this port. `ported` covers the behavior described in each row, including its explicit limitations, not unrestricted product parity. Protocol remains v6.
+The `et-v7.1.1` baseline contains `master` through `c3bd31b`. The reviewed tip is 41 commits later (`#914` through `#938`); those commits are classified below. The ledger keeps all commits classified between `et-v7.0.0` and `c3bd31b` as history; unclassified commits after the baseline would be drift. The product-parity ports below passed combined Linux verification: 824 tests passed, none failed, and two existing tests were ignored. Formatting, workspace clippy, Windows GNU/macOS ARM binary cross-checks, and release/AUR packaging checks passed. Real OpenSSH mux clients exercised the Rust master; no live C++ peer, native Windows/macOS runtime, or actual VS Code sleep cycle was tested in this port. `ported` covers the behavior described in each row, including its explicit limitations, not unrestricted product parity. Protocol remains v6.
 
 ## Ledger (classified 2026-10-12)
 
@@ -1521,7 +1521,7 @@ No `.tegami` entry: nothing user-visible changed.
 
 ## Ledger (classified 2026-12-01)
 
-Thirty-one commits after [`6c26c3a`](https://github.com/MisterTea/EternalTerminal/commit/6c26c3aa092e2e8888c356dbaf8c76c8945ebe0b).
+Thirty-two commits after [`6c26c3a`](https://github.com/MisterTea/EternalTerminal/commit/6c26c3aa092e2e8888c356dbaf8c76c8945ebe0b).
 `et-v7.1.1` is still the latest release; no GHSA is published.
 `PROTOCOL_VERSION` stays **6** on `et-v7.1.1` and `master` (#891, protocol 7,
 is still a draft). #936 adds two optional handshake fields without a version
@@ -1560,6 +1560,7 @@ bump; #924 fixes five privately reported issues.
 | [`b7eaa5a`](https://github.com/MisterTea/EternalTerminal/commit/b7eaa5a55233eccf2810cbe28609ba2199d0e385) | 2026-11-30 | protocol | ported | Merge #936 |
 | [`b29332c`](https://github.com/MisterTea/EternalTerminal/commit/b29332cb17c17cd4a2edbdedf61973ac479e8318) | 2026-11-30 | product | ported | Merge #934 |
 | [`93e7f7e`](https://github.com/MisterTea/EternalTerminal/commit/93e7f7e53b64e69f8ddb2abd69a3009bfa2ef4da) | 2026-11-30 | docs | skip | Merge #885 |
+| [`4b2d3c9`](https://github.com/MisterTea/EternalTerminal/commit/4b2d3c925818e33310e0dfb302d35ee617ad0516) | 2026-12-01 | other | skip | #938 C++ ForwardReplayTest race; et.rs `forward_replay.rs` waits for the decoded destination request, not a sequence bump |
 
 ### #924: five privately reported issues
 
@@ -1675,4 +1676,4 @@ gains `proto_connectrequest_clientsoftware`,
 - **#912** (`c03dd64`, `c6bbb7e`): see above; `et-rs-bin` restarts
   `et.service` on upgrade.
 
-No upstream commit through `93e7f7e` remains in `backlog`.
+No upstream commit through `4b2d3c9` remains in `backlog`.

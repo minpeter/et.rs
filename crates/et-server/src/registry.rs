@@ -26,6 +26,9 @@ pub struct Registration {
     pub(crate) pty_active: bool,
     pub(crate) had_reverse_tunnels: bool,
     pub(crate) disconnect_timeout_seconds: Option<i32>,
+    /// A Linux terminal on the upstream stream that opens forwarded Unix
+    /// destinations from its login session (EternalTerminal #934).
+    pub(crate) socket_connect: bool,
     pub(crate) identity: Arc<()>,
 }
 
@@ -40,6 +43,7 @@ impl PartialEq for Registration {
             && self.pty_active == other.pty_active
             && self.had_reverse_tunnels == other.had_reverse_tunnels
             && self.disconnect_timeout_seconds == other.disconnect_timeout_seconds
+            && self.socket_connect == other.socket_connect
     }
 }
 

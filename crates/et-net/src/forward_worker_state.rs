@@ -301,6 +301,8 @@ impl Worker {
             self.commands.clone(),
             self.cancel.clone(),
             self.session_user,
+            #[cfg(unix)]
+            self.unix_connector.clone(),
         ));
         Ok(())
     }

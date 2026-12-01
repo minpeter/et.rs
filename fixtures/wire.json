@@ -43,5 +43,9 @@
   "proto_terminit_resume_timeout": "3001381e",
   "proto_terminit_flowcontrol_discard": "4002",
   "proto_terminaluserinfo_resume": "30013801401e",
-  "proto_terminalinfo_kill_v1": "30013801"
+  "proto_terminalinfo_kill_v1": "30013801",
+  "proto_terminaluserinfo_socket_connect": "0a106161616161616161616161616161616112204142434445464748494a4b4c4d4e4f505152535455565758595a61626364656618e80720e8074801",
+  "proto_terminaluserinfo_supports_socket_connect": "4801",
+  "proto_terminaluserinfo_etrs_socket_connect": "0a106161616161616161616161616161616112204142434445464748494a4b4c4d4e4f505152535455565758595a61626364656618e80720e80728faffffffffffffffff014801c03e01",
+  "router_terminal_socket_connect": "0d"
 }

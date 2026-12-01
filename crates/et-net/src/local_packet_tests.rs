@@ -703,3 +703,44 @@ fn payload_grows_with_the_bytes_received() {
         assert_eq!(buffer, Some(decoded.payload().as_ptr()), "{via:?}");
     }
 }
+
+/// EternalTerminal #934: `TERMINAL_SOCKET_CONNECT` is a bare type byte whose
+/// request descriptor rides with it; the stream around it decodes as before.
+#[cfg(target_os = "linux")]
+#[test]
+fn socket_connect_keeps_its_descriptor_between_messages() {
+    use std::os::fd::AsFd;
+    use std::os::unix::net::UnixStream;
+    let (router, terminal) = UnixStream::pair().unwrap();
+    let buffer = Packet::new(TERMINAL_BUFFER, b"ls\n".to_vec());
+    let mut wire = Vec::new();
+    write_router_message(&mut wire, &buffer, RouterFraming::Upstream).unwrap();
+    (&router).write_all(&wire).unwrap();
+    let (reply, request) =
+        crate::terminal_socket::request_pair(std::path::Path::new("/tmp/x")).unwrap();
+    crate::terminal_socket::send_request(router.as_fd(), request.as_fd()).unwrap();
+    drop(request);
+    (&router).write_all(&wire).unwrap();
+
+    let mut decoder = RouterStreamDecoder::new(RouterFraming::Upstream);
+    assert_eq!(
+        decoder.read_from_socket(&terminal).unwrap(),
+        Some(buffer.clone())
+    );
+    assert!(decoder.take_socket_request().is_none());
+    let command = decoder.read_from_socket(&terminal).unwrap().unwrap();
+    assert_eq!(
+        command,
+        Packet::new(TerminalPacketType::TerminalSocketConnect as u8, Vec::new())
+    );
+    let request = decoder.take_socket_request().expect("request descriptor");
+    assert_eq!(decoder.read_from_socket(&terminal).unwrap(), Some(buffer));
+    // The descriptor is the request end of `reply`'s pair: closing it
+    // (unread path and all) resets `reply`.
+    drop(request);
+    let mut byte = [0u8; 4];
+    assert_eq!(
+        rustix::net::recv(&reply, &mut byte[..], rustix::net::RecvFlags::empty()).unwrap_err(),
+        rustix::io::Errno::CONNRESET
+    );
+}

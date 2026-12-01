@@ -1785,6 +1785,18 @@ impl Engine {
         })
     }
 
+    pub(crate) fn set_unix_connector(
+        &mut self,
+        connector: Option<std::sync::Arc<dyn crate::forward::UnixConnector>>,
+    ) -> Result<(), ForwardError> {
+        self.guard(|engine| {
+            engine.drain_commands(false)?;
+            engine
+                .worker
+                .handle_command(Command::SetUnixConnector(connector))
+        })
+    }
+
     pub(crate) fn set_ssh_agent_session_binds(
         &mut self,
         agent_socket_path: String,

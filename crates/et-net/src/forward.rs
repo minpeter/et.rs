@@ -23,6 +23,13 @@ use crate::forward_worker::poll::{
     Engine, EngineFd, HandoverLink, ListenerEntry, ListenerRegistry,
 };
 pub use crate::forward_worker::PeerLink;
+
+/// Opens forwarded Unix destinations somewhere other than this process, e.g.
+/// from the terminal's SSH login session (EternalTerminal #934).
+#[cfg(unix)]
+pub trait UnixConnector: Send + Sync {
+    fn connect_unix(&self, path: &std::path::Path) -> io::Result<std::os::unix::net::UnixStream>;
+}
 use crate::forward_worker::{
     command_channel, run, Command, CommandSender, TryCommandError, WorkerChannels,
 };
@@ -1316,6 +1323,24 @@ impl Forwarder {
                 agent_socket_path,
                 binds,
             })
+            .map_err(|_| ForwardError::Unavailable)
+    }
+
+    /// Connect Unix destinations the peer requests through `connector`
+    /// instead of directly (EternalTerminal #934). Set it before forwarding
+    /// packets flow; `None` restores direct connects.
+    #[cfg(unix)]
+    pub fn set_unix_connector(
+        &self,
+        connector: Option<Arc<dyn UnixConnector>>,
+    ) -> Result<(), ForwardError> {
+        if self.engine_active.load(Ordering::Acquire) {
+            return self
+                .with_engine(|engine| engine.set_unix_connector(connector))
+                .unwrap_or(Err(ForwardError::Unavailable));
+        }
+        self.commands
+            .send(Command::SetUnixConnector(connector))
             .map_err(|_| ForwardError::Unavailable)
     }
 

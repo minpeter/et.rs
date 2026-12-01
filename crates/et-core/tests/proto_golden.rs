@@ -427,3 +427,65 @@ fn connect_handshake_software_identifiers_match_upstream_and_stay_optional() {
     .unwrap();
     assert_eq!(legacy_response.server_software, None);
 }
+
+/// EternalTerminal #934: `TerminalUserInfo.supports_socket_connect = 9` and
+/// `TERMINAL_SOCKET_CONNECT = 13`. Bytes come from the upstream C++ encoder;
+/// the C++ generator also checked that a pre-#934 C++ schema parses them
+/// (field unknown) and that the new C++ schema reads an et.rs registration,
+/// whose et.rs-only field 1000 it keeps as unknown.
+#[test]
+fn terminal_socket_connect_matches_upstream_and_stays_optional() {
+    let f = fixtures();
+    let upstream = et::TerminalUserInfo {
+        id: Some("aaaaaaaaaaaaaaaa".into()),
+        passkey: Some("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef".into()),
+        uid: Some(1000),
+        gid: Some(1000),
+        supports_socket_connect: Some(true),
+        ..Default::default()
+    };
+    let upstream_bytes = f.get("proto_terminaluserinfo_socket_connect").unwrap();
+    assert_eq!(enc(&upstream), *upstream_bytes);
+    assert_eq!(
+        <et::TerminalUserInfo as prost::Message>::decode(upstream_bytes.as_slice()).unwrap(),
+        upstream
+    );
+
+    let only = et::TerminalUserInfo {
+        supports_socket_connect: Some(true),
+        ..Default::default()
+    };
+    assert_eq!(
+        enc(&only),
+        *f.get("proto_terminaluserinfo_supports_socket_connect")
+            .unwrap()
+    );
+
+    // What an et.rs Linux etterminal sends an et.rs etserver.
+    let etrs = et::TerminalUserInfo {
+        fd: Some(-6),
+        upstream_router_stream: Some(true),
+        ..upstream.clone()
+    };
+    assert_eq!(
+        enc(&etrs),
+        *f.get("proto_terminaluserinfo_etrs_socket_connect").unwrap()
+    );
+
+    // A registration from before #934 decodes with the capability unset.
+    let legacy = et::TerminalUserInfo {
+        supports_socket_connect: None,
+        ..upstream
+    };
+    assert_eq!(
+        <et::TerminalUserInfo as prost::Message>::decode(enc(&legacy).as_slice())
+            .unwrap()
+            .supports_socket_connect,
+        None
+    );
+
+    assert_eq!(
+        [et::TerminalPacketType::TerminalSocketConnect as u8],
+        f.get("router_terminal_socket_connect").unwrap().as_slice()
+    );
+}

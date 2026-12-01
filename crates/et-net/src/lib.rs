@@ -17,5 +17,7 @@ pub mod local;
 pub mod local_packet;
 pub(crate) mod socks;
 pub mod ssh_agent_session_bind;
+#[cfg(target_os = "linux")]
+pub mod terminal_socket;
 #[cfg(unix)]
 pub mod user_socket_ops;

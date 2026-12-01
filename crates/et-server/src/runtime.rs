@@ -478,6 +478,7 @@ mod tests {
                 hadreversetunnels: None,
                 disconnect_timeout_seconds: None,
                 upstream_router_stream: None,
+                supports_socket_connect: None,
             }
             .encode_to_vec(),
         );

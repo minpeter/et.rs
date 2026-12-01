@@ -907,14 +907,14 @@ commits:
   - sha: c03dd644c997269980c51407e2d526367c0cd3ba
     date: "2026-10-29"
     kind: ci
-    status: backlog
-    note: "#912 upstream's AUR eternalterminal package gains a post_upgrade hook (daemon-reload, try-restart et.service) because pacman leaves the old etserver running and a new C++ etterminal then speaks a mismatched IPC protocol (#911). The corruption does not apply: et.rs etserver and etterminal interoperate across versions (router stream negotiation, see docs/upstream-pin.md). Not ported: et.rs's own AUR package et-rs-bin (scripts/generate-pkgbuild.sh) has no install script, so the old daemon keeps running until the documented manual systemctl restart et. PROTOCOL_VERSION stays 6."
+    status: ported
+    note: "#912 upstream's AUR eternalterminal package gains a post_upgrade hook (daemon-reload, try-restart et.service) because pacman leaves the old etserver running and a new C++ etterminal then speaks a mismatched IPC protocol (#911). et.rs's protocol negotiation already avoids the corruption, but an upgraded et-rs-bin still left the old daemon running. Ported: scripts/aur/et-systemd.install (same post_upgrade body) is named by install= in scripts/generate-pkgbuild.sh and shipped to the AUR by release.yml (deploy-aur assets); scripts/test-release-package.sh runs the hook against a stub systemctl. PROTOCOL_VERSION stays 6."
     et_pr: 912
   - sha: c6bbb7ec49cfa440e49a6a17685e15d61326348c
     date: "2026-10-29"
     kind: ci
-    status: backlog
-    note: "Merge #912. See c03dd64. et-rs-bin restart-on-upgrade not ported. PROTOCOL_VERSION stays 6."
+    status: ported
+    note: "Merge #912. See c03dd64 (ported: et-rs-bin restarts et.service on upgrade). PROTOCOL_VERSION stays 6."
     et_pr: 912
   - sha: 01c6333fe9bf715a87b3b7128a69a5d17efc9e2c
     date: "2026-10-29"
@@ -991,44 +991,44 @@ commits:
   - sha: 81e28e85eafe3b2e1d3d321a76516a78e1e47e3a
     date: "2026-10-30"
     kind: product
-    status: backlog
-    note: "#917 PortForwardHandler parks newly accepted forward connections while the peer is disconnected and sends their PORT_FORWARD_DESTINATION_REQUEST only once it is back; a request whose 30 s pending timeout expired meanwhile is dropped, never replayed. et.rs is affected: the forward worker emits the request at accept time; the client holds it in the outbound channel during reconnect and the server bridge writes it into the recovery buffer while disconnected, so after a long outage stale requests still reach the peer, which opens a destination for each (the parked source socket is already closed by UNASSIGNED_FD_TIMEOUT). Needs a peer-connected signal into Forwarder (Unix engine, worker thread and Windows paths) plus held-request expiry. Not ported in the #924/#936 port PR. PROTOCOL_VERSION stays 6."
+    status: ported
+    note: "#917 PortForwardHandler parks newly accepted forward connections while the peer is disconnected and sends their PORT_FORWARD_DESTINATION_REQUEST only once it is back; a request whose 30 s pending timeout expired meanwhile is dropped, never replayed. Ported: forward::PeerLink (shared AtomicBool plus a non-owning queue nudge) is set by the server terminal bridge from its connection state and by the client reconnect loops (Unix, Windows, local session); the forward worker queues accepted requests in accept order and writes them only while the peer is connected (Unix engine, worker thread and Windows paths); parked entries that expire are closed unsent. Tests: forward_worker parked_forward_limits (held, accept order, expiry, wake), et-net tests/forward.rs, et-server tests/forward_replay.rs (no replay in the recovery catchup; expired forwards never requested), client_terminal_loop_tests. PROTOCOL_VERSION stays 6."
     et_pr: 917
   - sha: 2b1287dd875d6cfc9f2f05a9bb461a4d7b1d88ac
     date: "2026-10-30"
     kind: product
-    status: backlog
-    note: "#917 ForwardReplayTest fails if a disconnected forward is replayed. C++ test for 81e28e8; et.rs equivalent lands with that port. PROTOCOL_VERSION stays 6."
+    status: ported
+    note: "#917 ForwardReplayTest fails if a disconnected forward is replayed. Ported as et-server tests/forward_replay.rs: reverse_forwards_accepted_while_the_client_is_away_are_not_replayed and reverse_forwards_that_expire_while_the_client_is_away_are_never_requested (recovery proxy inspects the CatchupBuffer). PROTOCOL_VERSION stays 6."
     et_pr: 917
   - sha: f916c6aee1f339d30a8cb65c0d72802a5621ea30
     date: "2026-10-30"
     kind: product
-    status: skip
-    note: "#917 TerminalServer collects forward fds before taking the connection lock (lock order). et.rs has no connection-lock/handlerMutex pair (see a75a978): the forwarding engine never touches the connection. PROTOCOL_VERSION stays 6."
+    status: ported
+    note: "#917 TerminalServer collects forward fds before taking the connection lock (lock order). Covered by the #917 port: et.rs has no connection-lock/handlerMutex pair (see a75a978); the bridge snapshots fast-poll routes before polling and the forwarding engine never touches the connection, so the deadlock cannot occur. PROTOCOL_VERSION stays 6."
     et_pr: 917
   - sha: c61b5343a83f43a0fb116c359943bfdbfaedb6a2
     date: "2026-10-30"
     kind: other
-    status: skip
-    note: "#917 ForwardReplayTest waits for the reverse request rather than any server write. C++ test only. PROTOCOL_VERSION stays 6."
+    status: ported
+    note: "#917 ForwardReplayTest waits for the reverse request rather than any server write. Mirrored in tests/forward_replay.rs: next_request skips other traffic and waits for the PORT_FORWARD_DESTINATION_REQUEST itself. PROTOCOL_VERSION stays 6."
     et_pr: 917
   - sha: 0e040e7fd392d7e5fe813950bc859b47ca31bbd3
     date: "2026-11-03"
     kind: product
-    status: backlog
-    note: "#917 merge of master into the branch. Behavior as 81e28e8 (backlog); the merged master pieces are classified on their own rows. PROTOCOL_VERSION stays 6."
+    status: ported
+    note: "#917 merge of master into the branch. Behavior as 81e28e8 (ported); the merged master pieces are classified on their own rows. PROTOCOL_VERSION stays 6."
     et_pr: 917
   - sha: 2e789e916acd445727846bdc7031d3200ace3c7f
     date: "2026-11-03"
     kind: product
-    status: backlog
-    note: "#917 held requests reach the right connection in accept order (one-line fix plus tests). Part of 81e28e8 backlog. PROTOCOL_VERSION stays 6."
+    status: ported
+    note: "#917 held requests reach the right connection in accept order. Ported with 81e28e8: the worker keeps held requests in a FIFO keyed by the parked client fd; test held_requests_reach_the_right_connection_in_accept_order routes data for two held forwards to their own connections. PROTOCOL_VERSION stays 6."
     et_pr: 917
   - sha: c6269abc26602dd9d4b143365a52da58a9376d07
     date: "2026-11-03"
     kind: product
-    status: backlog
-    note: "Merge #917. See 81e28e8 (backlog), f916c6a (skip). PROTOCOL_VERSION stays 6."
+    status: ported
+    note: "Merge #917. See 81e28e8 (ported), f916c6a (covered). PROTOCOL_VERSION stays 6."
     et_pr: 917
   - sha: c2a1aebd41b66780446231f7e589b7fb9dd7c075
     date: "2026-10-30"
@@ -1141,8 +1141,8 @@ commits:
   - sha: 33174360e181aa32e9e666f8dbf491aad150c54a
     date: "2026-11-24"
     kind: product
-    status: backlog
-    note: "#934 Linux: etterminal (in the SSH login session) opens forwarded Unix destination sockets and passes the connected fd to etserver over the local router (TerminalPacketType TERMINAL_SOCKET_CONNECT = 13, TerminalUserInfo.supports_socket_connect = 9), so the listener sees the login session's credentials. et.rs etserver still connects through its privilege-dropped helper. Local router only, wire-compatible either way: et.rs never sets field 9, so an upstream etserver keeps connecting itself, and et.rs ignores the unknown field from an upstream etterminal. Tags 9/13 are not used by et.rs. Feature not ported yet. PROTOCOL_VERSION stays 6."
+    status: ported
+    note: "#934 Linux: etterminal (in the SSH login session) opens forwarded Unix destination sockets and passes the connected fd to etserver over the local router, so the listener sees the login session's credentials. Ported with upstream's tags (TerminalPacketType TERMINAL_SOCKET_CONNECT = 13, TerminalUserInfo.supports_socket_connect = 9; fixtures/wire.json vectors from the C++ encoder, also parsed by the pre-#934 C++ schema). et-net terminal_socket: SOCK_SEQPACKET reply pair, 1-byte command with SCM_RIGHTS at a router message boundary (the terminal bridge is the only router writer), 5 s deadline, 50 ms EAGAIN retry, 64 pending cap, SO_TYPE/AF_UNIX checks; the etterminal side reads the type byte with recvmsg(MSG_CMSG_CLOEXEC), keeps an fd only on 13, and opens on one worker thread. Linux et.rs etterminal advertises field 9; etserver uses it only for a Linux terminal on the upstream router stream and otherwise keeps the privilege-dropped helper. Refusals drain the path first so a SEQPACKET reset does not turn EAGAIN into ECONNRESET. Tests: et-net terminal_socket (truncated control data, writable-router handoff, retry, timeout, caps, abandon), local_packet decoder, etterminal read loop, et-server tests/terminal_socket.rs (C++ and et.rs terminals, errors, non-capable terminals), proto_golden. PROTOCOL_VERSION stays 6."
     et_pr: 934
   - sha: 4f7b7867844814dbdffa667b06901b2ae320fcaf
     date: "2026-11-30"
@@ -1159,8 +1159,8 @@ commits:
   - sha: b29332cb17c17cd4a2edbdedf61973ac479e8318
     date: "2026-11-30"
     kind: product
-    status: backlog
-    note: "Merge #934. See 3317436 (backlog). PROTOCOL_VERSION stays 6."
+    status: ported
+    note: "Merge #934. See 3317436 (ported). PROTOCOL_VERSION stays 6."
     et_pr: 934
   - sha: 93e7f7e53b64e69f8ddb2abd69a3009bfa2ef4da
     date: "2026-11-30"

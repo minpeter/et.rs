@@ -1586,7 +1586,8 @@ bump; #924 fixes five privately reported issues.
    (`docker.sock` via `docker`) failed with `EACCES`. et.rs had the same
    behavior. Now the parent resolves the user's groups (`getpwuid_r` +
    `getgrouplist` through `nix`, primary group first, deduplicated, capped at
-   `NGROUPS_MAX`), caches them per uid/gid for 60 s with the lookup outside
+   8,192 groups rather than `NGROUPS_MAX`, because the list travels in one
+   environment string under `MAX_ARG_STRLEN`), caches them per uid/gid for 60 s with the lookup outside
    the cache lock, and passes them to the re-exec'd helper, which
    `setgroups` to exactly that list and verifies the result. If the user cannot
    be looked up, or on Darwin, only the primary group is kept, as before.

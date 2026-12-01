@@ -806,3 +806,19 @@ fn connect_responses_carry_server_software_for_old_and_new_clients() {
     );
     server.runtime.shutdown().unwrap();
 }
+
+/// EternalTerminal #918: clients that reset before or right after accept()
+/// must not stop the listener; a real client still gets through afterwards.
+#[test]
+fn clients_that_reset_before_accept_do_not_stop_the_listener() {
+    let mut server = TestRuntime::start();
+    let _terminal = server.register(ID_A, KEY_A);
+    for _ in 0..32 {
+        let stream = TcpStream::connect(server.address).unwrap();
+        rustix::net::sockopt::set_socket_linger(&stream, Some(Duration::ZERO)).unwrap();
+        drop(stream);
+    }
+    let (_stream, response) = server.handshake(ID_A);
+    assert_eq!(response.status, Some(ConnectStatus::NewClient as i32));
+    server.runtime.shutdown().unwrap();
+}

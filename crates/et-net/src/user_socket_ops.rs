@@ -34,6 +34,11 @@ const PATH_ENV: &str = "ET_RS_USER_SOCKET_PATH";
 const PORT_ENV: &str = "ET_RS_USER_SOCKET_PORT";
 const UID_ENV: &str = "ET_RS_USER_SOCKET_UID";
 const GID_ENV: &str = "ET_RS_USER_SOCKET_GID";
+const GROUPS_ENV: &str = "ET_RS_USER_SOCKET_GROUPS";
+/// Linux `NGROUPS_MAX`; `setgroups` rejects longer lists.
+const MAX_SUPPLEMENTARY_GROUPS: usize = 65_536;
+/// How long a user's resolved group list is reused (EternalTerminal #924).
+const GROUP_CACHE_TTL: Duration = Duration::from_secs(60);
 const HELPER_ENV: &str = "ET_RS_USER_SOCKET_HELPER";
 const HELPER_NAME: &str = "et-user-socket-helper";
 /// `sockaddr_un.sun_path`, including the trailing NUL.
@@ -630,7 +635,8 @@ fn spawn_helper_with_executable(
         .env(OP_ENV, op.as_env())
         .env(PATH_ENV, argument)
         .env(UID_ENV, uid.to_string())
-        .env(GID_ENV, gid.to_string());
+        .env(GID_ENV, gid.to_string())
+        .env(GROUPS_ENV, encode_groups(&session_groups(uid, gid)));
     if let Some(port) = port {
         command.env(PORT_ENV, port.to_string());
     }
@@ -766,12 +772,21 @@ fn drop_helper_privileges() -> io::Result<()> {
             rustix::io::Errno::PERM.raw_os_error(),
         ));
     }
+    // The parent resolved the session user's groups (NSS stays out of this
+    // helper's privileged path); without them keep only the primary group.
+    let groups = match std::env::var(GROUPS_ENV) {
+        Ok(value) => decode_groups(&value, gid)
+            .ok_or_else(|| io::Error::from_raw_os_error(rustix::io::Errno::INVAL.raw_os_error()))?,
+        Err(_) => vec![gid],
+    };
     let uid_text = uid.to_string();
     let gid_text = gid.to_string();
+    let group_texts: Vec<String> = groups.iter().map(u32::to_string).collect();
+    let group_refs: Vec<&str> = group_texts.iter().map(String::as_str).collect();
     privdrop::PrivDrop::default()
         .user(&uid_text)
         .group(&gid_text)
-        .group_list(&[&gid_text])
+        .group_list(&group_refs)
         .fallback_to_ids_if_names_are_numeric()
         .apply()
         .map_err(privdrop_io_error)?;
@@ -783,12 +798,102 @@ fn drop_helper_privileges() -> io::Result<()> {
             .map(rustix::process::Gid::as_raw)
             .collect(),
     };
-    if !helper_identity_matches((uid, gid), &[gid], &identity) {
+    if !helper_identity_matches((uid, gid), &groups, &identity) {
         return Err(io::Error::from_raw_os_error(
             rustix::io::Errno::PERM.raw_os_error(),
         ));
     }
     Ok(())
+}
+
+/// EternalTerminal #924: keep the session user's supplementary groups when
+/// dropping privileges, so a socket reachable only through a group (for
+/// example `docker.sock` via `docker`) still works. Since #784 only the
+/// primary group was kept. Looked up in the parent and cached per uid/gid for
+/// [`GROUP_CACHE_TTL`], outside the cache lock so one slow directory lookup
+/// does not stall other users. An unknown user keeps only `gid`, as before.
+type GroupCache = std::collections::HashMap<(u32, u32), (Instant, Vec<u32>)>;
+
+fn session_groups(uid: u32, gid: u32) -> Vec<u32> {
+    static CACHE: Mutex<Option<GroupCache>> = Mutex::new(None);
+    let now = Instant::now();
+    if let Some((resolved, groups)) = CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .and_then(|cache| cache.get(&(uid, gid)))
+    {
+        if now.saturating_duration_since(*resolved) < GROUP_CACHE_TTL {
+            return groups.clone();
+        }
+    }
+    let groups = normalize_groups(lookup_groups(uid, gid).unwrap_or_default(), gid);
+    let mut cache = CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let cache = cache.get_or_insert_with(Default::default);
+    cache.retain(|_, (resolved, _)| now.saturating_duration_since(*resolved) < GROUP_CACHE_TTL);
+    cache.insert((uid, gid), (now, groups.clone()));
+    groups
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "redox",
+    target_os = "haiku"
+)))]
+fn lookup_groups(uid: u32, gid: u32) -> Option<Vec<u32>> {
+    use privdrop::reexports::nix::unistd::{getgrouplist, Gid, Uid, User};
+    let user = User::from_uid(Uid::from_raw(uid)).ok().flatten()?;
+    let name = std::ffi::CString::new(user.name).ok()?;
+    let groups = getgrouplist(&name, Gid::from_raw(gid)).ok()?;
+    Some(groups.into_iter().map(Gid::as_raw).collect())
+}
+
+/// Darwin has no `getgrouplist` in the safe API; keep the primary group.
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "redox",
+    target_os = "haiku"
+))]
+fn lookup_groups(_uid: u32, _gid: u32) -> Option<Vec<u32>> {
+    None
+}
+
+/// Primary group first, no duplicates, capped at the kernel limit.
+fn normalize_groups(groups: Vec<u32>, gid: u32) -> Vec<u32> {
+    let mut normalized = vec![gid];
+    let mut seen = std::collections::HashSet::from([gid]);
+    for group in groups {
+        if normalized.len() >= MAX_SUPPLEMENTARY_GROUPS {
+            break;
+        }
+        if seen.insert(group) {
+            normalized.push(group);
+        }
+    }
+    normalized
+}
+
+fn encode_groups(groups: &[u32]) -> String {
+    groups
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn decode_groups(value: &str, gid: u32) -> Option<Vec<u32>> {
+    let groups = value
+        .split(',')
+        .map(|group| group.parse().ok())
+        .collect::<Option<Vec<u32>>>()?;
+    if groups.len() > MAX_SUPPLEMENTARY_GROUPS || groups.first() != Some(&gid) {
+        return None;
+    }
+    Some(normalize_groups(groups, gid))
 }
 
 fn privdrop_io_error(error: privdrop::PrivDropError) -> io::Error {
@@ -1138,6 +1243,74 @@ mod tests {
         drop(listener);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn supplementary_groups_round_trip_with_the_primary_group_first() {
+        assert_eq!(normalize_groups(vec![5, 7, 5, 9], 7), vec![7, 5, 9]);
+        assert_eq!(normalize_groups(Vec::new(), 7), vec![7]);
+        assert_eq!(encode_groups(&[7, 5, 9]), "7,5,9");
+        assert_eq!(decode_groups("7,5,9", 7), Some(vec![7, 5, 9]));
+        // The list must belong to the requested primary group and parse fully.
+        assert_eq!(decode_groups("5,7", 7), None);
+        assert_eq!(decode_groups("7,x", 7), None);
+        assert_eq!(decode_groups("", 7), None);
+        let capped = normalize_groups((0..70_000).collect(), 70_001);
+        assert_eq!(capped.len(), MAX_SUPPLEMENTARY_GROUPS);
+        assert_eq!(capped[0], 70_001);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn session_groups_include_the_users_supplementary_groups() {
+        // The current user stands in for the session user: its group list
+        // from the kernel must match the one resolved for the helper.
+        let uid = rustix::process::getuid().as_raw();
+        let gid = rustix::process::getgid().as_raw();
+        if lookup_groups(uid, gid).is_none() {
+            eprintln!("skipping supplementary-group lookup test: user not in the passwd database");
+            return;
+        }
+        let mut resolved = session_groups(uid, gid);
+        assert_eq!(resolved[0], gid);
+        let mut kernel: Vec<u32> = rustix::process::getgroups()
+            .unwrap()
+            .into_iter()
+            .map(rustix::process::Gid::as_raw)
+            .chain([gid])
+            .collect();
+        resolved.sort_unstable();
+        kernel.sort_unstable();
+        kernel.dedup();
+        assert_eq!(resolved, kernel);
+        // Cached: an identical answer without a second lookup.
+        let mut again = session_groups(uid, gid);
+        again.sort_unstable();
+        assert_eq!(again, resolved);
+    }
+
+    #[test]
+    fn helper_identity_accepts_the_users_own_supplementary_groups() {
+        let target = (1_000, 1_000);
+        let expected = [1_000, 998, 27];
+        let dropped = HelperIdentity {
+            euid: 1_000,
+            egid: 1_000,
+            groups: vec![27, 998, 1_000],
+        };
+        let primary_only = HelperIdentity {
+            euid: 1_000,
+            egid: 1_000,
+            groups: vec![1_000],
+        };
+        let privileged = HelperIdentity {
+            euid: 1_000,
+            egid: 1_000,
+            groups: vec![0, 27, 998, 1_000],
+        };
+        assert!(helper_identity_matches(target, &expected, &dropped));
+        assert!(!helper_identity_matches(target, &expected, &primary_only));
+        assert!(!helper_identity_matches(target, &expected, &privileged));
     }
 
     #[test]

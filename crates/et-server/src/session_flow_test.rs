@@ -197,7 +197,7 @@ fn terminal_output_waits_for_a_client_that_acknowledges_by_volume() {
 
     let window = ACK_INTERVAL_BYTES as u64 + MIN_PIPE_BYTES;
     let keepalive = TerminalPacketType::KeepAlive as u8;
-    let (server, mut client) = connection_pair();
+    let (server, mut client) = bounded_connection_pair();
     client.set_io_timeout(Some(TEST_TIMEOUT)).unwrap();
     let (terminal, _terminal_peer) = et_net::local::wake_pair().unwrap();
     let session = ActiveSession::new(server, &terminal, None).unwrap();
@@ -341,6 +341,31 @@ fn drain(client: &mut Connection) -> usize {
             return packets;
         }
     }
+}
+
+/// [`connection_pair`] with fixed 64 KiB socket buffers on the output path.
+/// Loopback autotuning otherwise grows them to megabytes on a loaded host,
+/// so "pump until the transport is full" could take more floods than a
+/// helper allows, and the transport stopped being the bound under test.
+/// The client side is the accepted socket so its receive buffer is fixed
+/// before the window is negotiated.
+#[cfg(unix)]
+fn bounded_connection_pair() -> (Connection, Connection) {
+    use rustix::net::sockopt::{set_socket_recv_buffer_size, set_socket_send_buffer_size};
+
+    const BUFFER: usize = 64 * 1024;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    set_socket_recv_buffer_size(&listener, BUFFER).unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || TcpStream::connect(address).unwrap());
+    let (client, _) = listener.accept().unwrap();
+    let server = server.join().unwrap();
+    set_socket_send_buffer_size(&server, BUFFER).unwrap();
+    let key = [7u8; 32];
+    (
+        Connection::new_server(server, &key),
+        Connection::new_client(client, &key),
+    )
 }
 
 fn connection_pair() -> (Connection, Connection) {

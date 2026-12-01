@@ -114,13 +114,25 @@ fn server_startup_deadline_precedes_client_socket_timeout() {
     let key = passkey_to_key(KEY_A).unwrap();
     let started = std::time::Instant::now();
     let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+    // The client's own 10 s socket timeout is the bound under test: the
+    // server's startup deadline must answer before it fires. Report the
+    // client's outcome instead of panicking in the helper thread, so a
+    // failure says which side was late.
     thread::spawn(move || {
-        let _ = done_tx.send(initialize(stream, &key, default_payload()).1);
+        let outcome =
+            std::panic::catch_unwind(move || initialize(stream, &key, default_payload()).1);
+        let _ = done_tx.send((outcome.map_err(|_| "client read failed"), started.elapsed()));
     });
     let _init = read_local_packet(&mut terminal).unwrap();
-    let response = done_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let (response, answered) = done_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("client neither answered nor timed out");
+    let response = response.unwrap_or_else(|error| panic!("{error} after {answered:?}"));
     assert!(response.error.unwrap().contains("startup acknowledgement"));
-    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(
+        answered < Duration::from_secs(10),
+        "answered after {answered:?}"
+    );
     server.runtime.shutdown().unwrap();
 }
 

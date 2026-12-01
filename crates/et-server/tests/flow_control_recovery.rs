@@ -7,6 +7,7 @@ use std::io::{self, Read};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::sync::mpsc;
 use std::thread;
+use std::time::Duration;
 
 use et_core::keys::passkey_to_key;
 use et_core::packet::Packet;
@@ -16,8 +17,16 @@ use et_core::proto::{
 use et_net::connection::Connection;
 use et_net::framing_io::{read_proto_limited, write_proto};
 use et_net::local_packet::{read_local_packet, write_local_packet};
+use et_server::SessionState;
 use prost::Message;
 use runtime_support::{default_payload, initialize, TestRuntime, ID_A, KEY_A, TIMEOUT};
+
+/// Bound on waiting for an event that the test itself causes (a snapshot, a
+/// finished recovery, a recovered packet). Every wait returns as soon as the
+/// event happens; the bound only turns a hang into a failure. Recovery runs
+/// encrypted catch-up through a proxy thread, so under a loaded parallel
+/// `cargo test --workspace` it can take longer than the 3 s handshake bound.
+const EVENT_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct RecoveryGate {
     port: u16,
@@ -29,6 +38,11 @@ struct RecoveryGate {
 
 impl RecoveryGate {
     fn start(mut server: TcpStream) -> Self {
+        // The handshake helper bounds this stream at 3 s. The relay must not
+        // inherit that: it idles between the last recovered packet and
+        // `finish`, which ends it by shutting the stream down.
+        server.set_read_timeout(None).unwrap();
+        server.set_write_timeout(None).unwrap();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let (snapshot_tx, snapshot) = mpsc::sync_channel(0);
@@ -68,7 +82,7 @@ impl RecoveryGate {
     }
 
     fn finish(&mut self) {
-        let stream = self.stop.recv_timeout(TIMEOUT).unwrap();
+        let stream = self.stop.recv_timeout(EVENT_TIMEOUT).unwrap();
         if let Err(error) = stream.shutdown(Shutdown::Both) {
             assert_eq!(
                 error.kind(),
@@ -103,11 +117,22 @@ fn recovery_snapshot_holds_flow_output_and_control_for_new_connection() {
     let (mut client, initial) = initialize(stream, &key, payload);
     assert_eq!(initial.error, None);
 
+    // The initial response can precede the session's activation; a returning
+    // handshake before it is (correctly) a new client.
+    server
+        .handle
+        .wait_for_state(ID_A, SessionState::Active, EVENT_TIMEOUT)
+        .unwrap();
     let (returning, response) = server.handshake(ID_A);
     assert_eq!(response.status, Some(ConnectStatus::ReturningClient as i32));
     let mut gate = RecoveryGate::start(returning);
     let recovery_stream = TcpStream::connect((Ipv4Addr::LOCALHOST, gate.port)).unwrap();
-    runtime_support::bound(&recovery_stream);
+    recovery_stream
+        .set_read_timeout(Some(EVENT_TIMEOUT))
+        .unwrap();
+    recovery_stream
+        .set_write_timeout(Some(EVENT_TIMEOUT))
+        .unwrap();
     let (client_tx, client_rx) = mpsc::sync_channel::<Connection>(0);
     let recovery = thread::spawn(move || {
         client.recover(recovery_stream).unwrap();
@@ -117,7 +142,7 @@ fn recovery_snapshot_holds_flow_output_and_control_for_new_connection() {
         client_tx.send(client).unwrap();
     });
 
-    gate.snapshot.recv_timeout(TIMEOUT).unwrap();
+    gate.snapshot.recv_timeout(EVENT_TIMEOUT).unwrap();
     server.handle.send_packet(ID_A, 41, b"output").unwrap();
     server
         .handle
@@ -125,7 +150,7 @@ fn recovery_snapshot_holds_flow_output_and_control_for_new_connection() {
         .unwrap();
     gate.release.send(()).unwrap();
 
-    let mut client = client_rx.recv_timeout(TIMEOUT).unwrap();
+    let mut client = client_rx.recv_timeout(EVENT_TIMEOUT).unwrap();
     recovery.join().unwrap();
     let acknowledgement = client.read_packet().unwrap();
     assert_eq!(
@@ -164,11 +189,22 @@ fn terminal_hup_during_recovery_delivers_final_output_once_on_the_new_connection
 
     let mut old_stream = client.try_clone_stream().unwrap();
     old_stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+    // The initial response can precede the session's activation; a returning
+    // handshake before it is (correctly) a new client.
+    server
+        .handle
+        .wait_for_state(ID_A, SessionState::Active, EVENT_TIMEOUT)
+        .unwrap();
     let (returning, response) = server.handshake(ID_A);
     assert_eq!(response.status, Some(ConnectStatus::ReturningClient as i32));
     let mut gate = RecoveryGate::start(returning);
     let recovery_stream = TcpStream::connect((Ipv4Addr::LOCALHOST, gate.port)).unwrap();
-    runtime_support::bound(&recovery_stream);
+    recovery_stream
+        .set_read_timeout(Some(EVENT_TIMEOUT))
+        .unwrap();
+    recovery_stream
+        .set_write_timeout(Some(EVENT_TIMEOUT))
+        .unwrap();
     let (client_tx, client_rx) = mpsc::sync_channel::<Connection>(0);
     let recovery = thread::spawn(move || {
         client.recover(recovery_stream).unwrap();
@@ -180,7 +216,7 @@ fn terminal_hup_during_recovery_delivers_final_output_once_on_the_new_connection
 
     // The server has taken its connection snapshot and the flow writer is
     // paused. Queue the shell's final output while recovery remains gated.
-    gate.snapshot.recv_timeout(TIMEOUT).unwrap();
+    gate.snapshot.recv_timeout(EVENT_TIMEOUT).unwrap();
     let final_output = TerminalBuffer {
         buffer: Some(b"final-before-hup".to_vec()),
 
@@ -199,7 +235,7 @@ fn terminal_hup_during_recovery_delivers_final_output_once_on_the_new_connection
     // keepalive. That event proves the candidate was installed and the old
     // stream was retired; checking before it would race the recovery timeout.
     gate.release.send(()).unwrap();
-    let mut client = client_rx.recv_timeout(TIMEOUT).unwrap();
+    let mut client = client_rx.recv_timeout(EVENT_TIMEOUT).unwrap();
     recovery.join().unwrap();
     let acknowledgement = client.read_packet().unwrap();
     assert_eq!(

@@ -48,10 +48,49 @@ frontmatter, for example `packages: { et: { type: patch } }`. The crate
       classifies in a PR.
 2. **Classify** — for each new `master` commit, add a ledger row in a PR.
    Bumping the pin tip to the last classified SHA is bookkeeping, not a port.
-3. **Port** (later PRs) — reimplement in Rust. Gate is
-   `cargo test --workspace`, especially `fixtures/wire.json`. There is no GUI
-   gate. Do not bump `PROTOCOL_VERSION` unless the port is the coordinated
-   wire change.
+3. **Port** (later PRs) — reimplement in Rust, one upstream change per PR,
+   following [Port procedure](#port-procedure). Do not bump
+   `PROTOCOL_VERSION` unless the port is the coordinated wire change.
+
+## Port procedure
+
+Each upstream port runs these steps in order. The skills are the pstack
+`blast-radius` and `tdd` skills and the repo's own
+[`verify-et-rs`](../.cursor/skills/verify-et-rs/SKILL.md) verification skill.
+Record the result of each step in the PR body.
+
+1. **Mark it.** Set the ledger row to `status: porting`.
+2. **Blast radius, before editing** (`blast-radius`). Read the upstream
+   commit and its PR, then answer what the Rust change will break somewhere
+   grep does not show: bytes another implementation reads (`fixtures/wire.json`,
+   C++ etserver/etterminal, older et.rs peers), the router protocol, socket
+   ownership and permissions, CLI flags and config keys, Windows. Name the one
+   fact the port is safe because of and prove it by running code (level 4 on
+   the skill's ladder: a script or test that calls the real code and fails
+   loud). If it cannot be proven, write "unproven" and say why. List risks with
+   `file:line`, what was cleared, and the check to run before merge.
+3. **Failing regression test first** (`tdd`). Encode the upstream behavior as
+   the narrowest test that fails on `main`: a `fixtures/wire.json` vector plus
+   a `proto_golden.rs` assertion for wire changes, an integration test in the
+   affected crate for behavior. Run it and confirm it fails for the intended
+   reason before touching production code. If a failing test is impractical,
+   use the closest executable check (for example a `scripts/qa-live.sh` row)
+   and say why. Never weaken an existing assertion to land a port.
+4. **Port.** The smallest Rust change that makes the test pass while keeping
+   the [conflict policy](#conflict-policy) rows. Rerun the test.
+5. **Gate** (`verify-et-rs`). Run the skill's gate in order: `cargo fmt --all
+   --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
+   `cargo test --workspace`, `scripts/check-cpp-wire-vectors.sh`,
+   `python3 scripts/check-upstream-ledger.py --self-test` and without flags,
+   `bash scripts/test-release-package.sh "$PWD/target/debug/et"` (after
+   `cargo build -p et`), and `scripts/qa-live.sh run` on a Linux release
+   build. Paste `summary.md` from the QA evidence into the PR. A wire or
+   router change must pass the C++ vector check and the N1b, N1c and N1e
+   cross-version rows, not SKIP them. Add a feature-map entry or qa-live row
+   when the port adds a user-facing behavior.
+6. **Close it.** Set the ledger row to `ported` (or keep `porting` with the
+   remaining behavior in the note), add a `.tegami/*.md` changeset for user-
+   visible changes, and update [`docs/upstream-pin.md`](upstream-pin.md).
 
 ## Ledger schema
 

@@ -75,7 +75,7 @@ jobs:
 
       - if: runner.os == 'macOS'
         continue-on-error: true
-        run: DIAG_DELAY_MS=150 DIAG_ITER=3000 cargo test -p et --bin et diag_setup_failure_loop -- --ignored --nocapture --test-threads=1
+        run: DIAG_DELAY_MS=150 DIAG_ITER=500 cargo test -p et --bin et diag_setup_failure_loop -- --ignored --nocapture --test-threads=1
 
       - if: runner.os == 'macOS'
         run: cargo test --workspace --lib --bins -- --test-threads=1

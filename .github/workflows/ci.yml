@@ -17,7 +17,7 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@master
         with:
@@ -25,9 +25,9 @@ jobs:
           components: clippy, rustfmt
 
       # prost-build (et-core) requires protoc.
-      - uses: arduino/setup-protoc@v3
+      - uses: taiki-e/install-action@v2
         with:
-          repo-token: ${{ github.token }}
+          tool: protoc
 
       - uses: Swatinem/rust-cache@v2
 
@@ -42,15 +42,15 @@ jobs:
           - os: macos-latest
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.97.1
 
-      - uses: arduino/setup-protoc@v3
+      - uses: taiki-e/install-action@v2
         with:
-          repo-token: ${{ github.token }}
+          tool: protoc
 
       - uses: Swatinem/rust-cache@v2
 
@@ -99,15 +99,15 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.97.1
 
-      - uses: arduino/setup-protoc@v3
+      - uses: taiki-e/install-action@v2
         with:
-          repo-token: ${{ github.token }}
+          tool: protoc
 
       - uses: Swatinem/rust-cache@v2
 
@@ -153,7 +153,7 @@ jobs:
 
       - name: Upload native QA executables and transcript
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: windows-runtime-${{ github.sha }}
           path: windows-runtime-artifact/
@@ -175,16 +175,16 @@ jobs:
     env:
       CFLAGS_aarch64_unknown_linux_musl: -mno-outline-atomics
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.97.1
           targets: aarch64-unknown-linux-musl
 
-      - uses: arduino/setup-protoc@v3
+      - uses: taiki-e/install-action@v2
         with:
-          repo-token: ${{ github.token }}
+          tool: protoc
 
       - name: Install musl tools
         run: sudo apt-get update && sudo apt-get install -y musl-tools

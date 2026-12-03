@@ -26,11 +26,11 @@ jobs:
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         if: github.event_name == 'push'
         with:
           node-version: 24
@@ -101,13 +101,13 @@ jobs:
     env:
       TAG: ${{ needs.release.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.release.outputs.tag }}
 
       # Historical tags may predate the packaging scripts/templates. Rebuild
       # their binary with packaging tooling from this workflow's revision.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
           path: release-tools
@@ -122,9 +122,9 @@ jobs:
           targets: ${{ matrix.target }}
 
       # prost-build (et-core) requires protoc.
-      - uses: arduino/setup-protoc@v3
+      - uses: taiki-e/install-action@v2
         with:
-          repo-token: ${{ github.token }}
+          tool: protoc
 
       - name: Install musl tools
         if: contains(matrix.target, 'musl')
@@ -169,9 +169,9 @@ jobs:
     env:
       TAG: ${{ needs.release.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           repository: minpeter/homebrew-tap
           ssh-key: ${{ secrets.TAP_DEPLOY_KEY }}
@@ -198,7 +198,7 @@ jobs:
     env:
       TAG: ${{ needs.release.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Generate PKGBUILD
         run: ./scripts/generate-pkgbuild.sh "${TAG#et@}" > ./PKGBUILD

@@ -320,9 +320,10 @@ fn server_rejects_invalid_x11_forwarding_requests() {
         ),
     ];
 
-    for (no_shell, x11_req) in cases {
-        let _terminal = runtime.register(ID_A, KEY_A);
-        let (stream, resp) = runtime.handshake(ID_A);
+    for (index, (no_shell, x11_req)) in cases.into_iter().enumerate() {
+        let id = format!("x11badcase{index:06}");
+        let _terminal = runtime.register(&id, KEY_A);
+        let (stream, resp) = runtime.handshake(&id);
         assert_eq!(resp.status, Some(ConnectStatus::NewClient as i32));
         let payload = InitialPayload {
             no_shell: no_shell.then_some(true),

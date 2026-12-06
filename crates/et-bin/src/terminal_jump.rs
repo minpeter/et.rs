@@ -141,7 +141,7 @@ fn read_jumphost_init(router: &mut LocalStream) -> Result<InitialPayload, String
             packet.header()
         ));
     }
-    InitialPayload::decode(packet.payload())
+    InitialPayload::decode_compat(packet.payload())
         .map_err(|_| "JUMPHOST_INIT protobuf is malformed".to_owned())
 }
 

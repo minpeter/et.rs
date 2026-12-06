@@ -459,7 +459,7 @@ fn handle_new(
     }
     drop(pre_auth_guard);
     let payload = if packet.header() == EtPacketType::InitialPayload as u8 {
-        InitialPayload::decode(packet.payload()).map_err(|_| "malformed InitialPayload")
+        InitialPayload::decode_compat(packet.payload()).map_err(|_| "malformed InitialPayload")
     } else {
         Err("expected INITIAL_PAYLOAD header 253")
     };

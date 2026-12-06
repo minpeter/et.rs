@@ -222,7 +222,7 @@ pub fn prepare_x11_forward_with_display(
                 ".".to_owned(),
                 "untrusted".to_owned(),
                 "timeout".to_owned(),
-                "1260".to_owned(),
+                (X11_UNTRUSTED_TIMEOUT.as_secs() + 60).to_string(),
             ],
             operation: "generating an untrusted X11 cookie",
             completion: InvocationCompletion::Exit,

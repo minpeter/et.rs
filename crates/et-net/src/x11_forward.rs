@@ -23,7 +23,7 @@ const X11_SETUP_HEADER_LEN: usize = 12;
 const X11_AUTH_PROTOCOL_LEN: usize = X11_AUTH_PROTOCOL.len();
 const X11_COOKIE_OFFSET: usize = X11_SETUP_HEADER_LEN + ((X11_AUTH_PROTOCOL_LEN + 3) & !3);
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct X11Forward {
     pub endpoint: SocketEndpoint,
     pub destination: String,
@@ -32,6 +32,19 @@ pub struct X11Forward {
     pub screen: i32,
     /// `None` for trusted (`-Y`) forwarding; `Some(deadline)` for untrusted (`-X`).
     pub expires: Option<Instant>,
+}
+
+impl std::fmt::Debug for X11Forward {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("X11Forward")
+            .field("endpoint", &self.endpoint)
+            .field("destination", &self.destination)
+            .field("local_cookie", &"[redacted]")
+            .field("proxy_cookie", &"[redacted]")
+            .field("screen", &self.screen)
+            .field("expires", &self.expires)
+            .finish()
+    }
 }
 
 impl X11Forward {
@@ -78,13 +91,25 @@ pub struct X11SetupRejected;
 /// The X11 setup header and authorization can arrive split across multiple ET
 /// packets. Until the setup packet is authenticated, no bytes are forwarded to
 /// the local X server.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct X11Setup {
     proxy_cookie: [u8; X11_COOKIE_SIZE],
     local_cookie: [u8; X11_COOKIE_SIZE],
     expires: Option<Instant>,
     pending: Vec<u8>,
     complete: bool,
+}
+
+impl std::fmt::Debug for X11Setup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("X11Setup")
+            .field("proxy_cookie", &"[redacted]")
+            .field("local_cookie", &"[redacted]")
+            .field("expires", &self.expires)
+            .field("pending_len", &self.pending.len())
+            .field("complete", &self.complete)
+            .finish()
+    }
 }
 
 impl X11Setup {
@@ -338,5 +363,22 @@ mod tests {
         expected.extend_from_slice(&[0x00, 16]);
         expected.extend_from_slice(cookie);
         assert_eq!(bytes, expected);
+    }
+
+    #[test]
+    fn debug_redacts_x11_cookies() {
+        let forward = sample_forward();
+        let forward_debug = format!("{forward:?}");
+        assert!(forward_debug.contains("[redacted]"));
+        assert!(!forward_debug.contains("112, 112, 112"));
+        assert!(!forward_debug.contains("108, 108, 108"));
+
+        let mut setup = X11Setup::new(&forward);
+        assert_eq!(setup.rewrite(&[b'l', 0, 11, 0]), Ok(None));
+        let setup_debug = format!("{setup:?}");
+        assert!(setup_debug.contains("[redacted]"));
+        assert!(setup_debug.contains("pending_len: 4"));
+        assert!(!setup_debug.contains("112, 112, 112"));
+        assert!(!setup_debug.contains("108, 108, 108"));
     }
 }

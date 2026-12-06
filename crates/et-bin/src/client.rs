@@ -178,7 +178,7 @@ fn run_client(
         }
     }
     #[cfg(unix)]
-    if args.ctl && !args.no_persist {
+    if args.ctl && !args.no_persist && !args.forward_x11 {
         if let Some(name) = args.session_name.as_deref() {
             if let Some(saved) = crate::session_store::load_for(
                 name,
@@ -869,13 +869,13 @@ fn validate_bootstrap_mode(args: &ClientArgs) -> Result<(), ClientError> {
     }
     if args.forward_x11 {
         if args.jumphost.is_some() {
-            return Err(ClientError::Terminal(
-                "X11 forwarding through an ET jumphost is unsupported".to_owned(),
+            return Err(ClientError::Unsupported(
+                "X11 forwarding through an ET jumphost is unsupported",
             ));
         }
         if args.stdio_forward.is_some() || args.no_remote_command {
-            return Err(ClientError::Terminal(
-                "X11 forwarding requires a remote shell or command".to_owned(),
+            return Err(ClientError::Unsupported(
+                "X11 forwarding requires a remote shell or command",
             ));
         }
     }
@@ -1212,22 +1212,28 @@ mod tests {
     fn x11_forwarding_rejects_unsupported_modes_and_disables_ssh_x11() {
         let jump =
             ClientArgs::try_parse_from(["et", "-X", "--jumphost", "jump.example", "host"]).unwrap();
-        assert_eq!(
-            validate_bootstrap_mode(&jump).unwrap_err().to_string(),
-            "X11 forwarding through an ET jumphost is unsupported"
-        );
+        assert!(matches!(
+            validate_bootstrap_mode(&jump),
+            Err(ClientError::Unsupported(
+                "X11 forwarding through an ET jumphost is unsupported"
+            ))
+        ));
 
         let no_cmd = ClientArgs::try_parse_from(["et", "-X", "-N", "host"]).unwrap();
-        assert_eq!(
-            validate_bootstrap_mode(&no_cmd).unwrap_err().to_string(),
-            "X11 forwarding requires a remote shell or command"
-        );
+        assert!(matches!(
+            validate_bootstrap_mode(&no_cmd),
+            Err(ClientError::Unsupported(
+                "X11 forwarding requires a remote shell or command"
+            ))
+        ));
 
         let stdio = ClientArgs::try_parse_from(["et", "-Y", "-W", "127.0.0.1:80", "host"]).unwrap();
-        assert_eq!(
-            validate_bootstrap_mode(&stdio).unwrap_err().to_string(),
-            "X11 forwarding requires a remote shell or command"
-        );
+        assert!(matches!(
+            validate_bootstrap_mode(&stdio),
+            Err(ClientError::Unsupported(
+                "X11 forwarding requires a remote shell or command"
+            ))
+        ));
 
         for flag in ["-X", "-Y", "-x"] {
             let cli = ClientArgs::try_parse_from(["et", flag, "host"]).unwrap();

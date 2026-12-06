@@ -515,14 +515,13 @@ impl Worker {
         let Some(active) = self.map(role).get_mut(&socket_id) else {
             return Ok(());
         };
+        let mut clear_x11_pending = None;
         if let Some(setup) = active.x11_setup.as_mut() {
             match setup.rewrite(&buffer) {
                 Ok(None) => return Ok(()),
                 Ok(Some(rewritten)) => {
                     active.x11_setup = None;
-                    active
-                        .x11_pending
-                        .store(false, std::sync::atomic::Ordering::Release);
+                    clear_x11_pending = Some(active.x11_pending.clone());
                     buffer = rewritten;
                 }
                 Err(_) => {
@@ -545,6 +544,9 @@ impl Worker {
         if !admitted {
             pending_bytes.fetch_sub(byte_count, std::sync::atomic::Ordering::AcqRel);
             return Err(ForwardError::Unavailable);
+        }
+        if let Some(x11_pending) = clear_x11_pending {
+            x11_pending.store(false, std::sync::atomic::Ordering::Release);
         }
         Ok(())
     }

@@ -559,4 +559,30 @@ fn x11_forwarding_fields_match_upstream_and_coexist_with_flow_control() {
     // Legacy InitialResponse without x11_ready decodes with x11_ready = None.
     let legacy_response = <et::InitialResponse as prost::Message>::decode(&[][..]).unwrap();
     assert_eq!(legacy_response.x11_ready, None);
+
+    // Pre-#935 et.rs clients encoded flowcontrol as a varint on field 9 (tag 0x48).
+    let legacy_flow = et::InitialPayload::decode_compat(&[0x48, 0x01]).unwrap();
+    assert_eq!(
+        legacy_flow.flowcontrol,
+        Some(et::FlowControlMode::Backpressure as i32)
+    );
+    assert_eq!(legacy_flow.x11, None);
+
+    // If both legacy tag 9 varint and new tag 1000 varint appear, field 1000 wins.
+    let mut both = vec![0x48, 0x02]; // legacy field 9 = Discard (2)
+    both.extend_from_slice(&[0xc0, 0x3e, 0x01]); // field 1000 = Backpressure (1)
+    let decoded_both = et::InitialPayload::decode_compat(&both).unwrap();
+    assert_eq!(
+        decoded_both.flowcontrol,
+        Some(et::FlowControlMode::Backpressure as i32)
+    );
+
+    // Modern combined payload still decodes through decode_compat unchanged.
+    assert_eq!(
+        et::InitialPayload::decode_compat(combined_bytes.as_slice()).unwrap(),
+        combined
+    );
+
+    // Malformed tag 9 wire type (e.g. 64-bit fixed = 0x49) is still rejected.
+    assert!(et::InitialPayload::decode_compat(&[0x49, 0, 0, 0, 0, 0, 0, 0, 0]).is_err());
 }

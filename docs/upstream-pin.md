@@ -1737,9 +1737,12 @@ field `9` to `optional FlowControlMode flowcontrol = 9` (varint), which
 collided with upstream's length-delimited `optional X11ForwardRequest x11 = 9`.
 `InitialPayload.flowcontrol` is now relocated to et.rs-only field `1000`
 (matching `TerminalUserInfo.upstream_router_stream = 1000`), while
-`TermInit.flowcontrol = 8` stays unchanged (no upstream collision). Golden wire
-vectors in `fixtures/wire.json`, `crates/et-core/tests/proto_golden.rs`, and
-`scripts/wire-vectors/vectors.cc` pin `InitialPayload.x11`,
-`InitialResponse.x11_ready`, and `InitialPayload.flowcontrol = 1000`.
+`TermInit.flowcontrol = 8` stays unchanged (no upstream collision). Servers
+preserve legacy tag-9 varint decoding for older et.rs clients via
+`InitialPayload::decode_compat`. Golden wire vectors in `fixtures/wire.json`
+and `crates/et-core/tests/proto_golden.rs` pin `InitialPayload.x11`,
+`InitialResponse.x11_ready`, and `InitialPayload.flowcontrol = 1000`, while
+`scripts/wire-vectors/vectors.cc` verifies upstream C++ parity for
+`InitialPayload.x11` and `InitialResponse.x11_ready`.
 
 No upstream commits through `559a381` remain in `backlog`.

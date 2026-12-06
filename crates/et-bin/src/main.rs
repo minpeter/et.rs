@@ -117,6 +117,7 @@ mod session_store;
 mod ssh_agent_bootstrap;
 mod ssh_config;
 mod ssh_process;
+mod x11_forward;
 
 // Server-side roles. Upstream builds these only on POSIX, which is why an ET
 // server on Windows meant running the Unix build inside WSL; here they are

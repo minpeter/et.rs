@@ -35,7 +35,136 @@ fn short_outer_budget_is_rejected_before_connection_admission() {
 
 #[test]
 fn initial_response_without_error_is_accepted() {
-    assert!(accept_initial_response(InitialResponse { error: None }).is_ok());
+    assert!(accept_initial_response(
+        InitialResponse {
+            error: None,
+            x11_ready: None,
+        },
+        false
+    )
+    .is_ok());
+    assert!(accept_initial_response(
+        InitialResponse {
+            error: None,
+            x11_ready: Some(true),
+        },
+        true
+    )
+    .is_ok());
+}
+
+#[test]
+fn x11_request_rejects_server_without_x11_ready() {
+    let error = accept_initial_response(
+        InitialResponse {
+            error: None,
+            x11_ready: None,
+        },
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "The remote etserver does not support X11 forwarding"
+    );
+    let error = accept_initial_response(
+        InitialResponse {
+            error: None,
+            x11_ready: Some(false),
+        },
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "The remote etserver does not support X11 forwarding"
+    );
+}
+
+#[test]
+fn connect_once_sends_terminal_close_when_x11_ready_is_missing() {
+    use std::net::{Ipv4Addr, TcpListener};
+    use std::time::Instant;
+
+    use et_core::keys::{gen_id_passkey, passkey_to_key};
+    use et_core::proto::{
+        ConnectRequest, EtPacketType, InitialPayload, TerminalPacketType, X11ForwardRequest,
+    };
+    use prost::Message;
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (id, passkey) = gen_id_passkey();
+    let key = passkey_to_key(&passkey).unwrap();
+
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let _req: ConnectRequest = et_net::framing_io::read_proto_limited_deadline(
+            &mut stream,
+            et_net::handshake::MAX_HANDSHAKE_PROTO_LEN,
+            deadline,
+        )
+        .unwrap();
+        et_net::framing_io::write_proto_limited_deadline(
+            &mut stream,
+            &ConnectResponse {
+                status: Some(ConnectStatus::NewClient as i32),
+                ..Default::default()
+            },
+            et_net::handshake::MAX_HANDSHAKE_PROTO_LEN,
+            deadline,
+        )
+        .unwrap();
+
+        let mut conn = et_net::connection::Connection::new_server(stream, &key);
+        conn.set_io_timeout(Some(Duration::from_secs(5))).unwrap();
+        let init = conn.read_packet().unwrap();
+        assert_eq!(init.header(), EtPacketType::InitialPayload as u8);
+
+        let reply = InitialResponse {
+            error: None,
+            x11_ready: None,
+        };
+        conn.write_packet_live(EtPacketType::InitialResponse as u8, &reply.encode_to_vec())
+            .unwrap();
+
+        let close = conn.read_packet().unwrap();
+        assert_eq!(close.header(), TerminalPacketType::TerminalClose as u8);
+        assert!(close.payload().is_empty());
+        assert!(conn.read_packet().is_err());
+    });
+
+    let endpoint = super::Endpoint {
+        host: "127.0.0.1".to_owned(),
+        port: addr.port(),
+    };
+    let credentials = crate::bootstrap::Credentials { id, passkey };
+    let payload = InitialPayload {
+        x11: Some(X11ForwardRequest {
+            destination: Some(format!("et-x11:{}", "a".repeat(32))),
+            cookie: Some(vec![0x5a; 16]),
+            screen: Some(0),
+        }),
+        ..Default::default()
+    };
+
+    let error = match super::connect_once(
+        &endpoint,
+        &credentials,
+        &payload,
+        &crate::resolver::SystemResolver,
+        Deadline::after(Duration::from_secs(10)),
+        false,
+    ) {
+        Ok(_) => panic!("missing x11_ready must fail"),
+        Err(error) => error,
+    };
+    assert_eq!(
+        error.to_string(),
+        "The remote etserver does not support X11 forwarding"
+    );
+    server.join().unwrap();
 }
 
 #[test]
@@ -46,9 +175,13 @@ fn every_non_timeout_initial_response_error_is_fatal() {
         "anything else",
     ] {
         assert!(matches!(
-            accept_initial_response(InitialResponse {
-                error: Some(message.to_owned()),
-            }),
+            accept_initial_response(
+                InitialResponse {
+                    error: Some(message.to_owned()),
+                    x11_ready: None,
+                },
+                false
+            ),
             Err(ClientError::InitialResponseRejected(error)) if error == message
         ));
     }
@@ -58,9 +191,13 @@ fn every_non_timeout_initial_response_error_is_fatal() {
 fn forwarding_timeout_uses_bootstrap_timeout_classification() {
     let message = et_net::forward::encode_forward_timeout("deadline elapsed");
     assert!(matches!(
-        accept_initial_response(InitialResponse {
-            error: Some(message),
-        }),
+        accept_initial_response(
+            InitialResponse {
+                error: Some(message),
+                x11_ready: None,
+            },
+            false
+        ),
         Err(ClientError::BootstrapTimeout("setting up forwarding"))
     ));
 }

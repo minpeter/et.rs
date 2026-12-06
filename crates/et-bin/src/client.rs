@@ -178,7 +178,7 @@ fn run_client(
         }
     }
     #[cfg(unix)]
-    if args.ctl && !args.no_persist {
+    if args.ctl && !args.no_persist && !args.forward_x11 {
         if let Some(name) = args.session_name.as_deref() {
             if let Some(saved) = crate::session_store::load_for(
                 name,
@@ -215,8 +215,24 @@ fn run_client(
     let mut forward_config =
         crate::forward_config::build(args, std::env::var("SSH_AUTH_SOCK").ok().as_deref())?;
     forward_config.apply_ssh_config(&resolved)?;
+    let x11_forward = if args.forward_x11 {
+        let prepared = crate::x11_forward::prepare_x11_forward(args.trust_x11, runner, deadline)?;
+        forward_config.initial_payload.x11 = Some(et_core::proto::X11ForwardRequest {
+            destination: Some(prepared.destination.clone()),
+            cookie: Some(prepared.proxy_cookie.to_vec()),
+            screen: Some(prepared.screen),
+        });
+        Some(prepared)
+    } else {
+        None
+    };
     let local_term = std::env::var("TERM").ok();
     let term = normalize_terminal_type(local_term.as_deref());
+    let x11_reserved = if x11_forward.is_some() {
+        &["DISPLAY", "XAUTHORITY"][..]
+    } else {
+        &[][..]
+    };
     let reserved_environment = reserved_environment_value_lengths(
         forward_config
             .initial_payload
@@ -227,7 +243,8 @@ fn run_client(
             .initial_payload
             .reversetunnels
             .iter()
-            .filter_map(|request| request.environmentvariable.as_deref()),
+            .filter_map(|request| request.environmentvariable.as_deref())
+            .chain(x11_reserved.iter().copied()),
     );
     if reserved_environment.len() > crate::client_environment::MAX_ENVIRONMENT {
         return Err(
@@ -269,7 +286,8 @@ fn run_client(
         deadline,
     );
     let has_forwarding = !forward_config.local_sources.is_empty()
-        || !forward_config.initial_payload.reversetunnels.is_empty();
+        || !forward_config.initial_payload.reversetunnels.is_empty()
+        || x11_forward.is_some();
     // Bind local sources only after the encrypted session exists so accepted
     // tunnels can be multiplexed immediately (avoids pre-handshake accept races).
     let local_sources = forward_config.local_sources;
@@ -545,6 +563,11 @@ fn run_client(
         ));
     }
     agent_forward.replay(&forwarder)?;
+    if let Some(x11) = x11_forward {
+        forwarder
+            .set_x11_forward(Some(x11))
+            .map_err(|error| ClientError::Terminal(error.to_string()))?;
+    }
     let local_mode = {
         #[cfg(unix)]
         {
@@ -844,6 +867,18 @@ fn validate_bootstrap_mode(args: &ClientArgs) -> Result<(), ClientError> {
             "-T/--no-pty requires a remote command",
         ));
     }
+    if args.forward_x11 {
+        if args.jumphost.is_some() {
+            return Err(ClientError::Unsupported(
+                "X11 forwarding through an ET jumphost is unsupported",
+            ));
+        }
+        if args.stdio_forward.is_some() || args.no_remote_command {
+            return Err(ClientError::Unsupported(
+                "X11 forwarding requires a remote shell or command",
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -853,6 +888,9 @@ fn effective_ssh_args(
 ) -> Result<ClientArgs, ClientError> {
     let mut args = args.clone();
     args.ssh_option = session_ssh_options(&args);
+    if args.forward_x11 || args.disable_x11 {
+        args.ssh_option.insert(0, "ForwardX11=no".to_owned());
+    }
     if let Some(port) = args.ssh_port {
         args.ssh_option.insert(0, format!("Port={port}"));
     }
@@ -1168,6 +1206,47 @@ mod tests {
         let present =
             et_cli::client::ClientArgs::try_parse_from(["et", "-T", "host", "true"]).unwrap();
         assert!(validate_bootstrap_mode(&present).is_ok());
+    }
+
+    #[test]
+    fn x11_forwarding_rejects_unsupported_modes_and_disables_ssh_x11() {
+        let jump =
+            ClientArgs::try_parse_from(["et", "-X", "--jumphost", "jump.example", "host"]).unwrap();
+        assert!(matches!(
+            validate_bootstrap_mode(&jump),
+            Err(ClientError::Unsupported(
+                "X11 forwarding through an ET jumphost is unsupported"
+            ))
+        ));
+
+        let no_cmd = ClientArgs::try_parse_from(["et", "-X", "-N", "host"]).unwrap();
+        assert!(matches!(
+            validate_bootstrap_mode(&no_cmd),
+            Err(ClientError::Unsupported(
+                "X11 forwarding requires a remote shell or command"
+            ))
+        ));
+
+        let stdio = ClientArgs::try_parse_from(["et", "-Y", "-W", "127.0.0.1:80", "host"]).unwrap();
+        assert!(matches!(
+            validate_bootstrap_mode(&stdio),
+            Err(ClientError::Unsupported(
+                "X11 forwarding requires a remote shell or command"
+            ))
+        ));
+
+        for flag in ["-X", "-Y", "-x"] {
+            let cli = ClientArgs::try_parse_from(["et", flag, "host"]).unwrap();
+            let effective = effective_ssh_args(&cli, &Default::default()).unwrap();
+            assert!(
+                effective.ssh_option.iter().any(|o| o == "ForwardX11=no"),
+                "expected ForwardX11=no for {flag}"
+            );
+        }
+
+        let plain = ClientArgs::try_parse_from(["et", "host"]).unwrap();
+        let effective = effective_ssh_args(&plain, &Default::default()).unwrap();
+        assert!(!effective.ssh_option.iter().any(|o| o == "ForwardX11=no"));
     }
 
     #[test]

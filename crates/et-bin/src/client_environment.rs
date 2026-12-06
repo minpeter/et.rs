@@ -322,6 +322,7 @@ mod tests {
             supports_exit_status: None,
             no_shell: None,
             disconnect_timeout_seconds: None,
+            x11: None,
         };
         let mut locale = vec![
             ("LC_ALL".to_owned(), "C".to_owned()),

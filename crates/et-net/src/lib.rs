@@ -21,3 +21,4 @@ pub mod ssh_agent_session_bind;
 pub mod terminal_socket;
 #[cfg(unix)]
 pub mod user_socket_ops;
+pub mod x11_forward;

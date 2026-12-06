@@ -237,6 +237,7 @@ pub fn build(
             no_shell: shell_less.then_some(true),
             flowcontrol: args.flow_control.protocol_value(),
             disconnect_timeout_seconds: None,
+            x11: None,
         },
         explicit_disconnect_timeout: args.disconnect_timeout_seconds(),
         no_terminal: args.no_terminal,

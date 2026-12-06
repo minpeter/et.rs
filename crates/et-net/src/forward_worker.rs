@@ -24,6 +24,7 @@ use crate::forward_io::{abort_io, commit_reservation, stop_io, ActiveIo};
 use crate::forward_io::{spawn_connector, BoundSource, FlowWindow};
 #[cfg(windows)]
 use crate::forward_io::{spawn_listener, spawn_socks_listener, ListenerStop};
+use crate::x11_forward::{X11Forward, X11Setup};
 use et_core::packet::Packet;
 use et_core::proto::SocketEndpoint;
 
@@ -50,6 +51,7 @@ pub(crate) struct FastRoute {
     pub(crate) window: Arc<AtomicI64>,
     pub(crate) packet_window: Arc<AtomicI64>,
     pub(crate) in_flight_wake: channel::Sender<()>,
+    pub(crate) x11_pending: Arc<AtomicBool>,
 }
 
 #[cfg(windows)]
@@ -118,6 +120,9 @@ pub(crate) enum Command {
     /// (EternalTerminal #934).
     #[cfg(unix)]
     SetUnixConnector(Option<Arc<dyn crate::forward::UnixConnector>>),
+    /// Configure client-side X11 forwarding target and cookie rewrite state
+    /// (EternalTerminal #935).
+    SetX11Forward(Option<X11Forward>),
 }
 
 struct CommandQueueState {
@@ -899,6 +904,10 @@ struct Worker {
     /// Opens Unix destinations from the terminal's login session.
     #[cfg(unix)]
     unix_connector: Option<Arc<dyn crate::forward::UnixConnector>>,
+    /// Client-side X11 forwarding state (EternalTerminal #935).
+    x11_forward: Option<X11Forward>,
+    /// X11 setup rewriters awaiting their destination connect to finish.
+    pending_x11_setups: HashMap<i32, X11Setup>,
 }
 
 struct PendingAccept {
@@ -1007,6 +1016,8 @@ impl Worker {
             pending_agent_binds: HashMap::new(),
             #[cfg(unix)]
             unix_connector: None,
+            x11_forward: None,
+            pending_x11_setups: HashMap::new(),
         })
     }
 
@@ -1202,6 +1213,10 @@ impl Worker {
             #[cfg(unix)]
             Command::SetUnixConnector(connector) => {
                 self.unix_connector = connector;
+                Ok(())
+            }
+            Command::SetX11Forward(forward) => {
+                self.x11_forward = forward;
                 Ok(())
             }
         }

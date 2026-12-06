@@ -179,6 +179,9 @@ fn run(args: &ClientArgs, mut socket: std::os::unix::net::UnixStream) -> io::Res
     if args.no_pty {
         return Err(ipc::invalid("raw -T mux passengers are unsupported"));
     }
+    if args.forward_x11 {
+        return Err(ipc::invalid("X11 forwarding requires a new ET session"));
+    }
     crate::local_daemon::detach()?;
     let tty = io::stdin().is_terminal();
     let mut request = ipc::words(&[NEW_SESSION, 0]);

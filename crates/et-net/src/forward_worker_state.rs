@@ -15,6 +15,7 @@ use crate::forward_endpoint::Endpoint;
 use crate::ssh_agent_session_bind::{
     binds_for_destination, write_session_binds, AgentSessionBindReplies,
 };
+use crate::x11_forward::{X11Setup, X11_FORWARD_PREFIX};
 
 #[cfg(windows)]
 use super::FastRoute;
@@ -170,6 +171,7 @@ impl Worker {
     ) -> Result<(), ForwardError> {
         self.connecting.remove(&socket_id);
         let pending_binds = self.pending_agent_binds.remove(&socket_id);
+        let x11_setup = self.pending_x11_setups.remove(&socket_id);
         let error = match result {
             Ok(mut stream) => match pending_binds {
                 Some(pending) => {
@@ -185,6 +187,7 @@ impl Worker {
                                 stream,
                                 peer_advertised,
                                 Some(replies),
+                                None,
                             )?;
                             None
                         }
@@ -196,7 +199,14 @@ impl Worker {
                     }
                 }
                 None => {
-                    self.activate(Role::Destination, socket_id, stream, peer_advertised, None)?;
+                    self.activate(
+                        Role::Destination,
+                        socket_id,
+                        stream,
+                        peer_advertised,
+                        None,
+                        x11_setup,
+                    )?;
                     None
                 }
             },
@@ -276,7 +286,39 @@ impl Worker {
         // Absent window = a peer that predates windowing. Keep it as None so
         // the response withholds a window and both ends stay unwindowed.
         let peer_advertised = decode_window(request.window);
-        let destination = match Endpoint::parse_destination(request.destination) {
+        let is_x11_prefixed = request.destination.as_ref().is_some_and(|ep| {
+            ep.port.is_none()
+                && ep
+                    .name
+                    .as_deref()
+                    .is_some_and(|name| name.starts_with(X11_FORWARD_PREFIX))
+        });
+        let (effective_endpoint, x11_setup) = if is_x11_prefixed {
+            let requested_name = request
+                .destination
+                .as_ref()
+                .and_then(|ep| ep.name.as_deref())
+                .unwrap_or("");
+            let Some(x11) = self
+                .x11_forward
+                .as_ref()
+                .filter(|x11| x11.destination == requested_name && !x11.is_expired())
+            else {
+                return self.connected(
+                    client_fd,
+                    0,
+                    Err(io::Error::other(
+                        "X11 forwarding is unavailable for this connection",
+                    )),
+                    peer_advertised,
+                );
+            };
+            (Some(x11.endpoint.clone()), Some(X11Setup::new(x11)))
+        } else {
+            (request.destination, None)
+        };
+        let is_x11 = x11_setup.is_some();
+        let destination = match Endpoint::parse_destination(effective_endpoint) {
             Ok(destination) => destination,
             Err(error) => return self.connected(client_fd, 0, Err(error), peer_advertised),
         };
@@ -289,15 +331,19 @@ impl Worker {
             );
         }
         let socket_id = self.allocate_socket_id()?;
-        if destination.can_connect_inline(self.session_user)
-            && self.recorded_binds_for(&destination).is_none()
-        {
+        if let Some(setup) = x11_setup {
+            self.pending_x11_setups.insert(socket_id, setup);
+        }
+        let agent_binds = (!is_x11)
+            .then(|| self.recorded_binds_for(&destination))
+            .flatten();
+        if destination.can_connect_inline(self.session_user) && agent_binds.is_none() {
             let result = destination.connect_with_user(self.session_user);
             return self.connected(client_fd, socket_id, result, peer_advertised);
         }
         self.connecting.insert(socket_id);
         self.pending_windows.insert(socket_id, peer_advertised);
-        if let Some(pending) = self.recorded_binds_for(&destination) {
+        if let Some(pending) = agent_binds {
             self.pending_agent_binds.insert(socket_id, pending);
         }
         self.threads.push(spawn_connector(
@@ -357,7 +403,7 @@ impl Worker {
         if !early.is_empty() {
             self.send_data(Role::Source, socket_id, early, false, None)?;
         }
-        self.activate(Role::Source, socket_id, stream, peer_advertised, None)?;
+        self.activate(Role::Source, socket_id, stream, peer_advertised, None, None)?;
         if let Some(active) = self.sources.get_mut(&socket_id) {
             active.half_close_on_eof = half_close_on_eof;
             // The application usually wrote while the request was in flight;
@@ -462,30 +508,45 @@ impl Worker {
         &mut self,
         role: Role,
         socket_id: i32,
-        buffer: Vec<u8>,
+        mut buffer: Vec<u8>,
     ) -> Result<(), ForwardError> {
         // Data for an already-closed socket id is a normal race; upstream
         // logs a warning and drops it.
-        let Some(active) = self.map_ref(role).get(&socket_id) else {
+        let Some(active) = self.map(role).get_mut(&socket_id) else {
             return Ok(());
         };
-        let Some(writer) = &active.writer else {
+        let mut clear_x11_pending = None;
+        if let Some(setup) = active.x11_setup.as_mut() {
+            match setup.rewrite(&buffer) {
+                Ok(None) => return Ok(()),
+                Ok(Some(rewritten)) => {
+                    active.x11_setup = None;
+                    clear_x11_pending = Some(active.x11_pending.clone());
+                    buffer = rewritten;
+                }
+                Err(_) => {
+                    self.remove(role, socket_id);
+                    return self.send_data(role, socket_id, Vec::new(), true, None);
+                }
+            }
+        }
+        let Some(writer) = active.writer.clone() else {
             // Upstream drops writes after `shutdownWrite`.
             return Ok(());
         };
         let byte_count = buffer.len();
-        active
-            .pending_bytes
-            .fetch_add(byte_count, std::sync::atomic::Ordering::AcqRel);
+        let pending_bytes = active.pending_bytes.clone();
+        pending_bytes.fetch_add(byte_count, std::sync::atomic::Ordering::AcqRel);
         let admitted = channel::select! {
             send(writer, buffer) -> result => result.is_ok(),
             recv(self.cancel) -> _ => false,
         };
         if !admitted {
-            active
-                .pending_bytes
-                .fetch_sub(byte_count, std::sync::atomic::Ordering::AcqRel);
+            pending_bytes.fetch_sub(byte_count, std::sync::atomic::Ordering::AcqRel);
             return Err(ForwardError::Unavailable);
+        }
+        if let Some(x11_pending) = clear_x11_pending {
+            x11_pending.store(false, std::sync::atomic::Ordering::Release);
         }
         Ok(())
     }
@@ -710,6 +771,7 @@ impl Worker {
         stream: ForwardStream,
         peer_window: Option<FlowWindow>,
         bind_replies: Option<AgentSessionBindReplies>,
+        x11_setup: Option<X11Setup>,
     ) -> Result<(), ForwardError> {
         let active_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
         let direct = self.direct_enabled.then(|| DirectLanes {
@@ -721,7 +783,7 @@ impl Worker {
             wake_signalled: self.wake_signalled.clone(),
             active_flag: active_flag.clone(),
         });
-        let (active, handles) = spawn_io_direct(
+        let (mut active, handles) = spawn_io_direct(
             role,
             socket_id,
             stream,
@@ -733,6 +795,12 @@ impl Worker {
             direct,
         )
         .map_err(ForwardError::Io)?;
+        if x11_setup.is_some() {
+            active.x11_setup = x11_setup;
+            active
+                .x11_pending
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
         self.routes.write().unwrap().insert(
             (role, socket_id),
             FastRoute {
@@ -743,6 +811,7 @@ impl Worker {
                 window: active.window.clone(),
                 packet_window: active.packet_window.clone(),
                 in_flight_wake: active.in_flight_wake.clone(),
+                x11_pending: active.x11_pending.clone(),
             },
         );
         self.map(role).insert(socket_id, active);

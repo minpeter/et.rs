@@ -11,6 +11,8 @@ use crossbeam_channel as channel;
 use crate::forward_endpoint::{Endpoint, ForwardListener, ForwardStream};
 #[cfg(windows)]
 use crate::ssh_agent_session_bind::AgentSessionBindReplies;
+#[cfg(windows)]
+use crate::x11_forward::X11Setup;
 use et_core::proto::SocketEndpoint;
 
 #[cfg(windows)]
@@ -147,6 +149,10 @@ pub(crate) struct ActiveIo {
     pub(crate) credit_to_return: i64,
     /// Packets received but not yet confirmed drained, batched for credit.
     pub(crate) packet_credit_to_return: i64,
+    /// Pending X11 setup cookie rewrite for X11 destination sockets.
+    pub(crate) x11_setup: Option<X11Setup>,
+    /// True while `x11_setup` is still active so the fast path defers to the worker.
+    pub(crate) x11_pending: Arc<AtomicBool>,
 }
 
 /// Signal used to stop Windows listener threads. Windows cannot poll a
@@ -1045,6 +1051,8 @@ fn spawn_io_inner(
             reader_read_started: reader_read_started_rx,
             credit_to_return: 0,
             packet_credit_to_return: 0,
+            x11_setup: None,
+            x11_pending: Arc::new(AtomicBool::new(false)),
         },
         [reader_handle, writer_handle],
     ))

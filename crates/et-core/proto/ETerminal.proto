@@ -105,6 +105,14 @@ message PortForwardData {
   optional PortForwardWindow window = 7;
 }
 
+message X11ForwardRequest {
+  // Opaque destination routed to the client's local display.
+  optional string destination = 1;
+  // Synthetic MIT-MAGIC-COOKIE-1. The real display cookie stays on the client.
+  optional bytes cookie = 2;
+  optional int32 screen = 3;
+}
+
 message InitialPayload {
   optional bool jumphost = 1 [default = false];
   repeated PortForwardSourceRequest reversetunnels = 2;
@@ -115,23 +123,28 @@ message InitialPayload {
   optional string command = 5;
   // Set by clients that understand TERMINAL_EXIT_STATUS. Older clients leave
   // this unset, and etserver must not forward that packet to them.
-  // Field 6 matches EternalTerminal #851. et.rs flow control previously used
-  // this tag; it moved to field 9 (after disconnect_timeout_seconds=8) so
-  // Backpressure (varint 1) is not decoded as supports_exit_status=true.
-  // PROTOCOL_VERSION stays 6.
+  // Field 6 matches EternalTerminal #851. PROTOCOL_VERSION stays 6.
   optional bool supports_exit_status = 6 [default = false];
   // ssh -W: keep the session without a pty or a shell.
   // Field 7 matches EternalTerminal #849.
   optional bool no_shell = 7 [default = false];
   // When set, overrides etserver's disconnect timeout for this session.
   // Seconds a disconnected etterminal may stay alive. 0 means no timeout.
-  // Field 8 matches EternalTerminal #858. et.rs flow control moved to field 9.
+  // Field 8 matches EternalTerminal #858.
   optional int32 disconnect_timeout_seconds = 8;
-  optional FlowControlMode flowcontrol = 9 [default = NONE];
+  // Reconnectable X11 forwarding. Field 9 matches EternalTerminal #935.
+  // et.rs flow control moved off field 9 to field 1000 so it cannot collide
+  // with upstream's length-delimited X11ForwardRequest. PROTOCOL_VERSION stays 6.
+  optional X11ForwardRequest x11 = 9;
+  // et.rs only. Sits far from upstream's sequential numbers (matching
+  // TerminalUserInfo.upstream_router_stream = 1000).
+  optional FlowControlMode flowcontrol = 1000 [default = NONE];
 }
 
 message InitialResponse {
   optional string error = 1;
+  // Field 2 matches EternalTerminal #935.
+  optional bool x11_ready = 2;
 }
 
 message ConfigParams {

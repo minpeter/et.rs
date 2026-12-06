@@ -60,7 +60,8 @@ pub(crate) fn terminal_init_from_payload(
         no_pty: pipe_mode.then_some(true),
         command: pipe_mode.then(|| payload.command.clone().unwrap_or_default()),
         no_shell: no_shell.then_some(true),
-        hadreversetunnels: (!payload.reversetunnels.is_empty()).then_some(true),
+        hadreversetunnels: (!payload.reversetunnels.is_empty() || payload.x11.is_some())
+            .then_some(true),
         disconnect_timeout_seconds: payload.disconnect_timeout_seconds,
         flowcontrol: payload.flowcontrol,
     })
@@ -458,7 +459,7 @@ fn handle_new(
     }
     drop(pre_auth_guard);
     let payload = if packet.header() == EtPacketType::InitialPayload as u8 {
-        InitialPayload::decode(packet.payload()).map_err(|_| "malformed InitialPayload")
+        InitialPayload::decode_compat(packet.payload()).map_err(|_| "malformed InitialPayload")
     } else {
         Err("expected INITIAL_PAYLOAD header 253")
     };
@@ -521,15 +522,41 @@ fn handle_new(
         );
         return;
     }
-    if payload.reversetunnels.len() > et_net::forward::MAX_SESSION_LISTENERS {
+    if payload.reversetunnels.len() + usize::from(payload.x11.is_some())
+        > et_net::forward::MAX_SESSION_LISTENERS
+    {
         send_initial_error(&mut connection, "reverse listener limit exceeded");
+        return;
+    }
+    #[cfg(unix)]
+    let x11_request = if let Some(x11) = payload.x11.as_ref() {
+        let no_shell = payload.no_shell.unwrap_or(false);
+        match et_net::x11_forward::validate_x11_request(x11, no_shell) {
+            Ok((destination, cookie, screen)) => {
+                Some((destination.to_owned(), cookie.to_vec(), screen))
+            }
+            Err(message) => {
+                send_initial_error(&mut connection, message);
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    #[cfg(windows)]
+    if payload.x11.is_some() {
+        send_initial_error(
+            &mut connection,
+            "X11 forwarding is unavailable on Windows servers",
+        );
         return;
     }
     let owner = {
         let registration = start.registration();
         (registration.uid, registration.gid)
     };
-    let (forwarder, forward_environment) =
+    #[cfg_attr(windows, allow(unused_mut))]
+    let (mut forwarder, forward_environment) =
         match et_net::forward::Forwarder::start_with_user_deadline(
             payload.reversetunnels.clone(),
             Some(owner),
@@ -553,6 +580,41 @@ fn handle_new(
                 return;
             }
         };
+    #[cfg(unix)]
+    let mut x11_authority = None;
+    #[cfg_attr(windows, allow(unused_mut))]
+    let mut x11_environment: Vec<(String, String)> = Vec::new();
+    #[cfg_attr(windows, allow(unused_mut))]
+    let mut x11_ready: Option<bool> = None;
+    #[cfg(unix)]
+    if let Some((destination, cookie, screen)) = x11_request {
+        let display_num = match forwarder.create_x11_source(destination) {
+            Ok(display) => display,
+            Err(error) => {
+                send_initial_error(&mut connection, &error.to_string());
+                return;
+            }
+        };
+        let display = display_num.to_string();
+        match crate::x11_authority::X11Authority::create(&id, &display, &cookie, owner.0, owner.1) {
+            Ok(authority) => {
+                x11_environment.push((
+                    "DISPLAY".to_owned(),
+                    format!("127.0.0.1:{display}.{screen}"),
+                ));
+                x11_environment.push((
+                    "XAUTHORITY".to_owned(),
+                    authority.path().to_string_lossy().into_owned(),
+                ));
+                x11_authority = Some(authority);
+                x11_ready = Some(true);
+            }
+            Err(message) => {
+                send_initial_error(&mut connection, message);
+                return;
+            }
+        }
+    }
     if Instant::now() >= initialization_deadline {
         send_initial_error(
             &mut connection,
@@ -567,14 +629,16 @@ fn handle_new(
             return;
         }
     };
-    // Merge the client-supplied environment with variables created for
-    // named-pipe forwards; upstream stores them in a sorted std::map.
+    // Merge the client-supplied environment with named-pipe forward variables
+    // first and server-generated X11 variables last so a reverse named-pipe
+    // cannot overwrite DISPLAY or XAUTHORITY.
     let mut environment: std::collections::BTreeMap<String, String> = payload
         .environmentvariables
         .iter()
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     environment.extend(forward_environment);
+    environment.extend(x11_environment);
     let term_init = match terminal_init_from_payload(&environment, &payload) {
         Ok(term_init) => term_init,
         Err(message) => {
@@ -615,7 +679,11 @@ fn handle_new(
     if connection
         .write_packet_strict(
             EtPacketType::InitialResponse as u8,
-            &InitialResponse { error: None }.encode_to_vec(),
+            &InitialResponse {
+                error: None,
+                x11_ready,
+            }
+            .encode_to_vec(),
         )
         .is_err()
     {
@@ -656,6 +724,8 @@ fn handle_new(
         crate::diag::info(format!("id={id}: could not activate session for {peer}"));
         return;
     }
+    #[cfg(unix)]
+    let _x11_authority = x11_authority;
     crate::diag::info(format!("id={id}: terminal bridge running for {peer}"));
     let _ =
         crate::terminal_bridge::run(active.clone(), terminal, forwarder, framing, socket_connect);
@@ -783,7 +853,11 @@ fn start_upstream_jumphost(
     if connection
         .write_packet_strict(
             EtPacketType::InitialResponse as u8,
-            &InitialResponse { error: None }.encode_to_vec(),
+            &InitialResponse {
+                error: None,
+                x11_ready: None,
+            }
+            .encode_to_vec(),
         )
         .is_err()
     {
@@ -937,6 +1011,7 @@ fn send_initial_error(connection: &mut Connection, message: &str) {
         EtPacketType::InitialResponse as u8,
         &InitialResponse {
             error: Some(message.to_owned()),
+            x11_ready: None,
         }
         .encode_to_vec(),
     );

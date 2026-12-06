@@ -99,6 +99,7 @@ fn terminal_hup_after_returning_status_delivers_final_output_only_to_recovered_c
         supports_exit_status: None,
         no_shell: None,
         disconnect_timeout_seconds: None,
+        x11: None,
     };
     client.write_packet(253, &payload.encode_to_vec()).unwrap();
     let initial = client.read_packet().unwrap();
@@ -502,6 +503,7 @@ fn terminal_hup_releases_session_whose_held_output_no_client_can_recover() {
             supports_exit_status: Some(true),
             no_shell: None,
             disconnect_timeout_seconds: None,
+            x11: None,
         };
         client.write_packet(253, &payload.encode_to_vec()).unwrap();
         client.read_packet().unwrap();
@@ -602,6 +604,7 @@ fn ended_terminal_keeps_the_transport_open_until_the_client_reads_its_last_outpu
         supports_exit_status: Some(true),
         no_shell: None,
         disconnect_timeout_seconds: None,
+        x11: None,
     };
     client.write_packet(253, &payload.encode_to_vec()).unwrap();
     let initial = client.read_packet().unwrap();
@@ -769,6 +772,7 @@ fn failed_reconnect_keeps_a_half_read_packet_and_output_sent_meanwhile() {
         supports_exit_status: None,
         no_shell: None,
         disconnect_timeout_seconds: None,
+        x11: None,
     };
     client.write_packet(253, &payload.encode_to_vec()).unwrap();
     upstream.write_all(&take_written(&mut relay_side)).unwrap();

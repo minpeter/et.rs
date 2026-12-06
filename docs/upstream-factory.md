@@ -31,7 +31,7 @@ frontmatter, for example `packages: { et: { type: patch } }`. The crate
 
 ## Shape
 
-1. **Watch** — weekday 09:30 KST (`30 0 * * 1-5` UTC) via
+1. **Watch** — weekly Monday 09:30 KST (`30 0 * * 1` UTC) via
    [`.github/workflows/upstream-watch.yml`](../.github/workflows/upstream-watch.yml)
    and [`scripts/check-upstream-ledger.py`](../scripts/check-upstream-ledger.py)
    (`gh` + `python3` stdlib). The job:

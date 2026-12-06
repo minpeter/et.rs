@@ -17,8 +17,8 @@ permissions:
   issues: write
 
 concurrency:
-  group: upstream-watch-${{ github.ref }}
-  cancel-in-progress: true
+  group: upstream-watch-${{ github.event.pull_request.number || 'shared' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   watch:

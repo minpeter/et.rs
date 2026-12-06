@@ -1,13 +1,9 @@
 core:changelogs:
-  - content: "---\npackages:\n  et:\n    type: patch\n---\n\n### A macOS terminal whose startup fails no longer hangs waiting for its shell\n\nOn macOS, if terminal startup failed after the shell had already written output (such as its prompt), `etterminal` could hang forever and leave the killed shell stuck exiting. macOS keeps an exiting process in tty close until its unread output drains, and `etterminal` held the PTY master open, without reading it, while it waited for the shell. It now closes the PTY master before it waits, so the shell is reaped and the startup error is reported. Linux and Windows are unchanged.\n"
-    filename: macos-pty-setup-failure-reap.md
-    v: 0.0.0
-  - content: "---\npackages:\n  et:\n    type: patch\n---\n\n### A macOS terminal that cannot start its PTY worker threads no longer hangs\n\nIf `etterminal` could not start one of its PTY worker threads after the shell had already written output, it waited for the killed shell while still holding the PTY master open. On macOS the shell cannot finish exiting until its unread output drains, so `etterminal` hung. It now closes the PTY master before it waits on these error paths too, as it already does after a startup failure. Linux and Windows are unchanged.\n"
-    filename: macos-pty-worker-spawn-failure-reap.md
+  - content: "---\npackages:\n  et:\n    type: minor\n---\n\n### Reconnectable X11 forwarding (`-X`, `-Y`, `-x`)\n\nPorts upstream EternalTerminal #935 (`88e46e4`) to `et.rs` while keeping `PROTOCOL_VERSION = 6`:\n\n- Client flags `-X` (untrusted X11 forwarding with a 20-minute admission window via `xauth generate`), `-Y` (trusted X11 forwarding via `xauth list`), and `-x` (disable, last wins), plus prepending `ForwardX11=no` to bootstrap SSH.\n- Client-side `DISPLAY` parsing, opaque `et-x11:` routing, and synthetic `MIT-MAGIC-COOKIE-1` X11 setup cookie rewriting so the real display cookie stays on the client.\n- Unix `etserver` loopback X11 display allocation, `FamilyWild` `XAUTHORITY` file (`0400` owned by the session user inside a `0711` daemon-owned temporary directory cleaned up on session exit), `DISPLAY`/`XAUTHORITY` export, and `InitialResponse.x11_ready = 2`.\n- Relocates et.rs-only `InitialPayload.flowcontrol` from field `9` to field `1000` so upstream `InitialPayload.x11 = 9` matches ET C++ wire bytes. Servers preserve legacy tag-9 varint `flowcontrol` decoding for older et.rs clients via `InitialPayload::decode_compat`, while older et.rs servers ignore tag 1000 under `PROTOCOL_VERSION = 6`; upgrade client and server together for flow-control negotiation and X11 forwarding.\n"
+    filename: x11-forwarding-et-935.md
     v: 0.0.0
 core:packages:
   - changelogIds:
-      - macos-pty-setup-failure-reap.md
-      - macos-pty-worker-spawn-failure-reap.md
+      - x11-forwarding-et-935.md
     id: cargo:et
     updated: true

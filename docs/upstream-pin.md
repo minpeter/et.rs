@@ -20,11 +20,11 @@ Recorded 2026-08-21 from GitHub (`gh` / REST). Ledger classified 2026-10-14.
 | Baseline / latest release tag | [`et-v7.1.1`](https://github.com/MisterTea/EternalTerminal/releases/tag/et-v7.1.1) (moved from `et-v7.1.0` on 2026-10-30, from `et-v7.0.0` on 2026-10-28) |
 | Baseline / release commit | [`a8318ca4598756ca3c5f4711cce12a65faeff57d`](https://github.com/MisterTea/EternalTerminal/commit/a8318ca4598756ca3c5f4711cce12a65faeff57d) |
 | Default branch | `master` |
-| Pin tip (last classified) | [`4b2d3c9`](https://github.com/MisterTea/EternalTerminal/commit/4b2d3c925818e33310e0dfb302d35ee617ad0516) (#938 C++ test race fix, after #924 security fixes and #936 peer software identifiers, reviewed 2026-12-01) |
+| Pin tip (last classified) | [`559a381`](https://github.com/MisterTea/EternalTerminal/commit/559a381ed27c518762f37eda23f4b43dee28d871) (merge of #941 macOS CoreFoundation link, after #935 reconnectable X11 forwarding [backlog], #929 OpenSSH time strings, #925 RPM packaging, and #939 CI retries, reviewed 2026-12-06) |
 | et.rs wire version | **protocol v6** (`PROTOCOL_VERSION = 6` in `crates/et-core/src/lib.rs`, README) |
 | ET wire version at this pin | still **protocol v6** (`PROTOCOL_VERSION = 6` in `src/base/Headers.hpp` on both `et-v7.1.1` and `master`) |
 
-The `et-v7.1.1` baseline contains `master` through `c3bd31b`. The reviewed tip is 41 commits later (`#914` through `#938`); those commits are classified below. The ledger keeps all commits classified between `et-v7.0.0` and `c3bd31b` as history; unclassified commits after the baseline would be drift. The product-parity ports below passed combined Linux verification: 824 tests passed, none failed, and two existing tests were ignored. Formatting, workspace clippy, Windows GNU/macOS ARM binary cross-checks, and release/AUR packaging checks passed. Real OpenSSH mux clients exercised the Rust master; no live C++ peer, native Windows/macOS runtime, or actual VS Code sleep cycle was tested in this port. `ported` covers the behavior described in each row, including its explicit limitations, not unrestricted product parity. Protocol remains v6.
+The `et-v7.1.1` baseline contains `master` through `c3bd31b`. The reviewed tip is 55 commits later (`#914` through `#941`); those commits are classified below. The ledger keeps all commits classified between `et-v7.0.0` and `c3bd31b` as history; unclassified commits after the baseline would be drift. The product-parity ports below passed combined Linux verification: 824 tests passed, none failed, and two existing tests were ignored. Formatting, workspace clippy, Windows GNU/macOS ARM binary cross-checks, and release/AUR packaging checks passed. Real OpenSSH mux clients exercised the Rust master; no live C++ peer, native Windows/macOS runtime, or actual VS Code sleep cycle was tested in this port. `ported` covers the behavior described in each row, including its explicit limitations, not unrestricted product parity. Protocol remains v6.
 
 ## Ledger (classified 2026-10-12)
 
@@ -1677,4 +1677,70 @@ gains `proto_connectrequest_clientsoftware`,
 - **#912** (`c03dd64`, `c6bbb7e`): see above; `et-rs-bin` restarts
   `et.service` on upgrade.
 
-No upstream commit through `4b2d3c9` remains in `backlog`.
+## Ledger (classified 2026-12-06)
+
+Fourteen commits after [`4b2d3c9`](https://github.com/MisterTea/EternalTerminal/commit/4b2d3c925818e33310e0dfb302d35ee617ad0516).
+`et-v7.1.1` is still the latest release; `PROTOCOL_VERSION` stays **6** on
+`et-v7.1.1` and `master`. `#935` adds optional X11 forwarding protobuf fields
+without bumping `PROTOCOL_VERSION` and is tracked in `backlog` for a dedicated
+port PR.
+
+| sha | date | kind | status | note |
+| --- | --- | --- | --- | --- |
+| [`a23d924`](https://github.com/MisterTea/EternalTerminal/commit/a23d924a2f8c403df430f45e5bd12203cf95ab99) | 2026-12-01 | ci | skip | #939 GitHub Actions network retries and matrix fail-fast |
+| [`ac41799`](https://github.com/MisterTea/EternalTerminal/commit/ac4179911e8c7e329f28d759122271ebab6584e5) | 2026-12-01 | product | skip | #929 OpenSSH time-string parser; et.rs already equivalent (see below) |
+| [`fdf41f2`](https://github.com/MisterTea/EternalTerminal/commit/fdf41f26b4991e1a71003b668104210c52e1512e) | 2026-11-16 | ci | skip | #925 CMake link libanl for `getaddrinfo_a` |
+| [`d2d6f8d`](https://github.com/MisterTea/EternalTerminal/commit/d2d6f8d96534249e1abfdf7b59fb523ac37b8463) | 2026-11-16 | ci | skip | #925 CMake install `et1.cmd` only on Windows |
+| [`d530064`](https://github.com/MisterTea/EternalTerminal/commit/d530064bef9a011f3df994d48bc1b5064c79a362) | 2026-11-16 | ci | skip | #925 CPack portable RPM metadata and `/usr/lib` systemd unit |
+| [`0b71fc1`](https://github.com/MisterTea/EternalTerminal/commit/0b71fc17e31c0c3d55b551188be45e289d827bc4) | 2026-11-16 | ci | skip | #925 release workflow and docs for Linux RPMs |
+| [`9eff963`](https://github.com/MisterTea/EternalTerminal/commit/9eff963fac10077f1ad0a2b15b231b4265928390) | 2026-11-17 | ci | skip | #925 verify RPM version against release tag before upload |
+| [`d3dabb9`](https://github.com/MisterTea/EternalTerminal/commit/d3dabb9906f846f28cda14772db2cbf91aad29c9) | 2026-11-18 | product | skip | #925 C++ `UTEMPTER_DLOPEN` runtime loader; et.rs does not use libutempter |
+| [`6f9037b`](https://github.com/MisterTea/EternalTerminal/commit/6f9037b298c1fbc75e8cd0e4420e7566e4370208) | 2026-11-18 | ci | skip | #925 build release RPM with `UTEMPTER_DLOPEN` and smoke-test |
+| [`431fd7f`](https://github.com/MisterTea/EternalTerminal/commit/431fd7f1ad53b4f3a872db16e001276162222cd9) | 2026-11-18 | ci | skip | #925 retry install in RPM smoke test |
+| [`e9c07c7`](https://github.com/MisterTea/EternalTerminal/commit/e9c07c71456c651799fc7318768e40e58387078a) | 2026-12-02 | ci | skip | #941 CMake explicit macOS CoreFoundation framework link |
+| [`88e46e4`](https://github.com/MisterTea/EternalTerminal/commit/88e46e42145e05b51fb7e62180a350c69511baa6) | 2026-12-03 | protocol | **backlog** | #935 reconnectable X11 forwarding (`InitialPayload.x11 = 9`, `InitialResponse.x11_ready = 2`); see below |
+| [`dadf54d`](https://github.com/MisterTea/EternalTerminal/commit/dadf54dc4f13e3a1a094f4b3715bae2bdcf63f38) | 2026-12-03 | ci | skip | Merge #925 |
+| [`559a381`](https://github.com/MisterTea/EternalTerminal/commit/559a381ed27c518762f37eda23f4b43dee28d871) | 2026-12-04 | ci | skip | Merge #941 |
+
+### #929, #925, #939, #941 (skip)
+
+- **#929** (`ac41799`): upstream added `TimeParser.hpp` to parse OpenSSH time
+  strings (`[0-9]+[s|m|h|d|w]`) for `ControlPersist`, `ConnectTimeout`,
+  `ServerAliveInterval`, and `etctl gc --idle`. et.rs already has equivalent
+  behavior: `ControlPersist::from_str` in `crates/et-cli/src/client.rs`
+  (`parse_time_seconds`) already parses bare seconds and compound case-insensitive
+  `w/d/h/m/s` time strings with checked `u64` overflow and rejects negative,
+  empty, or trailing-junk inputs; `ServerAliveInterval` and `ConnectTimeout` are
+  resolved through system OpenSSH (`ssh -G` / `ssh`); and et.rs does not ship
+  `etctl` (see `#820`).
+- **#925** (`fdf41f2`..`431fd7f`, merge `dadf54d`), **#939** (`a23d924`), and
+  **#941** (`e9c07c7`, merge `559a381`): C++ CMake linking (`libanl`,
+  `CoreFoundation`), optional `libutempter` `dlopen` (et.rs does not use
+  `libutempter`), upstream RPM/Windows `et1.cmd` packaging, and GitHub Actions
+  retry/matrix CI only.
+
+### #935: reconnectable X11 forwarding (backlog)
+
+[`88e46e4`](https://github.com/MisterTea/EternalTerminal/commit/88e46e42145e05b51fb7e62180a350c69511baa6)
+adds reconnectable X11 forwarding (`-X`, `-Y`, `-x`, `ForwardX11`,
+`ForwardX11Trusted`, `ForwardX11Timeout`, client `xauth` + synthetic
+`MIT-MAGIC-COOKIE-1` rewriting, server `X11Authority` + `DISPLAY`/`XAUTHORITY`)
+and extends `proto/ETerminal.proto` while keeping `PROTOCOL_VERSION = 6`:
+
+- `X11ForwardRequest` (`destination = 1`, `cookie = 2`, `screen = 3`)
+- `InitialPayload.x11 = 9`
+- `InitialResponse.x11_ready = 2`
+
+**Wire-tag collision to resolve in the port PR:** et.rs currently assigns
+`InitialPayload` field `9` to `optional FlowControlMode flowcontrol = 9`
+(varint), which collides with upstream's length-delimited
+`optional X11ForwardRequest x11 = 9`. The dedicated port PR must move
+`InitialPayload.flowcontrol` off field `9` (ideally to a high et.rs-only tag,
+matching `TerminalUserInfo.upstream_router_stream = 1000`), follow the full
+[port procedure](upstream-factory.md#port-procedure) including
+`scripts/check-cpp-wire-vectors.sh` and Linux live QA cross-version rows, and
+implement reconnectable X11 forwarding.
+
+No `.tegami` entry: this classification PR changes no user-visible behavior.
+
+One upstream commit through `559a381` remains in `backlog`: `88e46e4` (`#935`, `protocol`).

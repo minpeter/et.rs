@@ -134,8 +134,6 @@ fn x11_forwarding_rewrites_cookies_and_survives_reconnect() {
         }))
         .unwrap();
 
-    connection.set_nonblocking(true).unwrap();
-
     // Connect remote X11 app to 127.0.0.1:(6000 + display_num).
     let mut remote_app = TcpStream::connect(("127.0.0.1", 6000 + display_num)).unwrap();
     bound(&remote_app);
@@ -188,16 +186,18 @@ fn x11_forwarding_rewrites_cookies_and_survives_reconnect() {
 
     // Force an ET transport reconnect!
     forwarder.set_peer_connected(false);
-    connection.invalidate_transport();
+    let _ = connection.shutdown();
     let (new_stream, reconn_resp) = runtime.handshake(ID_A);
     assert_eq!(
         reconn_resp.status,
         Some(ConnectStatus::ReturningClient as i32)
     );
     connection
-        .recover_with(new_stream, TIMEOUT, RecoveryExchange::client(None))
+        .recover_with_exchange(new_stream, TIMEOUT, RecoveryExchange::client(None))
         .unwrap();
-    connection.set_nonblocking(true).unwrap();
+    connection
+        .write_packet(TerminalPacketType::KeepAlive as u8, &[])
+        .unwrap();
     forwarder.set_peer_connected(true);
 
     // Verify the SAME X11 connection survives reconnect in both directions!

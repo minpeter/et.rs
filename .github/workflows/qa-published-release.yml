@@ -55,6 +55,7 @@ jobs:
             target/release/et.file
             target/release/et.sha256
           if-no-files-found: error
+          retention-days: 7
 
   native-linux-arm64:
     name: ${{ matrix.target }}

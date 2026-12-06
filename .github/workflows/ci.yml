@@ -2,9 +2,15 @@ name: CI
 
 on:
   pull_request:
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
   push:
     branches:
       - main
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
 
 permissions:
   contents: read
@@ -16,6 +22,7 @@ concurrency:
 jobs:
   lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
 
@@ -41,6 +48,7 @@ jobs:
           - os: ubuntu-latest
           - os: macos-latest
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
 
@@ -172,6 +180,7 @@ jobs:
   build-linux-musl:
     name: build (aarch64-unknown-linux-musl)
     runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
     env:
       CFLAGS_aarch64_unknown_linux_musl: -mno-outline-atomics
     steps:

@@ -4,6 +4,12 @@ on:
   push:
     branches:
       - main
+    paths:
+      - ".tegami/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "scripts/tegami.mts"
+      - ".github/workflows/release.yml"
   workflow_dispatch:
     inputs:
       tag:
@@ -23,6 +29,7 @@ concurrency:
 jobs:
   release:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
     steps:
@@ -98,6 +105,7 @@ jobs:
           - target: x86_64-pc-windows-msvc
             os: windows-latest
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     env:
       TAG: ${{ needs.release.outputs.tag }}
     steps:
@@ -166,6 +174,7 @@ jobs:
     needs: [release, binaries]
     if: needs.release.outputs.tag != ''
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     env:
       TAG: ${{ needs.release.outputs.tag }}
     steps:
@@ -193,6 +202,7 @@ jobs:
     needs: [release, binaries]
     if: needs.release.outputs.tag != ''
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     # AUR publishing must not block a release (e.g. AUR maintenance windows).
     continue-on-error: true
     env:

@@ -10,15 +10,15 @@
 #   note: short string
 #   et_pr: optional upstream PR number
 #
-# Classified 2026-12-01. #804 passed independent review in et.rs #100.
+# Classified 2026-12-06. #804 passed independent review in et.rs #100.
 # Baseline moved 2026-10-28 from et-v7.0.0 (7656a32) to et-v7.1.0 (0ea859f),
 # and 2026-10-30 to et-v7.1.1 (a8318ca).
 # et-v7.1.1 contains master through c3bd31b. Rows at or before that commit stay
 # as classification history and are outside compare(baseline...master).
-# Rows after c3bd31b are the classified tip through 4b2d3c9 (2026-12-01).
+# Rows after c3bd31b are the classified tip through 559a381 (2026-12-06).
 
 baseline_sha: a8318ca4598756ca3c5f4711cce12a65faeff57d
-classified: "2026-12-01"
+classified: "2026-12-06"
 
 commits:
   - sha: f6cf43707bde07eb6d11495586a35b9f2d64b032
@@ -1174,3 +1174,87 @@ commits:
     status: skip
     note: "#938 C++ ForwardReplayTest race: it waited for any BackedWriter sequence bump, which TERMINAL_INFO could satisfy before the destination request. et.rs forward_replay.rs waits for the decoded PortForwardDestinationRequest (next_request), so it has no such race. Test-only. PROTOCOL_VERSION stays 6."
     et_pr: 938
+  - sha: a23d924a2f8c403df430f45e5bd12203cf95ab99
+    date: "2026-12-01"
+    kind: ci
+    status: skip
+    note: "#939 upstream GitHub Actions network retries and matrix fail-fast. CI only. PROTOCOL_VERSION stays 6."
+    et_pr: 939
+  - sha: ac4179911e8c7e329f28d759122271ebab6584e5
+    date: "2026-12-01"
+    kind: product
+    status: skip
+    note: "#929 parse OpenSSH time strings (time[s|m|h|d|w]) for ControlPersist, ConnectTimeout, ServerAliveInterval, and etctl gc --idle. et.rs already equivalent: ControlPersist::from_str (crates/et-cli/src/client.rs parse_time_seconds) already parses compound w/d/h/m/s and bare-second OpenSSH time strings with checked u64 overflow and rejects negative/empty/trailing tokens; ServerAliveInterval and ConnectTimeout are resolved by system OpenSSH ssh -G / ssh; et.rs has no etctl binary (see #820). PROTOCOL_VERSION stays 6."
+    et_pr: 929
+  - sha: fdf41f26b4991e1a71003b668104210c52e1512e
+    date: "2026-11-16"
+    kind: ci
+    status: skip
+    note: "#925 CMake links libanl where glibc keeps getaddrinfo_a outside libc. C++ build only; et.rs has no CMake/libanl path. PROTOCOL_VERSION stays 6."
+    et_pr: 925
+  - sha: d2d6f8d96534249e1abfdf7b59fb523ac37b8463
+    date: "2026-11-16"
+    kind: ci
+    status: skip
+    note: "#925 CMake installs et1.cmd only on Windows. C++ packaging only; et.rs does not package et1. PROTOCOL_VERSION stays 6."
+    et_pr: 925
+  - sha: d530064bef9a011f3df994d48bc1b5064c79a362
+    date: "2026-11-16"
+    kind: ci
+    status: skip
+    note: "#925 CPack portable RPM metadata and systemd unit under /usr/lib. Upstream RPM packaging only. PROTOCOL_VERSION stays 6."
+    et_pr: 925
+  - sha: 0b71fc17e31c0c3d55b551188be45e289d827bc4
+    date: "2026-11-16"
+    kind: ci
+    status: skip
+    note: "#925 workflow, scripts, and README stanza to publish Linux RPMs on release. CI/packaging only. PROTOCOL_VERSION stays 6."
+    et_pr: 925
+  - sha: 9eff963fac10077f1ad0a2b15b231b4265928390
+    date: "2026-11-17"
+    kind: ci
+    status: skip
+    note: "#925 check RPM version against release tag before upload. CI only. PROTOCOL_VERSION stays 6."
+    et_pr: 925
+  - sha: d3dabb9906f846f28cda14772db2cbf91aad29c9
+    date: "2026-11-18"
+    kind: product
+    status: skip
+    note: "#925 optional C++ UTEMPTER_DLOPEN flag to dlopen libutempter.so.0 at runtime for portable RPMs. et.rs does not link or call libutempter. PROTOCOL_VERSION stays 6."
+    et_pr: 925
+  - sha: 6f9037b298c1fbc75e8cd0e4420e7566e4370208
+    date: "2026-11-18"
+    kind: ci
+    status: skip
+    note: "#925 build release RPM with UTEMPTER_DLOPEN and widen RPM smoke tests. CI/packaging only. PROTOCOL_VERSION stays 6."
+    et_pr: 925
+  - sha: 431fd7f1ad53b4f3a872db16e001276162222cd9
+    date: "2026-11-18"
+    kind: ci
+    status: skip
+    note: "#925 retry package install in RPM smoke test. CI only. PROTOCOL_VERSION stays 6."
+    et_pr: 925
+  - sha: e9c07c71456c651799fc7318768e40e58387078a
+    date: "2026-12-02"
+    kind: ci
+    status: skip
+    note: "#941 CMake explicitly links CoreFoundation framework on macOS. C++ build only; Rust/cargo links macOS frameworks directly. PROTOCOL_VERSION stays 6."
+    et_pr: 941
+  - sha: 88e46e42145e05b51fb7e62180a350c69511baa6
+    date: "2026-12-03"
+    kind: protocol
+    status: backlog
+    note: "#935 reconnectable X11 forwarding (-X/-Y/-x, ForwardX11/ForwardX11Trusted/ForwardX11Timeout, xauth synthetic MIT-MAGIC-COOKIE-1, X11Authority). Wire adds X11ForwardRequest, InitialPayload.x11 = 9, and InitialResponse.x11_ready = 2 while PROTOCOL_VERSION stays 6. Backlog for dedicated port PR: et.rs currently assigns InitialPayload field 9 to FlowControlMode flowcontrol (varint), which collides with upstream length-delimited InitialPayload.x11 = 9 and must be moved off field 9 alongside X11 forwarding or interop tests and C++ wire vectors."
+    et_pr: 935
+  - sha: dadf54dc4f13e3a1a094f4b3715bae2bdcf63f38
+    date: "2026-12-03"
+    kind: ci
+    status: skip
+    note: "Merge #925. See fdf41f2, d2d6f8d, d530064, 0b71fc1, 9eff963, d3dabb9, 6f9037b, 431fd7f. PROTOCOL_VERSION stays 6."
+    et_pr: 925
+  - sha: 559a381ed27c518762f37eda23f4b43dee28d871
+    date: "2026-12-04"
+    kind: ci
+    status: skip
+    note: "Merge #941. See e9c07c7. PROTOCOL_VERSION stays 6."
+    et_pr: 941

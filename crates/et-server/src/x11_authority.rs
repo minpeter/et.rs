@@ -46,7 +46,11 @@ impl X11Authority {
             .and_then(|()| {
                 fs::set_permissions(&authority.directory, Permissions::from_mode(0o711))
             });
-        if prepared.is_err() {
+        if let Err(error) = prepared {
+            crate::diag::info(format!(
+                "could not prepare X11 authority file {}: {error}",
+                path.display()
+            ));
             return Err("Could not prepare the X11 authority file");
         }
         Ok(authority)
@@ -68,7 +72,13 @@ fn create_authority_dir() -> Result<PathBuf, &'static str> {
         match DirBuilder::new().mode(0o700).create(&candidate) {
             Ok(()) => return Ok(candidate),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(_) => break,
+            Err(error) => {
+                crate::diag::info(format!(
+                    "could not create X11 authority directory {}: {error}",
+                    candidate.display()
+                ));
+                break;
+            }
         }
     }
     Err("Could not create the X11 authority directory")

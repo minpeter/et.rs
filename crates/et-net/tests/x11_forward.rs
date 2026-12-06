@@ -165,13 +165,17 @@ fn routes_tcp_x11_destination_rewrites_cookie_and_closes_on_bad_setup() {
     server_conn1.read_exact(&mut received).unwrap();
     assert_eq!(received, expected_local);
 
-    // Reply flows back from mock X11 server
+    // Reply flows back from mock X11 server (accumulate across arbitrary TCP reads)
     server_conn1.write_all(b"pong1").unwrap();
-    let reply_pkt = forwarder.wait_outbound(TIMEOUT).unwrap();
-    let reply = PortForwardData::decode(reply_pkt.payload()).unwrap();
-    assert_eq!(reply.socketid, Some(socket1));
-    assert_eq!(reply.sourcetodestination, Some(false));
-    assert_eq!(reply.buffer.as_deref(), Some(&b"pong1"[..]));
+    let mut reply_bytes = Vec::new();
+    while reply_bytes.len() < b"pong1".len() {
+        let reply_pkt = forwarder.wait_outbound(TIMEOUT).unwrap();
+        let reply = PortForwardData::decode(reply_pkt.payload()).unwrap();
+        assert_eq!(reply.socketid, Some(socket1));
+        assert_eq!(reply.sourcetodestination, Some(false));
+        reply_bytes.extend_from_slice(reply.buffer.as_deref().unwrap_or_default());
+    }
+    assert_eq!(reply_bytes, b"pong1");
 
     // Connection 2: bad cookie closes destination without writing and notifies peer
     forwarder.receive(dest_request_packet(11, &token)).unwrap();

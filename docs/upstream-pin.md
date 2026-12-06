@@ -1719,7 +1719,7 @@ port PR.
   `libutempter`), upstream RPM/Windows `et1.cmd` packaging, and GitHub Actions
   retry/matrix CI only.
 
-### #935: reconnectable X11 forwarding (ported)
+### #935: reconnectable X11 forwarding (porting — pending C++ wire-vector & Linux live QA gate)
 
 [`88e46e4`](https://github.com/MisterTea/EternalTerminal/commit/88e46e42145e05b51fb7e62180a350c69511baa6)
 adds reconnectable X11 forwarding (`-X`, `-Y`, `-x`, client `DISPLAY` parsing

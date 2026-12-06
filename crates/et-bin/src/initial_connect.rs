@@ -6,6 +6,7 @@ use et_core::crypto::EPOCH_SALT_BYTES;
 use et_core::keys::passkey_to_key;
 use et_core::proto::{
     ConnectResponse, ConnectStatus, EtPacketType, InitialPayload, InitialResponse,
+    TerminalPacketType,
 };
 use et_net::connection::{Connection, RecoveryExchange};
 use et_net::handshake::client_handshake;
@@ -175,7 +176,15 @@ fn connect_once(
     }
     let response =
         InitialResponse::decode(packet.payload()).map_err(ClientError::MalformedInitialResponse)?;
-    accept_initial_response(response, initial_payload.x11.is_some())?;
+    if let Err(error) = accept_initial_response(response, initial_payload.x11.is_some()) {
+        // When the server accepted the session but omitted x11_ready, send a
+        // best-effort TerminalClose so it does not leave an orphan shell running.
+        if matches!(error, ClientError::Terminal(_)) {
+            let _ = connection.write_packet_live(TerminalPacketType::TerminalClose as u8, &[]);
+        }
+        let _ = connection.shutdown();
+        return Err(error);
+    }
     connection
         .set_io_timeout(None)
         .map_err(ClientError::Transport)?;

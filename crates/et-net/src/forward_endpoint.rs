@@ -571,26 +571,52 @@ fn distinct_tcp_addresses(
 
 #[cfg(unix)]
 pub(crate) fn bind_x11_loopback() -> io::Result<(ForwardListener, u16)> {
-    let address = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
-    let Some(listener) = bind_tcp_single_family(address)? else {
-        return Err(io::Error::other(
-            "Could not allocate a loopback X11 display",
-        ));
-    };
-    let port = listener.local_addr()?.port();
-    if port < 6000 {
-        return Err(io::Error::other(
-            "Could not allocate a loopback X11 display",
-        ));
+    // Try ephemeral port-0 binds first; hold low-port listeners briefly so
+    // retries draw distinct ports, then fall back to scanning 6010..=65535
+    // (OpenSSH X11DisplayOffset) on hosts whose ephemeral range is below 6000.
+    let mut low_ports = Vec::new();
+    let ephemeral = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
+    for _ in 0..16 {
+        let Some(listener) = bind_tcp_single_family(ephemeral)? else {
+            break;
+        };
+        let port = listener.local_addr()?.port();
+        if port >= 6000 {
+            return Ok((
+                ForwardListener {
+                    inner: ListenerKind::Tcp(listener),
+                    cleanup: None,
+                    user_cleanup: None,
+                    cleanup_dirs: Vec::new(),
+                },
+                port - 6000,
+            ));
+        }
+        low_ports.push(listener);
     }
-    Ok((
-        ForwardListener {
-            inner: ListenerKind::Tcp(listener),
-            cleanup: None,
-            user_cleanup: None,
-            cleanup_dirs: Vec::new(),
-        },
-        port - 6000,
+    drop(low_ports);
+
+    for port in 6010..=u16::MAX {
+        let address = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+        match bind_tcp_single_family(address) {
+            Ok(Some(listener)) => {
+                return Ok((
+                    ForwardListener {
+                        inner: ListenerKind::Tcp(listener),
+                        cleanup: None,
+                        user_cleanup: None,
+                        cleanup_dirs: Vec::new(),
+                    },
+                    port - 6000,
+                ));
+            }
+            Ok(None) => continue,
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::other(
+        "Could not allocate a loopback X11 display",
     ))
 }
 

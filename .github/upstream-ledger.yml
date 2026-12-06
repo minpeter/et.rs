@@ -1243,7 +1243,7 @@ commits:
   - sha: 88e46e42145e05b51fb7e62180a350c69511baa6
     date: "2026-12-03"
     kind: protocol
-    status: ported
+    status: porting
     note: "#935 reconnectable X11 forwarding (-X untrusted with 20m admission window, -Y trusted, -x disable; local DISPLAY parsing + xauth cookie preparation; synthetic MIT-MAGIC-COOKIE-1 setup rewriting on client; loopback X11 listener + FamilyWild X11Authority + DISPLAY/XAUTHORITY + TermInit.hadreversetunnels on Unix server; rejects Windows clients/servers, jumphosts, -N, -W, mux/saved attach, and servers omitting InitialResponse.x11_ready). Wire adds X11ForwardRequest, InitialPayload.x11 = 9, and InitialResponse.x11_ready = 2; et.rs InitialPayload.flowcontrol moved from field 9 to et.rs-only field 1000 to avoid colliding with upstream field 9. PROTOCOL_VERSION stays 6."
     et_pr: 935
   - sha: dadf54dc4f13e3a1a094f4b3715bae2bdcf63f38

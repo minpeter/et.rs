@@ -629,15 +629,16 @@ fn handle_new(
             return;
         }
     };
-    // Merge the client-supplied environment with X11 and named-pipe forward
-    // variables; upstream stores them in a sorted std::map.
+    // Merge the client-supplied environment with named-pipe forward variables
+    // first and server-generated X11 variables last so a reverse named-pipe
+    // cannot overwrite DISPLAY or XAUTHORITY.
     let mut environment: std::collections::BTreeMap<String, String> = payload
         .environmentvariables
         .iter()
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    environment.extend(x11_environment);
     environment.extend(forward_environment);
+    environment.extend(x11_environment);
     let term_init = match terminal_init_from_payload(&environment, &payload) {
         Ok(term_init) => term_init,
         Err(message) => {

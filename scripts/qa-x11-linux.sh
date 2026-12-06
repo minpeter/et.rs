@@ -61,7 +61,7 @@ xauth -f "$LOCAL_AUTH" add ":$DISP" . "$LOCAL_COOKIE"
 LOCAL_XAUTH_LIST=$(xauth -i -n -f "$LOCAL_AUTH" list ":$DISP")
 grep -q "$LOCAL_COOKIE" <<< "$LOCAL_XAUTH_LIST"
 
-Xvfb ":$DISP" -auth "$LOCAL_AUTH" -nolisten tcp +extension SECURITY -screen 0 1280x720x24 \
+Xvfb ":$DISP" -noreset -auth "$LOCAL_AUTH" -nolisten tcp +extension SECURITY -screen 0 1280x720x24 \
   > "$W/xvfb.out" 2> "$W/xvfb.err" &
 XVFB_PID=$!
 
@@ -98,6 +98,11 @@ if [ "$1" = "-G" ]; then
   exit 0
 fi
 printf '%s\n' "$*" >> "$QA_SSH_LOG"
+for arg do
+  case "$arg" in
+    -O|-N|-M) exit 0 ;;
+  esac
+done
 for last do :; done
 unset DISPLAY XAUTHORITY
 output="${QA_SSH_LOG}.out.$$"
@@ -117,6 +122,7 @@ LOCAL_AUTH=$2
 LOCAL_COOKIE=$3
 LOCAL_DISP=$4
 WRONG_AUTH=$5
+PROXY_LOCAL_AUTH=$6
 
 printf 'DISPLAY=%s\nXAUTHORITY=%s\n' "${DISPLAY:-}" "${XAUTHORITY:-}" > "$META_FILE"
 [ -n "${DISPLAY:-}" ] || { echo "missing remote DISPLAY" >&2; exit 10; }
@@ -132,7 +138,7 @@ DIR_MODE=$(stat -c '%a' "$(dirname "$XAUTHORITY")")
 [ "$FILE_MODE" = "400" ] || { echo "expected XAUTHORITY mode 400, got $FILE_MODE" >&2; exit 14; }
 [ "$DIR_MODE" = "711" ] || { echo "expected XAUTHORITY dir mode 711, got $DIR_MODE" >&2; exit 15; }
 
-REMOTE_LIST=$(xauth -i -n -f "$XAUTHORITY" list)
+REMOTE_LIST=$(xauth -q -i -n -f "$XAUTHORITY" list)
 REMOTE_COOKIE=$(awk '$2 == "MIT-MAGIC-COOKIE-1" { print $3; exit }' <<< "$REMOTE_LIST")
 [ "${#REMOTE_COOKIE}" -eq 32 ] || { echo "missing remote MIT-MAGIC-COOKIE-1 cookie: $REMOTE_LIST" >&2; exit 16; }
 [ "$REMOTE_COOKIE" != "$LOCAL_COOKIE" ] || { echo "local cookie leaked into remote XAUTHORITY" >&2; exit 17; }
@@ -144,13 +150,16 @@ fi
 
 : > "$WRONG_AUTH"
 chmod 600 "$WRONG_AUTH"
-xauth -i -f "$WRONG_AUTH" add "$DISPLAY" . 00000000000000000000000000000000
+xauth -q -i -f "$WRONG_AUTH" add "$DISPLAY" . 00000000000000000000000000000000
 if XAUTHORITY="$WRONG_AUTH" xdpyinfo >/dev/null 2>&1; then
   echo "forwarded display accepted wrong MIT-MAGIC-COOKIE-1 cookie" >&2
   exit 19
 fi
 
-if DISPLAY=":$LOCAL_DISP" xdpyinfo >/dev/null 2>&1; then
+: > "$PROXY_LOCAL_AUTH"
+chmod 600 "$PROXY_LOCAL_AUTH"
+xauth -q -i -f "$PROXY_LOCAL_AUTH" add ":$LOCAL_DISP" . "$REMOTE_COOKIE"
+if DISPLAY=":$LOCAL_DISP" XAUTHORITY="$PROXY_LOCAL_AUTH" xdpyinfo >/dev/null 2>&1; then
   echo "local Xvfb accepted synthetic remote proxy cookie" >&2
   exit 20
 fi
@@ -195,9 +204,10 @@ run_x11_case() {
   local err_file="$W/err-${label}.txt"
   local meta_file="$W/meta-${label}.txt"
   local wrong_auth="$W/wrong-${label}.Xauthority"
+  local proxy_local_auth="$W/proxy-local-${label}.Xauthority"
   : > "$ssh_log"
 
-  local remote_cmd="$W/probe.sh '$meta_file' '$LOCAL_AUTH' '$LOCAL_COOKIE' '$DISP' '$wrong_auth'"
+  local remote_cmd="$W/probe.sh '$meta_file' '$LOCAL_AUTH' '$LOCAL_COOKIE' '$DISP' '$wrong_auth' '$proxy_local_auth'"
   if ! PATH="$W/bin:$PATH" \
     HOME="$W/home" \
     TMPDIR="$W/client-tmp" \

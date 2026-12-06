@@ -1719,7 +1719,7 @@ port PR.
   `libutempter`), upstream RPM/Windows `et1.cmd` packaging, and GitHub Actions
   retry/matrix CI only.
 
-### #935: reconnectable X11 forwarding (porting — pending C++ wire-vector & Linux live QA gate)
+### #935: reconnectable X11 forwarding (ported)
 
 [`88e46e4`](https://github.com/MisterTea/EternalTerminal/commit/88e46e42145e05b51fb7e62180a350c69511baa6)
 adds reconnectable X11 forwarding (`-X`, `-Y`, `-x`, client `DISPLAY` parsing
@@ -1741,8 +1741,22 @@ collided with upstream's length-delimited `optional X11ForwardRequest x11 = 9`.
 preserve legacy tag-9 varint decoding for older et.rs clients via
 `InitialPayload::decode_compat`. Golden wire vectors in `fixtures/wire.json`
 and `crates/et-core/tests/proto_golden.rs` pin `InitialPayload.x11`,
-`InitialResponse.x11_ready`, and `InitialPayload.flowcontrol = 1000`, while
-`scripts/wire-vectors/vectors.cc` verifies upstream C++ parity for
-`InitialPayload.x11` and `InitialResponse.x11_ready`.
+`InitialResponse.x11_ready`, and `InitialPayload.flowcontrol = 1000`.
 
-No upstream commits through `559a381` remain in `backlog`.
+**Linux CI verification gates:** `.github/workflows/ci.yml` executes both gates
+on `ubuntu-latest`:
+
+- `scripts/check-cpp-wire-vectors.sh` (with `protobuf-compiler`,
+  `libprotobuf-dev`, `g++`, and `pkg-config`) compiles
+  `scripts/wire-vectors/vectors.cc` against upstream EternalTerminal's C++
+  protos and verifies wire parity for `InitialPayload.x11`,
+  `InitialResponse.x11_ready`, and `InitialPayload.flowcontrol = 1000`
+  (including old/new C++ interoperability).
+- `scripts/qa-x11-linux.sh` runs live end-to-end X11 forwarding against real
+  `Xvfb` (`-auth` + `+extension SECURITY`), real `xauth`, and real `xdpyinfo`
+  for `-X` (untrusted `xauth generate`), `-Y` (trusted `xauth list`), and
+  `-X -x` (disabled), verifying synthetic cookie rewriting, unauthenticated and
+  wrong-cookie rejection, `ForwardX11=no` on bootstrap SSH, and `XAUTHORITY`
+  permissions (`0400` in `0711` dir) and cleanup.
+
+No upstream commits through `559a381` remain in `backlog` or `porting`.

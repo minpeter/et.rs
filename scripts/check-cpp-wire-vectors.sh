@@ -12,7 +12,8 @@ set -euo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 OLD_REF=a8318ca4598756ca3c5f4711cce12a65faeff57d   # et-v7.1.1
 NEW_REF=${UPSTREAM_REF:-$(sed -n 's/^  - sha: \([0-9a-f]\{40\}\)$/\1/p' "$REPO/.github/upstream-ledger.yml" | tail -1)}
-for tool in curl protoc g++ pkg-config python3; do
+PROTOC=${PROTOC:-protoc}
+for tool in curl "$PROTOC" g++ pkg-config python3; do
   command -v "$tool" >/dev/null || { echo "check-cpp-wire-vectors: $tool missing" >&2; exit 2; }
 done
 pkg-config --exists protobuf || { echo "check-cpp-wire-vectors: libprotobuf-dev missing" >&2; exit 2; }
@@ -24,11 +25,11 @@ trap 'rm -rf "$W"' EXIT
 fetch() {
   mkdir -p "$W/$2"
   for f in ET ETerminal; do
-    curl -fsSL "https://raw.githubusercontent.com/MisterTea/EternalTerminal/$1/proto/$f.proto" \
+    curl -fsSL --retry 3 --retry-delay 2 "https://raw.githubusercontent.com/MisterTea/EternalTerminal/$1/proto/$f.proto" \
       | sed -e "s/^package et;/package et$3;/" -e "s/^import \"ET.proto\";/import \"ET$3.proto\";/" \
       > "$W/$2/$f$3.proto"
   done
-  (cd "$W/$2" && protoc --cpp_out=. "ET$3.proto" "ETerminal$3.proto")
+  (cd "$W/$2" && "$PROTOC" --cpp_out=. "ET$3.proto" "ETerminal$3.proto")
 }
 fetch "$NEW_REF" new ""
 fetch "$OLD_REF" old old

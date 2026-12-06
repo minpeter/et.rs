@@ -71,6 +71,22 @@ jobs:
         if: runner.os == 'Linux'
         run: bash scripts/test-release-package.sh "$PWD/target/debug/et"
 
+      - name: Install Linux C++ wire-vector and X11 QA tools
+        if: runner.os == 'Linux'
+        run: >-
+          sudo apt-get update &&
+          sudo apt-get install -y --no-install-recommends
+          protobuf-compiler libprotobuf-dev g++ pkg-config
+          xvfb xauth x11-utils
+
+      - name: Verify upstream C++ protobuf wire vectors
+        if: runner.os == 'Linux'
+        run: PROTOC=/usr/bin/protoc bash scripts/check-cpp-wire-vectors.sh
+
+      - name: Verify live X11 forwarding against Xvfb, xauth, and xdpyinfo
+        if: runner.os == 'Linux'
+        run: bash scripts/qa-x11-linux.sh "$PWD/target/debug/et"
+
       # Library unit tests exercise the real SCM_RIGHTS helper. Unlike the
       # Linux workspace test command, `--lib --bins` does not produce Cargo's
       # un-hashed executable, so build the shipped helper explicitly.

@@ -2,8 +2,8 @@ name: Upstream watch
 
 on:
   schedule:
-    # 09:30 KST weekdays (00:30 UTC).
-    - cron: "30 0 * * 1-5"
+    # 09:30 KST Mondays (00:30 UTC).
+    - cron: "30 0 * * 1"
   workflow_dispatch:
   pull_request:
     paths:
@@ -16,9 +16,14 @@ permissions:
   contents: read
   issues: write
 
+concurrency:
+  group: upstream-watch-${{ github.event.pull_request.number || 'shared' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   watch:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
 

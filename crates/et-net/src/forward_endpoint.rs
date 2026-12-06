@@ -571,26 +571,38 @@ fn distinct_tcp_addresses(
 
 #[cfg(unix)]
 pub(crate) fn bind_x11_loopback() -> io::Result<(ForwardListener, u16)> {
+    let (listener, display) = bind_x11_loopback_with(bind_tcp_single_family, |listener| {
+        Ok(listener.local_addr()?.port())
+    })?;
+    Ok((
+        ForwardListener {
+            inner: ListenerKind::Tcp(listener),
+            cleanup: None,
+            user_cleanup: None,
+            cleanup_dirs: Vec::new(),
+        },
+        display,
+    ))
+}
+
+#[cfg(any(unix, test))]
+fn bind_x11_loopback_with<L, F, P>(mut bind: F, mut local_port: P) -> io::Result<(L, u16)>
+where
+    F: FnMut(std::net::SocketAddr) -> io::Result<Option<L>>,
+    P: FnMut(&L) -> io::Result<u16>,
+{
     // Try ephemeral port-0 binds first; hold low-port listeners briefly so
     // retries draw distinct ports, then fall back to scanning 6010..=65535
     // (OpenSSH X11DisplayOffset) on hosts whose ephemeral range is below 6000.
     let mut low_ports = Vec::new();
     let ephemeral = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
     for _ in 0..16 {
-        let Some(listener) = bind_tcp_single_family(ephemeral)? else {
+        let Some(listener) = bind(ephemeral)? else {
             break;
         };
-        let port = listener.local_addr()?.port();
+        let port = local_port(&listener)?;
         if port >= 6000 {
-            return Ok((
-                ForwardListener {
-                    inner: ListenerKind::Tcp(listener),
-                    cleanup: None,
-                    user_cleanup: None,
-                    cleanup_dirs: Vec::new(),
-                },
-                port - 6000,
-            ));
+            return Ok((listener, port - 6000));
         }
         low_ports.push(listener);
     }
@@ -598,19 +610,9 @@ pub(crate) fn bind_x11_loopback() -> io::Result<(ForwardListener, u16)> {
 
     for port in 6010..=u16::MAX {
         let address = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
-        match bind_tcp_single_family(address) {
-            Ok(Some(listener)) => {
-                return Ok((
-                    ForwardListener {
-                        inner: ListenerKind::Tcp(listener),
-                        cleanup: None,
-                        user_cleanup: None,
-                        cleanup_dirs: Vec::new(),
-                    },
-                    port - 6000,
-                ));
-            }
-            Ok(None) => continue,
+        match bind(address) {
+            Ok(Some(listener)) => return Ok((listener, port - 6000)),
+            Ok(None) => break,
             Err(error) if error.kind() == io::ErrorKind::AddrInUse => continue,
             Err(error) => return Err(error),
         }
@@ -1072,5 +1074,95 @@ mod tests {
             io::ErrorKind::Unsupported,
             "not an address-family error",
         )));
+    }
+
+    #[test]
+    fn bind_x11_loopback_retries_low_ports_falls_back_to_6010_and_breaks_on_unsupported_family() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct HeldPort {
+            port: u16,
+            held: Rc<Cell<usize>>,
+        }
+        impl Drop for HeldPort {
+            fn drop(&mut self) {
+                self.held.set(self.held.get() - 1);
+            }
+        }
+
+        // 1. Retries low ephemeral ports while holding earlier low-port listeners open.
+        let held = Rc::new(Cell::new(0usize));
+        let mut ephemeral_ports = [5000u16, 5999, 6042].into_iter();
+        let mut max_held_during_bind = 0usize;
+        let (chosen, display) = bind_x11_loopback_with(
+            |addr| {
+                assert_eq!(addr.port(), 0);
+                max_held_during_bind = max_held_during_bind.max(held.get());
+                let port = ephemeral_ports.next().unwrap();
+                held.set(held.get() + 1);
+                Ok(Some(HeldPort {
+                    port,
+                    held: Rc::clone(&held),
+                }))
+            },
+            |listener| Ok(listener.port),
+        )
+        .unwrap();
+        assert_eq!(chosen.port, 6042);
+        assert_eq!(display, 42);
+        assert_eq!(max_held_during_bind, 2);
+        drop(chosen);
+        assert_eq!(held.get(), 0);
+
+        // 2. After 16 low ephemeral ports, drops them and falls back to 6010+,
+        //    skipping AddrInUse on 6010 and selecting 6011 (display 11).
+        let held = Rc::new(Cell::new(0usize));
+        let mut attempts = Vec::new();
+        let (chosen, display) = bind_x11_loopback_with(
+            |addr| {
+                attempts.push(addr.port());
+                if addr.port() == 0 {
+                    held.set(held.get() + 1);
+                    Ok(Some(HeldPort {
+                        port: 5000,
+                        held: Rc::clone(&held),
+                    }))
+                } else {
+                    // All 16 low-port listeners must be released before fallback.
+                    assert_eq!(held.get(), 0);
+                    if addr.port() == 6010 {
+                        Err(io::Error::new(io::ErrorKind::AddrInUse, "in use"))
+                    } else {
+                        held.set(held.get() + 1);
+                        Ok(Some(HeldPort {
+                            port: addr.port(),
+                            held: Rc::clone(&held),
+                        }))
+                    }
+                }
+            },
+            |listener| Ok(listener.port),
+        )
+        .unwrap();
+        assert_eq!(attempts.iter().filter(|&&p| p == 0).count(), 16);
+        assert_eq!(&attempts[16..], &[6010, 6011]);
+        assert_eq!(chosen.port, 6011);
+        assert_eq!(display, 11);
+        drop(chosen);
+        assert_eq!(held.get(), 0);
+
+        // 3. Ok(None) (unsupported address family) breaks immediately without scanning 59k ports.
+        let mut calls = 0usize;
+        let error = bind_x11_loopback_with(
+            |_| {
+                calls += 1;
+                Ok::<Option<u16>, io::Error>(None)
+            },
+            |&port| Ok(port),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert_eq!(calls, 2); // 1 ephemeral attempt + 1 fallback attempt
     }
 }

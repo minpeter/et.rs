@@ -23,12 +23,13 @@ impl X11Authority {
     }
 
     pub(crate) fn create(
+        session_id: &str,
         display: &str,
         cookie: &[u8],
         uid: u32,
         gid: u32,
     ) -> Result<Self, &'static str> {
-        let directory = create_authority_dir()?;
+        let directory = create_authority_dir(session_id)?;
         let authority = Self { directory };
         let path = authority.path();
         let entry = encode_xauthority_entry(display, cookie);
@@ -48,7 +49,7 @@ impl X11Authority {
             });
         if let Err(error) = prepared {
             crate::diag::info(format!(
-                "could not prepare X11 authority file {}: {error}",
+                "id={session_id}: could not prepare X11 authority file {}: {error}",
                 path.display()
             ));
             return Err("Could not prepare the X11 authority file");
@@ -64,7 +65,7 @@ impl Drop for X11Authority {
     }
 }
 
-fn create_authority_dir() -> Result<PathBuf, &'static str> {
+fn create_authority_dir(session_id: &str) -> Result<PathBuf, &'static str> {
     let base = std::env::temp_dir();
     for _ in 0..16 {
         let (suffix, _) = et_core::keys::gen_id_passkey();
@@ -74,7 +75,7 @@ fn create_authority_dir() -> Result<PathBuf, &'static str> {
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => {
                 crate::diag::info(format!(
-                    "could not create X11 authority directory {}: {error}",
+                    "id={session_id}: could not create X11 authority directory {}: {error}",
                     candidate.display()
                 ));
                 break;
@@ -97,7 +98,7 @@ mod tests {
         let path: PathBuf;
         let dir: PathBuf;
         {
-            let auth = X11Authority::create("15", cookie, uid, gid).unwrap();
+            let auth = X11Authority::create("test-session", "15", cookie, uid, gid).unwrap();
             path = auth.path();
             dir = path.parent().unwrap().to_path_buf();
 

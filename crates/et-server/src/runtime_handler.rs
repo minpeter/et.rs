@@ -596,7 +596,7 @@ fn handle_new(
             }
         };
         let display = display_num.to_string();
-        match crate::x11_authority::X11Authority::create(&display, &cookie, owner.0, owner.1) {
+        match crate::x11_authority::X11Authority::create(id, &display, &cookie, owner.0, owner.1) {
             Ok(authority) => {
                 x11_environment.push((
                     "DISPLAY".to_owned(),

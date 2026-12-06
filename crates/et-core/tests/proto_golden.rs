@@ -149,13 +149,14 @@ fn flow_control_opt_in_modes_use_additive_proto_fields() {
         ..Default::default()
     };
 
-    // Field 6/7/8 of InitialPayload are supports_exit_status, no_shell, and
-    // disconnect_timeout_seconds. Flow control lives at field 9.
+    // Field 6/7/8/9 of InitialPayload are supports_exit_status, no_shell,
+    // disconnect_timeout_seconds, and x11 (#935). Flow control sits at et.rs-only
+    // field 1000 so it cannot collide with upstream's sequential numbers.
     // TermInit field 6 is hadreversetunnels and field 7 is the timeout, so
     // flow control lives at field 8.
     let fixtures = fixtures();
-    // InitialPayload field 9 Backpressure: tag (9<<3)|0 = 0x48, value 1.
-    assert_eq!(enc(&initial), [0x48, 0x01]);
+    // InitialPayload field 1000 Backpressure: tag (1000<<3)|0 = 0x1f40 -> [0xc0, 0x3e], value 1.
+    assert_eq!(enc(&initial), [0xc0, 0x3e, 0x01]);
     assert_eq!(
         enc(&initial),
         *fixtures
@@ -506,4 +507,56 @@ fn terminal_socket_connect_matches_upstream_and_stays_optional() {
         [et::TerminalPacketType::TerminalSocketConnect as u8],
         f.get("router_terminal_socket_connect").unwrap().as_slice()
     );
+}
+
+/// EternalTerminal #935: `X11ForwardRequest`, `InitialPayload.x11 = 9`, and
+/// `InitialResponse.x11_ready = 2`. `InitialPayload.flowcontrol` relocated to
+/// et.rs-only field 1000 so it never collides with field 9 (length-delimited).
+#[test]
+fn x11_forwarding_fields_match_upstream_and_coexist_with_flow_control() {
+    assert_eq!(et_core::PROTOCOL_VERSION, 6);
+    let f = fixtures();
+    let x11 = et::X11ForwardRequest {
+        destination: Some(format!("et-x11:{}", "a".repeat(32))),
+        cookie: Some(b"0123456789abcdef".to_vec()),
+        screen: Some(2),
+    };
+    let payload = et::InitialPayload {
+        x11: Some(x11.clone()),
+        ..Default::default()
+    };
+    let x11_bytes = f.get("proto_initialpayload_x11").unwrap();
+    assert_eq!(enc(&payload), *x11_bytes);
+    assert_eq!(
+        <et::InitialPayload as prost::Message>::decode(x11_bytes.as_slice()).unwrap(),
+        payload
+    );
+
+    let response = et::InitialResponse {
+        error: None,
+        x11_ready: Some(true),
+    };
+    let response_bytes = f.get("proto_initialresponse_x11_ready").unwrap();
+    assert_eq!(enc(&response), *response_bytes);
+    assert_eq!(
+        <et::InitialResponse as prost::Message>::decode(response_bytes.as_slice()).unwrap(),
+        response
+    );
+
+    // Combined et.rs payload: upstream field 9 (x11) + et.rs field 1000 (flowcontrol).
+    let combined = et::InitialPayload {
+        x11: Some(x11),
+        flowcontrol: Some(et::FlowControlMode::Backpressure as i32),
+        ..Default::default()
+    };
+    let combined_bytes = f.get("proto_initialpayload_etrs_flowcontrol_x11").unwrap();
+    assert_eq!(enc(&combined), *combined_bytes);
+    assert_eq!(
+        <et::InitialPayload as prost::Message>::decode(combined_bytes.as_slice()).unwrap(),
+        combined
+    );
+
+    // Legacy InitialResponse without x11_ready decodes with x11_ready = None.
+    let legacy_response = <et::InitialResponse as prost::Message>::decode(&[][..]).unwrap();
+    assert_eq!(legacy_response.x11_ready, None);
 }

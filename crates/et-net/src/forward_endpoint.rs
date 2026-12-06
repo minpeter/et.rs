@@ -569,6 +569,31 @@ fn distinct_tcp_addresses(
         .collect()
 }
 
+#[cfg(unix)]
+pub(crate) fn bind_x11_loopback() -> io::Result<(ForwardListener, u16)> {
+    let address = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
+    let Some(listener) = bind_tcp_single_family(address)? else {
+        return Err(io::Error::other(
+            "Could not allocate a loopback X11 display",
+        ));
+    };
+    let port = listener.local_addr()?.port();
+    if port < 6000 {
+        return Err(io::Error::other(
+            "Could not allocate a loopback X11 display",
+        ));
+    }
+    Ok((
+        ForwardListener {
+            inner: ListenerKind::Tcp(listener),
+            cleanup: None,
+            user_cleanup: None,
+            cleanup_dirs: Vec::new(),
+        },
+        port - 6000,
+    ))
+}
+
 /// Bind one TCP listener for exactly one address family, mirroring upstream
 /// `TcpSocketHandler::listen` (which sets `IPV6_V6ONLY` and binds each
 /// resolved address separately).

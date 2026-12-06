@@ -20,7 +20,7 @@ Recorded 2026-08-21 from GitHub (`gh` / REST). Ledger classified 2026-10-14.
 | Baseline / latest release tag | [`et-v7.1.1`](https://github.com/MisterTea/EternalTerminal/releases/tag/et-v7.1.1) (moved from `et-v7.1.0` on 2026-10-30, from `et-v7.0.0` on 2026-10-28) |
 | Baseline / release commit | [`a8318ca4598756ca3c5f4711cce12a65faeff57d`](https://github.com/MisterTea/EternalTerminal/commit/a8318ca4598756ca3c5f4711cce12a65faeff57d) |
 | Default branch | `master` |
-| Pin tip (last classified) | [`559a381`](https://github.com/MisterTea/EternalTerminal/commit/559a381ed27c518762f37eda23f4b43dee28d871) (merge of #941 macOS CoreFoundation link, after #935 reconnectable X11 forwarding [backlog], #929 OpenSSH time strings, #925 RPM packaging, and #939 CI retries, reviewed 2026-12-06) |
+| Pin tip (last classified) | [`559a381`](https://github.com/MisterTea/EternalTerminal/commit/559a381ed27c518762f37eda23f4b43dee28d871) (merge of #941 macOS CoreFoundation link, after #935 reconnectable X11 forwarding, #929 OpenSSH time strings, #925 RPM packaging, and #939 CI retries, reviewed 2026-12-06) |
 | et.rs wire version | **protocol v6** (`PROTOCOL_VERSION = 6` in `crates/et-core/src/lib.rs`, README) |
 | ET wire version at this pin | still **protocol v6** (`PROTOCOL_VERSION = 6` in `src/base/Headers.hpp` on both `et-v7.1.1` and `master`) |
 
@@ -1698,7 +1698,7 @@ port PR.
 | [`6f9037b`](https://github.com/MisterTea/EternalTerminal/commit/6f9037b298c1fbc75e8cd0e4420e7566e4370208) | 2026-11-18 | ci | skip | #925 build release RPM with `UTEMPTER_DLOPEN` and smoke-test |
 | [`431fd7f`](https://github.com/MisterTea/EternalTerminal/commit/431fd7f1ad53b4f3a872db16e001276162222cd9) | 2026-11-18 | ci | skip | #925 retry install in RPM smoke test |
 | [`e9c07c7`](https://github.com/MisterTea/EternalTerminal/commit/e9c07c71456c651799fc7318768e40e58387078a) | 2026-12-02 | ci | skip | #941 CMake explicit macOS CoreFoundation framework link |
-| [`88e46e4`](https://github.com/MisterTea/EternalTerminal/commit/88e46e42145e05b51fb7e62180a350c69511baa6) | 2026-12-03 | protocol | **backlog** | #935 reconnectable X11 forwarding (`InitialPayload.x11 = 9`, `InitialResponse.x11_ready = 2`); see below |
+| [`88e46e4`](https://github.com/MisterTea/EternalTerminal/commit/88e46e42145e05b51fb7e62180a350c69511baa6) | 2026-12-03 | protocol | **ported** | #935 reconnectable X11 forwarding (`InitialPayload.x11 = 9`, `InitialResponse.x11_ready = 2`; `flowcontrol` moved to `InitialPayload` field `1000`); see below |
 | [`dadf54d`](https://github.com/MisterTea/EternalTerminal/commit/dadf54dc4f13e3a1a094f4b3715bae2bdcf63f38) | 2026-12-03 | ci | skip | Merge #925 |
 | [`559a381`](https://github.com/MisterTea/EternalTerminal/commit/559a381ed27c518762f37eda23f4b43dee28d871) | 2026-12-04 | ci | skip | Merge #941 |
 
@@ -1719,28 +1719,27 @@ port PR.
   `libutempter`), upstream RPM/Windows `et1.cmd` packaging, and GitHub Actions
   retry/matrix CI only.
 
-### #935: reconnectable X11 forwarding (backlog)
+### #935: reconnectable X11 forwarding (ported)
 
 [`88e46e4`](https://github.com/MisterTea/EternalTerminal/commit/88e46e42145e05b51fb7e62180a350c69511baa6)
-adds reconnectable X11 forwarding (`-X`, `-Y`, `-x`, `ForwardX11`,
-`ForwardX11Trusted`, `ForwardX11Timeout`, client `xauth` + synthetic
-`MIT-MAGIC-COOKIE-1` rewriting, server `X11Authority` + `DISPLAY`/`XAUTHORITY`)
+adds reconnectable X11 forwarding (`-X`, `-Y`, `-x`, client `DISPLAY` parsing
+and `xauth` cookie preparation with 20-minute untrusted admission window,
+synthetic `MIT-MAGIC-COOKIE-1` rewriting on client destination sockets, Unix
+server loopback X11 listener + `FamilyWild` `X11Authority` + `DISPLAY`/`XAUTHORITY`)
 and extends `proto/ETerminal.proto` while keeping `PROTOCOL_VERSION = 6`:
 
 - `X11ForwardRequest` (`destination = 1`, `cookie = 2`, `screen = 3`)
 - `InitialPayload.x11 = 9`
 - `InitialResponse.x11_ready = 2`
 
-**Wire-tag collision to resolve in the port PR:** et.rs currently assigns
-`InitialPayload` field `9` to `optional FlowControlMode flowcontrol = 9`
-(varint), which collides with upstream's length-delimited
-`optional X11ForwardRequest x11 = 9`. The dedicated port PR must move
-`InitialPayload.flowcontrol` off field `9` (ideally to a high et.rs-only tag,
-matching `TerminalUserInfo.upstream_router_stream = 1000`), follow the full
-[port procedure](upstream-factory.md#port-procedure) including
-`scripts/check-cpp-wire-vectors.sh` and Linux live QA cross-version rows, and
-implement reconnectable X11 forwarding.
+**Wire-tag collision resolved:** et.rs previously assigned `InitialPayload`
+field `9` to `optional FlowControlMode flowcontrol = 9` (varint), which
+collided with upstream's length-delimited `optional X11ForwardRequest x11 = 9`.
+`InitialPayload.flowcontrol` is now relocated to et.rs-only field `1000`
+(matching `TerminalUserInfo.upstream_router_stream = 1000`), while
+`TermInit.flowcontrol = 8` stays unchanged (no upstream collision). Golden wire
+vectors in `fixtures/wire.json`, `crates/et-core/tests/proto_golden.rs`, and
+`scripts/wire-vectors/vectors.cc` pin `InitialPayload.x11`,
+`InitialResponse.x11_ready`, and `InitialPayload.flowcontrol = 1000`.
 
-No `.tegami` entry: this classification PR changes no user-visible behavior.
-
-One upstream commit through `559a381` remains in `backlog`: `88e46e4` (`#935`, `protocol`).
+No upstream commits through `559a381` remain in `backlog`.

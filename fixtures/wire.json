@@ -39,7 +39,7 @@
   "proto_connectauth_proof": "0a02abcd",
   "proto_sequenceheader_reset": "080010011a021122",
   "proto_initialpayload_disconnect_timeout": "401e",
-  "proto_initialpayload_flowcontrol_backpressure": "4801",
+  "proto_initialpayload_flowcontrol_backpressure": "c03e01",
   "proto_terminit_resume_timeout": "3001381e",
   "proto_terminit_flowcontrol_discard": "4002",
   "proto_terminaluserinfo_resume": "30013801401e",
@@ -47,5 +47,8 @@
   "proto_terminaluserinfo_socket_connect": "0a106161616161616161616161616161616112204142434445464748494a4b4c4d4e4f505152535455565758595a61626364656618e80720e8074801",
   "proto_terminaluserinfo_supports_socket_connect": "4801",
   "proto_terminaluserinfo_etrs_socket_connect": "0a106161616161616161616161616161616112204142434445464748494a4b4c4d4e4f505152535455565758595a61626364656618e80720e80728faffffffffffffffff014801c03e01",
-  "router_terminal_socket_connect": "0d"
+  "router_terminal_socket_connect": "0d",
+  "proto_initialpayload_x11": "4a3d0a2765742d7831313a61616161616161616161616161616161616161616161616161616161616161611210303132333435363738396162636465661802",
+  "proto_initialresponse_x11_ready": "1001",
+  "proto_initialpayload_etrs_flowcontrol_x11": "4a3d0a2765742d7831313a61616161616161616161616161616161616161616161616161616161616161611210303132333435363738396162636465661802c03e01"
 }

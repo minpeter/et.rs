@@ -55,7 +55,25 @@ pub struct ClientArgs {
     #[arg(short = 'i')]
     pub identity_files: Vec<String>,
 
-    #[arg(short = 'x')]
+    #[arg(
+        short = 'X',
+        help = "Enable untrusted X11 forwarding",
+        overrides_with_all = ["trust_x11", "disable_x11"]
+    )]
+    pub forward_x11: bool,
+
+    #[arg(
+        short = 'Y',
+        help = "Enable trusted X11 forwarding",
+        overrides_with_all = ["forward_x11", "disable_x11"]
+    )]
+    pub trust_x11: bool,
+
+    #[arg(
+        short = 'x',
+        help = "Disable X11 forwarding",
+        overrides_with_all = ["forward_x11", "trust_x11"]
+    )]
     pub disable_x11: bool,
 
     #[arg(short = 'f')]
@@ -565,6 +583,7 @@ impl ClientArgs {
         if let Some(command) = &mut parsed.control_command {
             command.make_ascii_lowercase();
         }
+        parsed.forward_x11 |= parsed.trust_x11;
         parsed.no_pty &= !parsed.no_remote_command;
         if parsed.no_pty && parsed.stdio_forward.is_some() {
             return Err(clap::Error::raw(
@@ -1324,5 +1343,33 @@ mod tests {
             "host",
         ])
         .is_err());
+    }
+
+    #[test]
+    fn last_x11_option_selects_forwarding_mode() {
+        let untrusted = ClientArgs::try_parse_from(["et", "-YxX", "host"]).unwrap();
+        assert!(untrusted.forward_x11);
+        assert!(!untrusted.trust_x11);
+        assert!(!untrusted.disable_x11);
+
+        let trusted = ClientArgs::try_parse_from(["et", "-XY", "host"]).unwrap();
+        assert!(trusted.forward_x11);
+        assert!(trusted.trust_x11);
+        assert!(!trusted.disable_x11);
+
+        let disabled = ClientArgs::try_parse_from(["et", "-Yx", "host"]).unwrap();
+        assert!(!disabled.forward_x11);
+        assert!(!disabled.trust_x11);
+        assert!(disabled.disable_x11);
+
+        let separate = ClientArgs::try_parse_from(["et", "-X", "-Y", "host"]).unwrap();
+        assert!(separate.forward_x11);
+        assert!(separate.trust_x11);
+        assert!(!separate.disable_x11);
+
+        let default_mode = ClientArgs::try_parse_from(["et", "host"]).unwrap();
+        assert!(!default_mode.forward_x11);
+        assert!(!default_mode.trust_x11);
+        assert!(!default_mode.disable_x11);
     }
 }

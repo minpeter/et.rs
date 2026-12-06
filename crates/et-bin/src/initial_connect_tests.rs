@@ -35,7 +35,50 @@ fn short_outer_budget_is_rejected_before_connection_admission() {
 
 #[test]
 fn initial_response_without_error_is_accepted() {
-    assert!(accept_initial_response(InitialResponse { error: None }).is_ok());
+    assert!(accept_initial_response(
+        InitialResponse {
+            error: None,
+            x11_ready: None,
+        },
+        false
+    )
+    .is_ok());
+    assert!(accept_initial_response(
+        InitialResponse {
+            error: None,
+            x11_ready: Some(true),
+        },
+        true
+    )
+    .is_ok());
+}
+
+#[test]
+fn x11_request_rejects_server_without_x11_ready() {
+    let error = accept_initial_response(
+        InitialResponse {
+            error: None,
+            x11_ready: None,
+        },
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "The remote etserver does not support X11 forwarding"
+    );
+    let error = accept_initial_response(
+        InitialResponse {
+            error: None,
+            x11_ready: Some(false),
+        },
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "The remote etserver does not support X11 forwarding"
+    );
 }
 
 #[test]
@@ -46,9 +89,13 @@ fn every_non_timeout_initial_response_error_is_fatal() {
         "anything else",
     ] {
         assert!(matches!(
-            accept_initial_response(InitialResponse {
-                error: Some(message.to_owned()),
-            }),
+            accept_initial_response(
+                InitialResponse {
+                    error: Some(message.to_owned()),
+                    x11_ready: None,
+                },
+                false
+            ),
             Err(ClientError::InitialResponseRejected(error)) if error == message
         ));
     }
@@ -58,9 +105,13 @@ fn every_non_timeout_initial_response_error_is_fatal() {
 fn forwarding_timeout_uses_bootstrap_timeout_classification() {
     let message = et_net::forward::encode_forward_timeout("deadline elapsed");
     assert!(matches!(
-        accept_initial_response(InitialResponse {
-            error: Some(message),
-        }),
+        accept_initial_response(
+            InitialResponse {
+                error: Some(message),
+                x11_ready: None,
+            },
+            false
+        ),
         Err(ClientError::BootstrapTimeout("setting up forwarding"))
     ));
 }

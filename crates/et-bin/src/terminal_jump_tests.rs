@@ -20,6 +20,7 @@ fn malformed_downstream_initial_response_fails_closed() {
         destination_error(
             &InitialResponse {
                 error: Some("ordinary fatal".to_owned()),
+                x11_ready: None,
             }
             .encode_to_vec()
         ),
@@ -39,7 +40,11 @@ fn jump_terminal_under_upstream_router_relays_without_handing_back_the_response(
         connection
             .write_packet(
                 EtPacketType::InitialResponse as u8,
-                &InitialResponse { error: None }.encode_to_vec(),
+                &InitialResponse {
+                    error: None,
+                    x11_ready: None,
+                }
+                .encode_to_vec(),
             )
             .unwrap();
         connection.write_packet(71, b"destination output").unwrap();
@@ -87,6 +92,7 @@ fn jump_terminal_under_upstream_router_exits_on_destination_error() {
                 EtPacketType::InitialResponse as u8,
                 &InitialResponse {
                     error: Some("no terminal".to_owned()),
+                    x11_ready: None,
                 }
                 .encode_to_vec(),
             )
@@ -224,7 +230,11 @@ fn assert_destination_clamped(flow_control: Option<i32>) {
         connection
             .write_packet(
                 EtPacketType::InitialResponse as u8,
-                &InitialResponse { error: None }.encode_to_vec(),
+                &InitialResponse {
+                    error: None,
+                    x11_ready: None,
+                }
+                .encode_to_vec(),
             )
             .unwrap();
     });
@@ -570,7 +580,11 @@ fn jumphost_run_bounds_router_sender_before_destination_output() {
         connection
             .write_packet(
                 EtPacketType::InitialResponse as u8,
-                &InitialResponse { error: None }.encode_to_vec(),
+                &InitialResponse {
+                    error: None,
+                    x11_ready: None,
+                }
+                .encode_to_vec(),
             )
             .unwrap();
     });

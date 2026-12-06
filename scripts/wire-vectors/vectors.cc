@@ -32,8 +32,9 @@ static std::string unhex(const std::string& h) {
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAILED: %s (line %d)\n", #x, __LINE__); return 1; } } while (0)
 
 int main(int argc, char** argv) {
-  CHECK(argc == 2);  // argv[1]: wire.json proto_terminaluserinfo_etrs_socket_connect
+  CHECK(argc == 3);  // argv[1]: etrs TerminalUserInfo, argv[2]: etrs InitialPayload with flowcontrol+x11
   CHECK(is_hex(argv[1]));
+  CHECK(is_hex(argv[2]));
   // #936: ConnectRequest.clientSoftware = 5, ConnectResponse.serverSoftware = 7.
   et::ConnectRequest r; r.set_clientid("client-1"); r.set_version(6); r.set_supportschallenge(true); r.set_clientsoftware("et/7.1.1");
   std::string req; r.SerializeToString(&req);
@@ -66,11 +67,32 @@ int main(int argc, char** argv) {
   et::TerminalUserInfo legacytui; CHECK(legacytui.ParseFromString(pb)); CHECK(!legacytui.has_supports_socket_connect());
   std::string type(1, char(et::TERMINAL_SOCKET_CONNECT));
 
+  // #935: X11ForwardRequest, InitialPayload.x11 = 9, InitialResponse.x11_ready = 2.
+  et::InitialPayload x11p;
+  auto* x11 = x11p.mutable_x11();
+  x11->set_destination(std::string("et-x11:") + std::string(32, 'a'));
+  x11->set_cookie("0123456789abcdef");
+  x11->set_screen(2);
+  std::string x11bytes; x11p.SerializeToString(&x11bytes);
+  etold::InitialPayload oldx11; CHECK(oldx11.ParseFromString(x11bytes));
+  et::InitialResponse x11r; x11r.set_x11_ready(true);
+  std::string x11rbytes; x11r.SerializeToString(&x11rbytes);
+  etold::InitialResponse oldx11r; CHECK(oldx11r.ParseFromString(x11rbytes));
+  std::string etrs_x11 = unhex(argv[2]);
+  et::InitialPayload fromrs_x11; CHECK(fromrs_x11.ParseFromString(etrs_x11));
+  CHECK(fromrs_x11.has_x11());
+  CHECK(fromrs_x11.x11().destination() == std::string("et-x11:") + std::string(32, 'a'));
+  CHECK(fromrs_x11.x11().cookie() == "0123456789abcdef");
+  CHECK(fromrs_x11.x11().screen() == 2);
+  etold::InitialPayload oldrs_x11; CHECK(oldrs_x11.ParseFromString(etrs_x11));
+
   printf("proto_connectrequest_clientsoftware %s\n", hex(req).c_str());
   printf("proto_connectresponse_challenge_serversoftware %s\n", hex(chal).c_str());
   printf("proto_connectresponse_newclient_serversoftware %s\n", hex(nc).c_str());
   printf("proto_terminaluserinfo_socket_connect %s\n", hex(reg).c_str());
   printf("proto_terminaluserinfo_supports_socket_connect %s\n", hex(cap).c_str());
   printf("router_terminal_socket_connect %s\n", hex(type).c_str());
+  printf("proto_initialpayload_x11 %s\n", hex(x11bytes).c_str());
+  printf("proto_initialresponse_x11_ready %s\n", hex(x11rbytes).c_str());
   return 0;
 }

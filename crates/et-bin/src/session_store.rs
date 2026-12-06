@@ -146,6 +146,11 @@ pub fn attach(
     resolver: &dyn EndpointResolver,
     deadline: Deadline,
 ) -> Result<i32, ClientError> {
+    if args.forward_x11 {
+        return Err(ClientError::Terminal(
+            "X11 forwarding requires a new ET session".to_owned(),
+        ));
+    }
     let saved = load(name).map_err(ClientError::Terminal)?;
     let id = saved.id.clone();
     match attach_saved(saved, args, resolver, deadline) {
@@ -177,6 +182,11 @@ pub fn attach_saved(
     resolver: &dyn EndpointResolver,
     deadline: Deadline,
 ) -> Result<i32, ClientError> {
+    if args.forward_x11 {
+        return Err(ClientError::Terminal(
+            "X11 forwarding requires a new ET session".to_owned(),
+        ));
+    }
     #[cfg(unix)]
     let local_session = crate::local_session::prepare(args)?;
     let reconnect_timeout = {

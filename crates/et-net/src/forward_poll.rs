@@ -34,6 +34,7 @@ use rustix::event::{poll, PollFd, PollFlags};
 use crate::forward_endpoint::{ForwardListener, ForwardStream};
 use crate::forward_io::{cancellation_requested, shutdown_write, BoundSource, FlowWindow};
 use crate::ssh_agent_session_bind::AgentSessionBindReplies;
+use crate::x11_forward::X11Setup;
 
 use super::state::{CREDIT_RETURN_THRESHOLD, PACKET_CREDIT_RETURN_THRESHOLD};
 use super::{Command, CommandReceiver, ForwardError, PendingAccept, Role, Worker, MAX_DATA_PACKET};
@@ -126,6 +127,7 @@ pub(crate) struct SocketIo {
     write_closed: bool,
     pub(crate) half_close_on_eof: bool,
     bind_replies: Option<AgentSessionBindReplies>,
+    x11_setup: Option<X11Setup>,
     /// Peer's advertised windows, `-1` for a legacy (unwindowed) peer.
     window_bytes: i64,
     window_packets: i64,
@@ -162,6 +164,7 @@ impl SocketIo {
         stream: ForwardStream,
         peer_window: Option<FlowWindow>,
         bind_replies: Option<AgentSessionBindReplies>,
+        x11_setup: Option<X11Setup>,
     ) -> io::Result<Self> {
         stream.set_nonblocking(true)?;
         if let ForwardStream::Tcp(tcp) = &stream {
@@ -182,6 +185,7 @@ impl SocketIo {
             write_closed: false,
             half_close_on_eof: false,
             bind_replies,
+            x11_setup,
             window_bytes: peer_window.map_or(-1, |window| window.bytes),
             window_packets: peer_window.map_or(-1, |window| window.packets),
             in_flight_bytes: 0,
@@ -454,9 +458,17 @@ impl Worker {
         stream: ForwardStream,
         peer_window: Option<FlowWindow>,
         bind_replies: Option<AgentSessionBindReplies>,
+        x11_setup: Option<X11Setup>,
     ) -> Result<(), ForwardError> {
-        let socket = SocketIo::new(role, socket_id, stream, peer_window, bind_replies)
-            .map_err(ForwardError::Io)?;
+        let socket = SocketIo::new(
+            role,
+            socket_id,
+            stream,
+            peer_window,
+            bind_replies,
+            x11_setup,
+        )
+        .map_err(ForwardError::Io)?;
         self.map_mut(role).insert(socket_id, socket);
         Ok(())
     }
@@ -521,7 +533,7 @@ impl Worker {
         &mut self,
         role: Role,
         socket_id: i32,
-        buffer: Vec<u8>,
+        mut buffer: Vec<u8>,
     ) -> Result<(), ForwardError> {
         let map = match role {
             Role::Source => &mut self.sources,
@@ -532,6 +544,19 @@ impl Worker {
         };
         if socket.write_closed() {
             return Ok(());
+        }
+        if let Some(setup) = socket.x11_setup.as_mut() {
+            match setup.rewrite(&buffer) {
+                Ok(None) => return Ok(()),
+                Ok(Some(rewritten)) => {
+                    socket.x11_setup = None;
+                    buffer = rewritten;
+                }
+                Err(_) => {
+                    self.remove(role, socket_id);
+                    return self.send_data(role, socket_id, Vec::new(), true, None);
+                }
+            }
         }
         if let Err(buffer) = socket.queue_write(buffer) {
             self.held.push_back((role, socket_id, buffer));
@@ -560,6 +585,22 @@ impl Worker {
         if len > MAX_DATA_PACKET {
             self.remove(role, socket_id);
             return Ok(());
+        }
+        if let Some(setup) = socket.x11_setup.as_mut() {
+            match setup.rewrite(&data[start..start + len]) {
+                Ok(None) => return Ok(()),
+                Ok(Some(rewritten)) => {
+                    socket.x11_setup = None;
+                    if let Err(buffer) = socket.queue_write(rewritten) {
+                        self.held.push_back((role, socket_id, buffer));
+                    }
+                    return Ok(());
+                }
+                Err(_) => {
+                    self.remove(role, socket_id);
+                    return self.send_data(role, socket_id, Vec::new(), true, None);
+                }
+            }
         }
         if let Err(data) = socket.queue_write_span(data, start, len) {
             let buffer = data[start..start + len].to_vec();
@@ -1813,6 +1854,18 @@ impl Engine {
         })
     }
 
+    pub(crate) fn set_x11_forward(
+        &mut self,
+        forward: Option<crate::x11_forward::X11Forward>,
+    ) -> Result<(), ForwardError> {
+        self.guard(|engine| {
+            engine.drain_commands(false)?;
+            engine
+                .worker
+                .handle_command(Command::SetX11Forward(forward))
+        })
+    }
+
     /// Whether the session should call `pop_outbound`: packets are queued
     /// or a failure waits to be reported.
     pub(crate) fn has_outbound(&self) -> bool {
@@ -1890,7 +1943,15 @@ mod tests {
         let (stream, peer) = UnixStream::pair().unwrap();
         peer.set_read_timeout(Some(EVENT_TIMEOUT)).unwrap();
         (
-            SocketIo::new(Role::Source, 1, ForwardStream::Unix(stream), window, None).unwrap(),
+            SocketIo::new(
+                Role::Source,
+                1,
+                ForwardStream::Unix(stream),
+                window,
+                None,
+                None,
+            )
+            .unwrap(),
             peer,
             Box::new([0u8; crate::forward_io::READ_CHUNK]),
         )

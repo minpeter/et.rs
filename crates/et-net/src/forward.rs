@@ -1071,34 +1071,45 @@ impl Forwarder {
                     if buffer.len() <= crate::forward_worker::MAX_DATA_PACKET {
                         let routes = self.routes.read().unwrap();
                         if let Some(route) = routes.get(&(role, socket_id)) {
-                            if !buffer.is_empty() {
-                                if let Some(writer) = &route.writer {
-                                    let byte_count = buffer.len();
-                                    route.pending_bytes.fetch_add(byte_count, Ordering::AcqRel);
-                                    match writer.try_send(buffer) {
-                                        Ok(()) => {
-                                            if let Some(delivered) =
-                                                crate::forward_worker::state::decode_window(
-                                                    data.window,
-                                                )
-                                            {
-                                                crate::forward_worker::state::apply_delivery_route(
-                                                    route, delivered,
-                                                );
+                            if !route.x11_pending.load(Ordering::Acquire) {
+                                if !buffer.is_empty() {
+                                    if let Some(writer) = &route.writer {
+                                        let byte_count = buffer.len();
+                                        route.pending_bytes.fetch_add(byte_count, Ordering::AcqRel);
+                                        match writer.try_send(buffer) {
+                                            Ok(()) => {
+                                                if let Some(delivered) =
+                                                    crate::forward_worker::state::decode_window(
+                                                        data.window,
+                                                    )
+                                                {
+                                                    crate::forward_worker::state::apply_delivery_route(
+                                                        route, delivered,
+                                                    );
+                                                }
+                                                return Ok(None);
                                             }
-                                            return Ok(None);
+                                            Err(channel::TrySendError::Full(_)) => {
+                                                route
+                                                    .pending_bytes
+                                                    .fetch_sub(byte_count, Ordering::AcqRel);
+                                            }
+                                            Err(channel::TrySendError::Disconnected(_)) => {
+                                                route
+                                                    .pending_bytes
+                                                    .fetch_sub(byte_count, Ordering::AcqRel);
+                                                return Err(ForwardError::Unavailable);
+                                            }
                                         }
-                                        Err(channel::TrySendError::Full(_)) => {
-                                            route
-                                                .pending_bytes
-                                                .fetch_sub(byte_count, Ordering::AcqRel);
+                                    } else {
+                                        if let Some(delivered) =
+                                            crate::forward_worker::state::decode_window(data.window)
+                                        {
+                                            crate::forward_worker::state::apply_delivery_route(
+                                                route, delivered,
+                                            );
                                         }
-                                        Err(channel::TrySendError::Disconnected(_)) => {
-                                            route
-                                                .pending_bytes
-                                                .fetch_sub(byte_count, Ordering::AcqRel);
-                                            return Err(ForwardError::Unavailable);
-                                        }
+                                        return Ok(None);
                                     }
                                 } else {
                                     if let Some(delivered) =
@@ -1110,15 +1121,6 @@ impl Forwarder {
                                     }
                                     return Ok(None);
                                 }
-                            } else {
-                                if let Some(delivered) =
-                                    crate::forward_worker::state::decode_window(data.window)
-                                {
-                                    crate::forward_worker::state::apply_delivery_route(
-                                        route, delivered,
-                                    );
-                                }
-                                return Ok(None);
                             }
                         }
                     }
@@ -1342,6 +1344,57 @@ impl Forwarder {
         self.commands
             .send(Command::SetUnixConnector(connector))
             .map_err(|_| ForwardError::Unavailable)
+    }
+
+    /// Configure client-side X11 forwarding routing and setup cookie rewriting
+    /// (EternalTerminal #935).
+    pub fn set_x11_forward(
+        &self,
+        forward: Option<crate::x11_forward::X11Forward>,
+    ) -> Result<(), ForwardError> {
+        #[cfg(unix)]
+        if self.engine_active.load(Ordering::Acquire) {
+            return self
+                .with_engine(|engine| engine.set_x11_forward(forward))
+                .unwrap_or(Err(ForwardError::Unavailable));
+        }
+        self.commands
+            .send(Command::SetX11Forward(forward))
+            .map_err(|_| ForwardError::Unavailable)
+    }
+
+    /// Bind a session-scoped loopback X11 listener (`127.0.0.1:0`, port >= 6000)
+    /// targeting `destination` and return its X11 display number (`port - 6000`).
+    /// Mirrors upstream `PortForwardHandler::createX11Source`.
+    #[cfg(unix)]
+    pub fn create_x11_source(&mut self, destination: String) -> Result<u16, ForwardError> {
+        if !self.forwarding_alive() || self.shutdown.load(Ordering::Acquire) {
+            return Err(ForwardError::Unavailable);
+        }
+        let (listener, display) =
+            crate::forward_endpoint::bind_x11_loopback().map_err(ForwardError::Io)?;
+        let source = BoundSource {
+            listener: Some(listener),
+            destination: et_core::proto::SocketEndpoint {
+                name: Some(destination),
+                port: None,
+            },
+            socks: false,
+            stdio: false,
+            request: None,
+        };
+        self.listeners.push(ListenerEntry::new(source));
+        if !self.engine_active.load(Ordering::Acquire) {
+            self.commands.force_wake();
+        }
+        Ok(display)
+    }
+
+    #[cfg(windows)]
+    pub fn create_x11_source(&mut self, _destination: String) -> Result<u16, ForwardError> {
+        Err(ForwardError::Protocol(
+            "X11 forwarding is unavailable on Windows servers",
+        ))
     }
 
     /// Report whether the session's transport to the peer is live. While it

@@ -152,7 +152,7 @@ long options to preserve an existing script's ET-specific behavior:
 | `-l /path/to/logs` | `--logdir /path/to/logs` | SSH username |
 | `-e` | `--noexit` | Accept an SSH escape character argument (no local escape handling) |
 | `-f` | `--forward-ssh-agent` | Background the client |
-| `-x` | `--kill-other-sessions` | Accepted as the SSH no-X11 option |
+| `-x` | `--kill-other-sessions` | Disable X11 forwarding (overrides earlier `-X` / `-Y`) |
 | `-v 2` | `--verbose 2` | Repeated SSH verbosity (`-vv`) |
 | `-N` | `--no-terminal` | No remote shell, for forwarding-only sessions |
 | `-V` | `--version` | OpenSSH-compatible version query |
@@ -216,6 +216,22 @@ configuration injection; ET applies the command to the session, not bootstrap.
   servers keep working. An et.rs `etserver` and `etterminal` accept what an ET C++
   client sends, like upstream: messages up to 128 MiB, any number of variables of
   any length, and any name `setenv` accepts.
+
+### X11 forwarding (Unix)
+
+Start a new session with `et -X host` for untrusted X11 forwarding or
+`et -Y host` for trusted X11 forwarding. `-x` disables forwarding (the last of
+`-X`, `-Y`, `-x` wins). Both the client and `etserver` need X11 forwarding
+support. Run ET from an X11 session with `DISPLAY` set and `xauth` installed on
+the client. Untrusted forwarding requires the X SECURITY extension and accepts
+new X11 connections for 20 minutes. Trusted forwarding grants remote X11
+applications full access to your local display.
+
+X11 connections use ET's transport and survive a transient network disconnect
+while the client and server processes remain running. Start a fresh ET session
+after restarting either process. ET jumphosts, `-N`, `-W`, attachments to
+existing mux/saved sessions, and Windows clients/servers do not support X11
+forwarding.
 
 ### Local multiplexing and control (Unix)
 
@@ -299,6 +315,8 @@ server. OpenSSH on Windows must be reachable.
 - Forward, reverse, Unix-socket, port-range, environment-variable named-pipe, and ssh-style
   (`bind_address:port:host:hostport`, bracketed IPv6) tunnels.
 - SSH-agent forwarding via a server-created socket exported as `SSH_AUTH_SOCK`.
+- Reconnectable X11 forwarding on Unix (`-X` untrusted, `-Y` trusted, `-x` disable) with synthetic
+  `MIT-MAGIC-COOKIE-1` cookie rewriting and per-session server `XAUTHORITY` / `DISPLAY`.
 - Remote PTYs export their actual path as `SSH_TTY`; server disconnect defaults
   are configurable in minutes with `--disconnect-timeout` or INI
   `[Networking] disconnect_timeout` (`0` disables the global default).

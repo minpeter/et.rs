@@ -199,6 +199,7 @@ pub fn default_payload() -> InitialPayload {
         supports_exit_status: None,
         no_shell: None,
         disconnect_timeout_seconds: None,
+        x11: None,
     }
 }
 

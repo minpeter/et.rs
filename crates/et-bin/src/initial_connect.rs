@@ -175,7 +175,7 @@ fn connect_once(
     }
     let response =
         InitialResponse::decode(packet.payload()).map_err(ClientError::MalformedInitialResponse)?;
-    accept_initial_response(response)?;
+    accept_initial_response(response, initial_payload.x11.is_some())?;
     connection
         .set_io_timeout(None)
         .map_err(ClientError::Transport)?;
@@ -289,9 +289,16 @@ fn transport_error(
     }
 }
 
-fn accept_initial_response(response: InitialResponse) -> Result<(), ClientError> {
+fn accept_initial_response(
+    response: InitialResponse,
+    require_x11: bool,
+) -> Result<(), ClientError> {
     if let Some(message) = response.error {
         Err(classify_initial_response_error(message))
+    } else if require_x11 && !response.x11_ready.unwrap_or(false) {
+        Err(ClientError::Terminal(
+            "The remote etserver does not support X11 forwarding".to_owned(),
+        ))
     } else {
         Ok(())
     }

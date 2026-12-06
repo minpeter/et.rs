@@ -110,6 +110,9 @@ pub fn try_run(args: &ClientArgs) -> io::Result<Option<i32>> {
 }
 
 fn run(args: &ClientArgs, mut socket: std::os::unix::net::UnixStream) -> io::Result<i32> {
+    if args.forward_x11 {
+        return Err(ipc::invalid("X11 forwarding requires a new ET session"));
+    }
     if !args.reverse_tunnel.is_empty() || !args.dynamic.is_empty() || args.stdio_forward.is_some() {
         return Err(ipc::invalid(
             "mux remote/dynamic/stdio forwarding is unsupported",

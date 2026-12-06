@@ -27,6 +27,8 @@ mod socket_path;
 #[cfg(windows)]
 mod socket_path_windows;
 mod terminal_bridge;
+#[cfg(unix)]
+mod x11_authority;
 
 pub use registry::{Registration, RegistrationError, Registry};
 pub use router::{

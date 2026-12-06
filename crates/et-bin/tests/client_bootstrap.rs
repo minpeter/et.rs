@@ -423,6 +423,7 @@ fn initial_payload_server_with_error(
                 EtPacketType::InitialResponse as u8,
                 &InitialResponse {
                     error: error.map(str::to_owned),
+                    x11_ready: None,
                 }
                 .encode_to_vec(),
             )
@@ -1740,7 +1741,11 @@ fn bare_windows_login_shell_is_detected_before_bootstrap() {
         connection
             .write_packet(
                 EtPacketType::InitialResponse as u8,
-                &InitialResponse { error: None }.encode_to_vec(),
+                &InitialResponse {
+                    error: None,
+                    x11_ready: None,
+                }
+                .encode_to_vec(),
             )
             .unwrap();
     });
@@ -1786,7 +1791,11 @@ fn explicit_posix_shell_skips_probe_and_uses_exact_posix_bootstrap() {
         connection
             .write_packet(
                 EtPacketType::InitialResponse as u8,
-                &InitialResponse { error: None }.encode_to_vec(),
+                &InitialResponse {
+                    error: None,
+                    x11_ready: None,
+                }
+                .encode_to_vec(),
             )
             .unwrap();
     });
@@ -2102,7 +2111,11 @@ fn jumphost_starts_a_jump_terminal_and_connects_to_the_jumphost() {
         connection
             .write_packet(
                 EtPacketType::InitialResponse as u8,
-                &InitialResponse { error: None }.encode_to_vec(),
+                &InitialResponse {
+                    error: None,
+                    x11_ready: None,
+                }
+                .encode_to_vec(),
             )
             .unwrap();
     });
@@ -2232,7 +2245,11 @@ fn destination_ssh_options_stay_off_jumphost_and_ssh_config_reaches_both() {
         connection
             .write_packet(
                 EtPacketType::InitialResponse as u8,
-                &InitialResponse { error: None }.encode_to_vec(),
+                &InitialResponse {
+                    error: None,
+                    x11_ready: None,
+                }
+                .encode_to_vec(),
             )
             .unwrap();
     });
@@ -2318,7 +2335,11 @@ fn no_ssh_config_disables_config_on_destination_and_jumphost() {
         connection
             .write_packet(
                 EtPacketType::InitialResponse as u8,
-                &InitialResponse { error: None }.encode_to_vec(),
+                &InitialResponse {
+                    error: None,
+                    x11_ready: None,
+                }
+                .encode_to_vec(),
             )
             .unwrap();
     });

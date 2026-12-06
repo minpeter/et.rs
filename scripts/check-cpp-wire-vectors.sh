@@ -34,6 +34,7 @@ fetch "$NEW_REF" new ""
 fetch "$OLD_REF" old old
 grep -q 'supports_socket_connect = 9' "$W/new/ETerminal.proto" || { echo "upstream $NEW_REF lacks #934 fields" >&2; exit 1; }
 grep -q 'serverSoftware = 7' "$W/new/ET.proto" || { echo "upstream $NEW_REF lacks #936 fields" >&2; exit 1; }
+grep -q 'X11ForwardRequest x11 = 9' "$W/new/ETerminal.proto" || { echo "upstream $NEW_REF lacks #935 fields" >&2; exit 1; }
 
 cp "$REPO/scripts/wire-vectors/vectors.cc" "$W/"
 # shellcheck disable=SC2046
@@ -42,7 +43,8 @@ g++ -std=c++17 -O0 -I"$W" -o "$W/vectors" "$W/vectors.cc" \
   $(pkg-config --cflags --libs protobuf)
 
 ETRS=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["proto_terminaluserinfo_etrs_socket_connect"])' "$REPO/fixtures/wire.json")
-"$W/vectors" "$ETRS" > "$W/out.txt"
+ETRS_X11=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["proto_initialpayload_etrs_flowcontrol_x11"])' "$REPO/fixtures/wire.json")
+"$W/vectors" "$ETRS" "$ETRS_X11" > "$W/out.txt"
 python3 - "$REPO/fixtures/wire.json" "$W/out.txt" <<'PY'
 import json, sys
 wire = json.load(open(sys.argv[1]))
@@ -53,6 +55,8 @@ expected = {
     "proto_terminaluserinfo_socket_connect",
     "proto_terminaluserinfo_supports_socket_connect",
     "router_terminal_socket_connect",
+    "proto_initialpayload_x11",
+    "proto_initialresponse_x11_ready",
 }
 bad = 0
 seen = set()

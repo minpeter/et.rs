@@ -582,3 +582,192 @@ fn no_shell_pump_declares_a_silent_link_dead_after_two_keepalive_intervals() {
         "reconnected after {waited:?}"
     );
 }
+
+/// EternalTerminal #943: continuous outbound forwarded writes over a black-holed
+/// `-N` link must never postpone the keepalive probe or dead-link verdict.
+#[test]
+fn no_shell_pump_declares_silent_link_dead_despite_continuous_outbound_forwarding() {
+    use et_core::proto::{PortForwardDestinationRequest, SocketEndpoint};
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let _silent_server = listener.accept().unwrap().0;
+    let destination = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let forwarder = Forwarder::start(Vec::new()).unwrap();
+    forwarder
+        .receive(Packet::new(
+            Kind::PortForwardDestinationRequest as u8,
+            PortForwardDestinationRequest {
+                destination: Some(SocketEndpoint {
+                    name: Some(Ipv4Addr::LOCALHOST.to_string()),
+                    port: Some(i32::from(destination.local_addr().unwrap().port())),
+                }),
+                fd: Some(11),
+                window: None,
+            }
+            .encode_to_vec(),
+        ))
+        .unwrap();
+    let (mut application, _) = destination.accept().unwrap();
+    let feeding = Arc::new(AtomicBool::new(true));
+    let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let feeding_flag = Arc::clone(&feeding);
+    let writes_counter = Arc::clone(&writes);
+    let writer = std::thread::spawn(move || {
+        while feeding_flag.load(Ordering::SeqCst) {
+            if application.write_all(b"keep-writing").is_err() {
+                return;
+            }
+            writes_counter.fetch_add(1, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    });
+    let session = std::thread::spawn(move || {
+        let mut connection = Connection::new_client(client, &[31; 32]);
+        let mut forwarder = forwarder;
+        let args = ClientArgs::try_parse_from(["et", "-N", "-k", "1", "host"]).unwrap();
+        let mut runtime = Runtime::new(
+            &args,
+            Prepared {
+                mux: None,
+                ctl: None,
+            },
+        )
+        .unwrap();
+        let started = Instant::now();
+        let mut reconnect_at = None;
+        let result = pump(
+            &mut connection,
+            &args,
+            &mut forwarder,
+            &mut runtime,
+            &mut |_: &mut Connection| {
+                reconnect_at.get_or_insert_with(Instant::now);
+                Ok(ReconnectOutcome::SessionEnded)
+            },
+        );
+        (result, started, reconnect_at)
+    });
+    let (result, started, reconnect_at) = session.join().unwrap();
+    feeding.store(false, Ordering::SeqCst);
+    writer.join().unwrap();
+    assert_eq!(result.unwrap(), 0);
+    assert!(
+        writes.load(Ordering::Relaxed) >= 5,
+        "expected continuous outbound writes during keepalive window"
+    );
+    let waited = reconnect_at.expect("pump never declared black-holed link dead") - started;
+    assert!(
+        (Duration::from_millis(1900)..Duration::from_secs(4)).contains(&waited),
+        "continuous outbound forwarding postponed dead-link reconnect to {waited:?}"
+    );
+}
+
+/// EternalTerminal #947: a passenger whose input fd reports `POLLNVAL` falls
+/// back to a readable tty output fd, and disables input polling once unpollable
+/// so `local_session::pump` never spins at 100% CPU.
+#[test]
+fn passenger_poll_nval_falls_back_to_readable_tty_output_and_disables_when_unpollable() {
+    let args = ClientArgs::try_parse_from(["et", "--no-terminal", "host"]).unwrap();
+    let mut runtime = Runtime::new(
+        &args,
+        Prepared {
+            mux: None,
+            ctl: None,
+        },
+    )
+    .unwrap();
+
+    // Part 1: readable TTY output fallback on POLLNVAL, then disable on repeat.
+    let pair = portable_pty::native_pty_system()
+        .openpty(portable_pty::PtySize::default())
+        .unwrap();
+    let tty_name = pair.master.tty_name().unwrap();
+    let tty_in = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&tty_name)
+        .unwrap();
+    let tty_out = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&tty_name)
+        .unwrap();
+    let tty_err = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&tty_name)
+        .unwrap();
+    let mut passenger = Passenger::new(
+        None,
+        vec![tty_in.into(), tty_out.into(), tty_err.into()],
+        false,
+    )
+    .unwrap();
+    assert!(!passenger.read_from_output);
+    assert!(passenger.read_input);
+    passenger.handle_input_poll_nval();
+    assert!(passenger.read_from_output);
+    assert!(passenger.read_input);
+
+    runtime.passenger = Some(passenger);
+    {
+        let mut descriptors = Vec::new();
+        let input_idx = runtime.poll_descriptors(&mut descriptors);
+        assert_eq!(input_idx, Some(0));
+        assert_eq!(descriptors.len(), 1);
+    }
+    let mut master_writer = pair.master.take_writer().unwrap();
+    master_writer.write_all(b"hi\n").unwrap();
+    {
+        let mut wait_ready = [PollFd::new(
+            runtime.passenger.as_ref().unwrap().input_file(),
+            PollFlags::IN,
+        )];
+        let timeout = Timespec::try_from(Duration::from_secs(2)).unwrap();
+        assert!(poll(&mut wait_ready, Some(&timeout)).unwrap() > 0);
+    }
+    assert!(runtime.pump_passenger());
+    let received: Vec<u8> = runtime
+        .pending
+        .iter()
+        .filter(|packet| packet.header() == Kind::TerminalBuffer as u8)
+        .flat_map(|packet| {
+            TerminalBuffer::decode(packet.payload())
+                .unwrap()
+                .buffer
+                .unwrap_or_default()
+        })
+        .collect();
+    assert!(
+        received.starts_with(b"hi"),
+        "expected fallback tty read, got {received:?}"
+    );
+    runtime.passenger.as_mut().unwrap().handle_input_poll_nval();
+    assert!(!runtime.passenger.as_ref().unwrap().read_input);
+    {
+        let mut descriptors = Vec::new();
+        assert_eq!(runtime.poll_descriptors(&mut descriptors), None);
+    }
+    drop(master_writer);
+    drop(pair);
+
+    // Part 2: non-TTY passenger input disables polling directly on POLLNVAL.
+    let (a, _b) = UnixStream::pair().unwrap();
+    let (c, _d) = UnixStream::pair().unwrap();
+    let mut non_tty = Passenger::new(
+        None,
+        vec![a.into(), c.into(), File::open("/dev/null").unwrap().into()],
+        false,
+    )
+    .unwrap();
+    non_tty.handle_input_poll_nval();
+    assert!(!non_tty.read_from_output);
+    assert!(!non_tty.read_input);
+    runtime.passenger = Some(non_tty);
+    let mut descriptors = Vec::new();
+    assert_eq!(runtime.poll_descriptors(&mut descriptors), None);
+}

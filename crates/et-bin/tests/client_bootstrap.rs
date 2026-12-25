@@ -2494,3 +2494,101 @@ fn malformed_jumphost_and_jserverfifo_fail_before_ssh_bootstrap() {
     }
     assert!(fake.invocations().iter().all(|args| args[0] == "-G"));
 }
+
+/// EternalTerminal #944: error diagnostics (missing host, invalid keepalive)
+/// write zero bytes to stdout, write diagnostics to stderr, and exit non-zero,
+/// while explicit query outputs (`-V`, `-G`, `-O check`) stay on stdout.
+#[test]
+fn diagnostics_go_to_stderr_and_queries_stay_on_stdout() {
+    use std::os::unix::net::UnixListener;
+
+    for args in [
+        &[][..],
+        &["--keepalive", "0", "example.test"][..],
+        &["--keepalive", "9999", "example.test"][..],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_et"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            !output.status.success(),
+            "args={args:?} unexpectedly succeeded"
+        );
+        assert!(
+            output.stdout.is_empty(),
+            "args={args:?} wrote to stdout: {:?}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(
+            !output.stderr.is_empty(),
+            "args={args:?} wrote nothing to stderr"
+        );
+    }
+
+    // `-V` stays on stdout with empty stderr.
+    let version = Command::new(env!("CARGO_BIN_EXE_et"))
+        .arg("-V")
+        .output()
+        .unwrap();
+    assert!(version.status.success(), "{version:?}");
+    assert!(std::str::from_utf8(&version.stdout)
+        .unwrap()
+        .starts_with("OpenSSH_9.9p1 EternalTerminal_"));
+    assert!(version.stderr.is_empty(), "{version:?}");
+
+    // `-G` stays on stdout with empty stderr.
+    let fake = FakeSsh::new();
+    let config = fake
+        .command(RESOLVED_CONFIG, "", 0, "")
+        .args(["-G", "server-alias"])
+        .output()
+        .unwrap();
+    assert!(config.status.success(), "{config:?}");
+    assert!(std::str::from_utf8(&config.stdout)
+        .unwrap()
+        .contains("hostname 127.0.0.1"));
+    assert!(config.stderr.is_empty(), "{config:?}");
+
+    // `-O check` stays on stdout with empty stderr.
+    let dir = TestDir::new("mux-check-stdout");
+    fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o700)).unwrap();
+    let sock_path = dir.0.join("mux.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let server = thread::spawn(move || {
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        peer.set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        // Client sends HELLO(1, 4).
+        let mut hello = [0u8; 12];
+        peer.read_exact(&mut hello).unwrap();
+        assert_eq!(&hello[4..12], &[0, 0, 0, 1, 0, 0, 0, 4]);
+        peer.write_all(&hello).unwrap();
+        // Client sends ALIVE(0x10000004, req_id=0).
+        let mut alive = [0u8; 12];
+        peer.read_exact(&mut alive).unwrap();
+        assert_eq!(&alive[4..8], &0x1000_0004_u32.to_be_bytes());
+        // Reply with ALIVE_REPLY(0x80000005, req_id=0, pid=4242).
+        let mut reply = Vec::with_capacity(16);
+        reply.extend_from_slice(&12_u32.to_be_bytes());
+        reply.extend_from_slice(&0x8000_0005_u32.to_be_bytes());
+        reply.extend_from_slice(&0_u32.to_be_bytes());
+        reply.extend_from_slice(&4242_u32.to_be_bytes());
+        peer.write_all(&reply).unwrap();
+    });
+    let check = Command::new(env!("CARGO_BIN_EXE_et"))
+        .arg("-S")
+        .arg(&sock_path)
+        .args(["-O", "check", "127.0.0.1"])
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert!(check.status.success(), "{check:?}");
+    assert_eq!(
+        std::str::from_utf8(&check.stdout).unwrap(),
+        "Master running (pid=4242)\n"
+    );
+    assert!(check.stderr.is_empty(), "{check:?}");
+}

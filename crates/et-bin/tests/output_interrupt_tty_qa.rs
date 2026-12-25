@@ -72,6 +72,7 @@ fn default_output_flood_interrupt_allows_a_subsequent_command() {
             std::env::var("PATH").unwrap()
         ),
     );
+    command.env("HOME", &stack.directory);
     command.env("TERM", "xterm-256color");
     let mut child = pair.slave.spawn_command(command).unwrap();
     drop(pair.slave);

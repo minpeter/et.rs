@@ -84,6 +84,7 @@ fn pump_services_inbound_while_large_forwarding_write_is_stalled() {
                 hangup: &crate::client_hangup::HangupClose::disabled(),
                 remote_exit: &crate::client_terminal::RemoteExit::new(false),
                 stdio_forward: false,
+                title_tracker: None,
             },
             &mut forwarder,
             |_| {
@@ -159,6 +160,7 @@ fn pending_local_input_yields_to_forwarding_before_more_local_input() {
                 hangup: &crate::client_hangup::HangupClose::disabled(),
                 remote_exit: &crate::client_terminal::RemoteExit::new(false),
                 stdio_forward: false,
+                title_tracker: None,
             },
             &mut forwarder,
             |_| Ok(ReconnectOutcome::SessionEnded),
@@ -221,6 +223,7 @@ fn binary_stdio_redirected_eof_sends_one_eof_and_waits_for_remote_exit() {
                 hangup: &crate::client_hangup::HangupClose::disabled(),
                 remote_exit: &crate::client_terminal::RemoteExit::new(true),
                 stdio_forward: false,
+                title_tracker: None,
             },
             &mut Forwarder::start(Vec::new()).unwrap(),
             |_| panic!("healthy transport must not recover"),

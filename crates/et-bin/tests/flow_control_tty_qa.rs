@@ -54,6 +54,7 @@ fn flow_control_keeps_ctrl_c_and_prompt_responsive_on_a_slow_link() {
                 std::env::var("PATH").unwrap()
             ),
         );
+        client.env("HOME", &stack.directory);
         client.env("TERM", "xterm-256color");
         let mut child = pair.slave.spawn_command(client).unwrap();
         drop(pair.slave);

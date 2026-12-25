@@ -126,6 +126,7 @@ fn real_client_setenv_term_overrides_bootstrap_term_in_pty() {
 
     let mut no_exit = Command::new(env!("CARGO_BIN_EXE_et"))
         .env("PATH", format!("{}:{existing_path}", directory.display()))
+        .env("HOME", &home)
         .env("TERM", "xterm-256color")
         .args(["--terminal-path"])
         .arg(&terminal)

@@ -56,6 +56,7 @@ where
         hangup,
         remote_exit,
         stdio_forward,
+        mut title_tracker,
     } = options;
     let console_input = read_stdin && io::stdin().is_terminal();
     let mut raw_input = if read_stdin && !console_input {
@@ -109,6 +110,9 @@ where
     let mut bytes_since_ack: usize = 0;
     let mut delivery_gate = crate::delivery_gate::DeliveryGate::default();
     loop {
+        if let Some(tracker) = title_tracker.as_deref_mut() {
+            tracker.tick();
+        }
         #[cfg(test)]
         if connection.write_pending() {
             transport_tests::note_pending_write();
@@ -140,6 +144,7 @@ where
                 forwarder,
                 None,
                 remote_exit,
+                title_tracker,
             )
             .map(|_code| 0);
         }
@@ -158,6 +163,7 @@ where
                     forwarder,
                     None,
                     remote_exit,
+                    title_tracker,
                 );
             }
         }
@@ -188,6 +194,7 @@ where
                         forwarder,
                         None,
                         remote_exit,
+                        title_tracker,
                     );
                 }
             }
@@ -208,6 +215,7 @@ where
                     forwarder,
                     None,
                     remote_exit,
+                    title_tracker,
                 );
             }
         }
@@ -229,6 +237,7 @@ where
                 terminal_modes,
                 &console_output,
                 remote_exit,
+                title_tracker.as_deref_mut(),
             )? {
                 DisplayOutcome::Displayed { cursor_report }
                     if cursor_report && auto_cursor_report && !console_output.is_async() =>
@@ -249,6 +258,7 @@ where
                             forwarder,
                             None,
                             remote_exit,
+                            title_tracker,
                         );
                     }
                 }
@@ -304,6 +314,7 @@ where
                                 forwarder,
                                 None,
                                 remote_exit,
+                                title_tracker,
                             )
                         }
                     }
@@ -344,6 +355,7 @@ where
                         forwarder,
                         None,
                         remote_exit,
+                        title_tracker,
                     )
                 }
             }
@@ -391,6 +403,7 @@ where
                                     forwarder,
                                     None,
                                     remote_exit,
+                                    title_tracker,
                                 );
                             }
                         }
@@ -414,6 +427,7 @@ where
                                         forwarder,
                                         None,
                                         remote_exit,
+                                        title_tracker,
                                     );
                                 }
                             }
@@ -462,6 +476,7 @@ where
                             terminal_modes,
                             &console_output,
                             remote_exit,
+                            title_tracker.as_deref_mut(),
                         ) {
                             Err(error @ ClientError::MalformedServerPacket(_)) => {
                                 et_cli::logging::warn(error.to_string());
@@ -495,6 +510,7 @@ where
                                             forwarder,
                                             None,
                                             remote_exit,
+                                            title_tracker,
                                         );
                                     }
                                 }
@@ -562,6 +578,7 @@ where
                             forwarder,
                             Some(packet),
                             remote_exit,
+                            title_tracker,
                         );
                     }
                 }
@@ -602,6 +619,7 @@ where
                     forwarder,
                     None,
                     remote_exit,
+                    title_tracker,
                 );
             }
             continue;
@@ -638,6 +656,7 @@ where
                     forwarder,
                     None,
                     remote_exit,
+                    title_tracker,
                 );
             }
             if probe {
@@ -666,6 +685,7 @@ fn finish_remote_completion(
     forwarder: &mut Forwarder,
     current_outbound: Option<et_core::packet::Packet>,
     remote_exit: &crate::client_terminal::RemoteExit,
+    mut title_tracker: Option<&mut crate::session_store::TitleTracker>,
 ) -> Result<i32, ClientError> {
     let mut retained = RetainedCompletion::new(pending_output, pending_forward.pop_front());
     let mut output_progress = output
@@ -689,6 +709,7 @@ fn finish_remote_completion(
                 terminal_modes,
                 &output,
                 remote_exit,
+                title_tracker.as_deref_mut(),
             )? {
                 DisplayOutcome::Displayed { .. } => Ok(None),
                 DisplayOutcome::Pending(packet) => Ok(Some(packet)),
@@ -840,6 +861,7 @@ fn route_server_packet(
     terminal_modes: &mut TerminalModeState,
     output: &crate::client_output::ConsoleOutput,
     remote_exit: &crate::client_terminal::RemoteExit,
+    mut title_tracker: Option<&mut crate::session_store::TitleTracker>,
 ) -> Result<DisplayOutcome, ClientError> {
     if packet.header() == TerminalPacketType::TerminalExitStatus as u8 {
         crate::client_terminal::note_exit_status(remote_exit, &packet);
@@ -852,9 +874,15 @@ fn route_server_packet(
             if binary_stdio || is_stderr {
                 return crate::client_terminal::write_binary_stdio(is_stderr, bytes);
             }
-            output
+            let admitted = output
                 .try_write(bytes, terminal_modes)
-                .map_err(|error| terminal_io("writing terminal output", error))
+                .map_err(|error| terminal_io("writing terminal output", error))?;
+            if admitted {
+                if let Some(tracker) = title_tracker.as_deref_mut() {
+                    tracker.observe(bytes);
+                }
+            }
+            Ok(admitted)
         })?;
         if binary_stdio {
             if let DisplayOutcome::Displayed { .. } = outcome {

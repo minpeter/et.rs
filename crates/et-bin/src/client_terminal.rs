@@ -58,6 +58,8 @@ pub struct TerminalOptions<'a> {
     /// Input the reconnect wait read while the link was down. The Unix loop
     /// sends it after recovery, ahead of newer stdin.
     pub reconnect_input: &'a ReconnectInput,
+    /// Persisted saved-session identity for OSC 0/2 window-title updates.
+    pub session: Option<crate::session_store::SessionRef<'a>>,
 }
 
 /// Terminal input read while waiting between reconnect attempts, kept in
@@ -196,7 +198,10 @@ where
         no_pty,
         stdio_forward,
         reconnect_input,
+        session,
     } = options;
+    let mut title_tracker =
+        session.map(|entry| crate::session_store::TitleTracker::new(entry.name, entry.id));
     let remote_exit = RemoteExit::new(wants_remote_exit_status(command, no_exit, stdio_forward));
     let reconnect_ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let reconnect_flag = std::sync::Arc::clone(&reconnect_ended);
@@ -306,6 +311,7 @@ where
                 hangup: &hangup,
                 remote_exit: &remote_exit,
                 stdio_forward,
+                title_tracker: title_tracker.as_mut(),
             },
             &mut forwarder,
             reconnect,
@@ -328,10 +334,14 @@ where
             hangup: &hangup,
             remote_exit: &remote_exit,
             stdio_forward,
+            title_tracker: title_tracker.as_mut(),
         },
         &mut forwarder,
         reconnect,
     );
+    if let Some(tracker) = title_tracker.as_mut() {
+        tracker.flush();
+    }
     // Windows' reconnect wait leaves console input queued; nothing is kept.
     #[cfg(windows)]
     let _ = reconnect_input;
@@ -958,6 +968,59 @@ pub(crate) fn connection_ended(error: &ConnError) -> bool {
                     | ReadError::Crypto(_)
                     | ReadError::Unencrypted
             )
+    )
+}
+
+/// EternalTerminal #947: on macOS, `poll(2)` on `/dev/tty` stdin returns
+/// `POLLNVAL` even though the terminal is readable. Fall back to `stdout`
+/// when both descriptors are ttys and `stdout` is not opened write-only.
+#[cfg(unix)]
+pub(crate) fn should_fallback_to_stdout_tty(
+    stdin_poll_nval: bool,
+    stdin_is_tty: bool,
+    stdout_is_tty: bool,
+    stdout_flags: Option<rustix::fs::OFlags>,
+) -> bool {
+    stdin_poll_nval
+        && stdin_is_tty
+        && stdout_is_tty
+        && stdout_flags.is_some_and(|flags| {
+            (flags & rustix::fs::OFlags::ACCMODE) != rustix::fs::OFlags::WRONLY
+        })
+}
+
+#[cfg(unix)]
+pub(crate) fn probe_poll_nval(fd: impl std::os::fd::AsFd) -> bool {
+    let mut probe = [rustix::event::PollFd::new(
+        &fd,
+        rustix::event::PollFlags::IN,
+    )];
+    let zero = rustix::time::Timespec::default();
+    loop {
+        match rustix::event::poll(&mut probe, Some(&zero)) {
+            Ok(count) => {
+                return count > 0 && probe[0].revents().contains(rustix::event::PollFlags::NVAL)
+            }
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(_) => return false,
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn stdin_should_use_stdout_tty(
+    stdin: impl std::os::fd::AsFd,
+    stdout: impl std::os::fd::AsFd,
+) -> bool {
+    let stdin_nval = probe_poll_nval(&stdin);
+    if !stdin_nval {
+        return false;
+    }
+    should_fallback_to_stdout_tty(
+        stdin_nval,
+        rustix::termios::isatty(&stdin),
+        rustix::termios::isatty(&stdout),
+        rustix::fs::fcntl_getfl(&stdout).ok(),
     )
 }
 

@@ -33,6 +33,23 @@ struct RemoteMode {
     terminal_path: Option<String>,
 }
 
+/// Interactive sessions without an explicit `--name` receive an auto-generated
+/// `YYYYMMDD-xxxx` name unless persistence or interactive PTY mode is disabled.
+fn should_auto_name_session(args: &ClientArgs) -> bool {
+    args.session_name.is_none()
+        && !args.no_persist
+        && !args.no_terminal
+        && !args.no_pty
+        && !args.no_remote_command
+        && args.stdio_forward.is_none()
+        && args.jumphost.is_none()
+        && args.command.is_none()
+        && args.command_operands.is_empty()
+        && !args.ctl
+        && !args.background
+        && args.control_path.is_none()
+}
+
 fn resolve_remote_mode(args: &ClientArgs, detected_shell: Option<RemoteShell>) -> RemoteMode {
     let bootstrap_shell = if args.remote_is_windows() {
         RemoteShell::Cmd
@@ -518,6 +535,7 @@ fn run_client(
         deadline,
     )?;
     agent_forward.established();
+    let mut persisted_session_name: Option<String> = None;
     if let Some(name) = args.session_name.as_deref() {
         if args.jumphost.is_none() && !args.no_pty && !args.no_persist {
             crate::session_store::save_direct(
@@ -528,6 +546,24 @@ fn run_client(
                 &credentials.id,
                 &credentials.passkey,
             )?;
+            persisted_session_name = Some(name.to_owned());
+        }
+    } else if should_auto_name_session(args) {
+        let name = crate::session_store::make_default_session_name();
+        match crate::session_store::save_direct(
+            &name,
+            &endpoint.host,
+            endpoint.port,
+            probe_request.user.as_deref(),
+            &credentials.id,
+            &credentials.passkey,
+        ) {
+            Ok(()) => persisted_session_name = Some(name),
+            Err(error) => {
+                et_cli::logging::warn(format!(
+                    "could not persist auto-generated session '{name}': {error}"
+                ));
+            }
         }
     }
     #[cfg(unix)]
@@ -581,6 +617,8 @@ fn run_client(
     // Keystrokes read while waiting between reconnect attempts; the terminal
     // loop sends them once the session recovers, like upstream's BackedWriter.
     let reconnect_input = crate::client_terminal::ReconnectInput::default();
+    let touch_name = persisted_session_name.clone();
+    let touch_id = credentials.id.clone();
     let reconnect_session = |connection: &mut Connection| {
         let outcome = if local_mode {
             reconnect(
@@ -599,14 +637,28 @@ fn run_client(
                 &reconnect_input,
             )
         }?;
-        agent_forward.reconnected(outcome)
+        let outcome = agent_forward.reconnected(outcome)?;
+        if outcome == ReconnectOutcome::Recovered {
+            if let Some(name) = touch_name.as_deref() {
+                let _ = crate::session_store::touch_session(name, &touch_id);
+            }
+        }
+        Ok(outcome)
     };
+    let session_ref =
+        persisted_session_name
+            .as_deref()
+            .map(|name| crate::session_store::SessionRef {
+                name,
+                id: &credentials.id,
+            });
     #[cfg(unix)]
     if let Some(prepared) = local_session {
         return crate::local_session::run(
             connection,
             args,
             &credentials.id,
+            session_ref,
             prepared,
             forwarder,
             reconnect_session,
@@ -628,15 +680,14 @@ fn run_client(
             no_pty: args.no_pty,
             stdio_forward: args.stdio_forward.is_some(),
             reconnect_input: &reconnect_input,
+            session: session_ref,
         },
         forwarder,
         reconnect_session,
     )?;
     if finish.remote_ended {
-        if let Some(name) = args.session_name.as_deref() {
-            if !args.no_persist && args.jumphost.is_none() {
-                crate::session_store::forget_ended(name, &credentials.id);
-            }
+        if let Some(name) = persisted_session_name.as_deref() {
+            crate::session_store::forget_ended(name, &credentials.id);
         }
     }
     Ok(finish.code)
@@ -719,13 +770,53 @@ fn reconnect_wait_aborted(delay: Duration, input: &crate::client_terminal::Recon
 
 /// Read `stdin` for up to `delay`: `true` on Ctrl-C, otherwise every byte
 /// read is appended to `input`.
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 fn wait_for_interrupt(
     stdin: impl std::os::fd::AsFd,
     delay: Duration,
     input: &crate::client_terminal::ReconnectInput,
 ) -> bool {
-    use rustix::event::{poll, PollFd, PollFlags};
+    wait_for_interrupt_with_fallback(&stdin, None::<&std::io::Stdout>, delay, input)
+}
+
+/// EternalTerminal #947: like [`wait_for_interrupt`], switching to a readable
+/// tty `fallback` (stdout) on `POLLNVAL`, and sleeping the remaining backoff
+/// delay if input remains unpollable instead of tight-looping reconnects.
+#[cfg(unix)]
+fn wait_for_interrupt_with_fallback(
+    stdin: impl std::os::fd::AsFd,
+    fallback: Option<impl std::os::fd::AsFd>,
+    delay: Duration,
+    input: &crate::client_terminal::ReconnectInput,
+) -> bool {
+    wait_for_interrupt_with_poll(stdin, fallback, delay, input, |fd, timeout| {
+        let mut descriptors = [rustix::event::PollFd::new(
+            &fd,
+            rustix::event::PollFlags::IN,
+        )];
+        match rustix::event::poll(&mut descriptors, Some(timeout)) {
+            Ok(0) => Ok(None),
+            Ok(_) => Ok(Some(descriptors[0].revents())),
+            Err(error) => Err(error),
+        }
+    })
+}
+
+#[cfg(unix)]
+fn wait_for_interrupt_with_poll<P>(
+    stdin: impl std::os::fd::AsFd,
+    fallback: Option<impl std::os::fd::AsFd>,
+    delay: Duration,
+    input: &crate::client_terminal::ReconnectInput,
+    mut poll_fd: P,
+) -> bool
+where
+    P: FnMut(
+        std::os::fd::BorrowedFd<'_>,
+        &rustix::time::Timespec,
+    ) -> Result<Option<rustix::event::PollFlags>, rustix::io::Errno>,
+{
+    use rustix::event::PollFlags;
     use rustix::time::Timespec;
 
     const CTRL_C: u8 = 0x03;
@@ -755,7 +846,7 @@ fn wait_for_interrupt(
                 // Read the descriptor directly: bytes left in std's stdin
                 // buffer would be invisible to the terminal loop's poll.
                 let mut bytes = [0u8; 256];
-                match rustix::io::read(stdin.as_fd(), &mut bytes) {
+                match rustix::io::read(active_fd, &mut bytes) {
                     // EOF: stdin is gone, nothing to poll for any more.
                     Ok(0) => {
                         sleep_remaining();
@@ -1647,6 +1738,119 @@ mod tests {
                 terminal_shell: RemoteShellKind::Posix,
                 terminal_path: None,
             }
+        );
+    }
+
+    #[test]
+    fn should_auto_name_session_excludes_non_interactive_and_opt_out_modes() {
+        let interactive = ClientArgs::try_parse_from(["et", "host"]).unwrap();
+        assert!(should_auto_name_session(&interactive));
+        for argv in [
+            &["et", "--name", "work", "host"][..],
+            &["et", "--no-persist", "host"][..],
+            &["et", "--no-terminal", "host"][..],
+            &["et", "-T", "host", "true"][..],
+            &["et", "-N", "host"][..],
+            &["et", "-W", "127.0.0.1:80", "host"][..],
+            &["et", "-J", "jump", "host"][..],
+            &["et", "--command", "echo hi", "host"][..],
+            &["et", "host", "echo", "hi"][..],
+            &["et", "--ctl", "host"][..],
+            &["et", "-f", "-N", "host"][..],
+            &["et", "-S", "/tmp/mux.sock", "host"][..],
+        ] {
+            let parsed = ClientArgs::try_parse_from(argv).unwrap();
+            assert!(
+                !should_auto_name_session(&parsed),
+                "expected no auto-generated session name for {argv:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reconnect_wait_poll_nval_falls_back_to_readable_tty_stdout() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+
+        let pair = portable_pty::native_pty_system()
+            .openpty(portable_pty::PtySize::default())
+            .unwrap();
+        let tty_name = pair.master.tty_name().unwrap();
+        let tty_in = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&tty_name)
+            .unwrap();
+        let tty_out = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&tty_name)
+            .unwrap();
+        let mut master = pair.master.take_writer().unwrap();
+        master.write_all(b"ok\n").unwrap();
+
+        let input = crate::client_terminal::ReconnectInput::default();
+        let mut polled_fds = Vec::new();
+        let aborted = wait_for_interrupt_with_poll(
+            &tty_in,
+            Some(&tty_out),
+            Duration::from_millis(80),
+            &input,
+            |fd, timeout| {
+                polled_fds.push(fd.as_raw_fd());
+                if fd.as_raw_fd() == tty_in.as_raw_fd() {
+                    return Ok(Some(rustix::event::PollFlags::NVAL));
+                }
+                let mut descriptors = [rustix::event::PollFd::new(
+                    &fd,
+                    rustix::event::PollFlags::IN,
+                )];
+                match rustix::event::poll(&mut descriptors, Some(timeout)) {
+                    Ok(0) => Ok(None),
+                    Ok(_) => Ok(Some(descriptors[0].revents())),
+                    Err(error) => Err(error),
+                }
+            },
+        );
+        assert!(!aborted);
+        assert!(
+            polled_fds.len() >= 2,
+            "expected fallback poll: {polled_fds:?}"
+        );
+        assert_eq!(polled_fds[0], tty_in.as_raw_fd());
+        assert!(polled_fds
+            .iter()
+            .skip(1)
+            .all(|&fd| fd == tty_out.as_raw_fd()));
+        let mut kept = [0u8; 32];
+        let count = input.take_into(&mut kept);
+        assert_eq!(&kept[..count], b"ok\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reconnect_wait_poll_nval_without_fallback_sleeps_remaining_delay() {
+        let (local, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let input = crate::client_terminal::ReconnectInput::default();
+        let mut polls = 0usize;
+        let started = std::time::Instant::now();
+        let aborted = wait_for_interrupt_with_poll(
+            &local,
+            None::<&std::os::unix::net::UnixStream>,
+            Duration::from_millis(60),
+            &input,
+            |_, _| {
+                polls += 1;
+                Ok(Some(rustix::event::PollFlags::NVAL))
+            },
+        );
+        assert!(!aborted);
+        assert_eq!(polls, 1);
+        assert!(
+            started.elapsed() >= Duration::from_millis(45),
+            "POLLNVAL returned without sleeping backoff: {:?}",
+            started.elapsed()
         );
     }
 }

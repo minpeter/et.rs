@@ -29,7 +29,7 @@ const MAX_CREDENTIAL_INPUT: u64 = 4096;
 struct TerminalArgs {
     #[arg(long)]
     serverfifo: Option<PathBuf>,
-    #[arg(long, default_value_t = 0)]
+    #[arg(short = 'v', long, default_value_t = 0)]
     verbose: u8,
     #[arg(long, conflicts_with = "idpasskeyfile")]
     idpasskey: Option<String>,
@@ -339,6 +339,21 @@ fn clap_error(message: impl Into<String>) -> clap::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_accepts_short_and_long_verbose_flags() {
+        let default = TerminalArgs::try_parse_from(["etterminal"]).unwrap();
+        assert_eq!(default.verbose, 0);
+
+        let short = TerminalArgs::try_parse_from(["etterminal", "-v", "2"]).unwrap();
+        assert_eq!(short.verbose, 2);
+
+        let attached = TerminalArgs::try_parse_from(["etterminal", "-v3"]).unwrap();
+        assert_eq!(attached.verbose, 3);
+
+        let long = TerminalArgs::try_parse_from(["etterminal", "--verbose", "4"]).unwrap();
+        assert_eq!(long.verbose, 4);
+    }
 
     #[cfg(unix)]
     #[test]

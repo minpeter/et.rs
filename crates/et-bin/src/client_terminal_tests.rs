@@ -76,6 +76,7 @@ fn unavailable_initial_terminal_size_does_not_skip_command_validation() {
             no_pty: false,
             stdio_forward: false,
             reconnect_input: &super::ReconnectInput::default(),
+            session: None,
         },
         et_net::forward::Forwarder::start(Vec::new()).unwrap(),
         |_| panic!("a size observation must not reconnect"),
@@ -123,6 +124,7 @@ fn unavailable_live_terminal_size_keeps_the_pump_alive() {
             hangup: &crate::client_hangup::HangupClose::disabled(),
             remote_exit: &crate::client_terminal::RemoteExit::new(false),
             stdio_forward: false,
+            title_tracker: None,
         },
         &mut et_net::forward::Forwarder::start(Vec::new()).unwrap(),
         |_| {
@@ -493,6 +495,56 @@ fn alternate_screen_tracking_handles_split_enter_and_leave_sequences() {
     assert!(modes.alternate_screen());
     modes.observe(b"9lafter");
     assert!(!modes.alternate_screen());
+}
+
+#[cfg(unix)]
+#[test]
+fn poll_nval_stdout_tty_fallback_predicate_matches_upstream() {
+    use rustix::fs::OFlags;
+    use std::os::unix::net::UnixStream;
+
+    assert!(super::should_fallback_to_stdout_tty(
+        true,
+        true,
+        true,
+        Some(OFlags::RDWR)
+    ));
+    assert!(super::should_fallback_to_stdout_tty(
+        true,
+        true,
+        true,
+        Some(OFlags::RDONLY)
+    ));
+    assert!(!super::should_fallback_to_stdout_tty(
+        true,
+        true,
+        true,
+        Some(OFlags::WRONLY)
+    ));
+    assert!(!super::should_fallback_to_stdout_tty(
+        true,
+        true,
+        false,
+        Some(OFlags::RDWR)
+    ));
+    assert!(!super::should_fallback_to_stdout_tty(
+        true,
+        false,
+        true,
+        Some(OFlags::RDWR)
+    ));
+    assert!(!super::should_fallback_to_stdout_tty(
+        false,
+        true,
+        true,
+        Some(OFlags::RDWR)
+    ));
+    assert!(!super::should_fallback_to_stdout_tty(
+        true, true, true, None
+    ));
+
+    let (stream, _peer) = UnixStream::pair().unwrap();
+    assert!(!super::probe_poll_nval(&stream));
 }
 
 fn tcp_pair() -> (TcpStream, TcpStream) {

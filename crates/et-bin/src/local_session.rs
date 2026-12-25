@@ -117,6 +117,7 @@ struct Passenger {
     orphaned: bool,
     failed: bool,
     read_input: bool,
+    read_from_output: bool,
     queued: Vec<u8>,
     marker: Option<ExitMarker>,
     status: Option<u32>,
@@ -137,6 +138,15 @@ impl Passenger {
         let input = NonblockingFile::new(fds.next().unwrap(), flags[0])?;
         let output = NonblockingFile::new(fds.next().unwrap(), flags[1])?;
         let stderr = fds.next().unwrap();
+        // EternalTerminal #947: on macOS `/dev/tty` stdin can return POLLNVAL
+        // on poll(2); fall back to reading from stdout when both are ttys and
+        // stdout is readable.
+        let read_from_output = crate::client_terminal::should_fallback_to_stdout_tty(
+            crate::client_terminal::probe_poll_nval(&input.file),
+            input.file.is_terminal(),
+            output.file.is_terminal(),
+            Some(flags[1]),
+        );
         Ok(Self {
             peer,
             input,
@@ -145,11 +155,42 @@ impl Passenger {
             orphaned: false,
             failed: false,
             read_input: true,
+            read_from_output,
             queued: Vec::new(),
             marker: command.then(ExitMarker::new),
             status: None,
             size: None,
         })
+    }
+    fn input_file(&self) -> &File {
+        if self.read_from_output {
+            &self.output.file
+        } else {
+            &self.input.file
+        }
+    }
+    fn input_file_mut(&mut self) -> &mut File {
+        if self.read_from_output {
+            &mut self.output.file
+        } else {
+            &mut self.input.file
+        }
+    }
+    /// EternalTerminal #947: switch to a readable tty stdout once on `POLLNVAL`,
+    /// or disable passenger input polling so the loop can never spin at 100% CPU.
+    fn handle_input_poll_nval(&mut self) {
+        if !self.read_from_output
+            && crate::client_terminal::should_fallback_to_stdout_tty(
+                true,
+                self.input.file.is_terminal(),
+                self.output.file.is_terminal(),
+                Some(self.output.original),
+            )
+        {
+            self.read_from_output = true;
+        } else {
+            self.read_input = false;
+        }
     }
     fn receive(&mut self, bytes: &[u8]) -> io::Result<()> {
         let bytes = if let Some(marker) = self.marker.as_mut() {
@@ -196,6 +237,7 @@ struct Runtime {
     idle: Instant,
     primary_finished: bool,
     primary_status: i32,
+    title_tracker: Option<crate::session_store::TitleTracker>,
 }
 
 pub struct Prepared {
@@ -273,6 +315,7 @@ impl Runtime {
                 || (args.background && args.command.is_none())
                 || args.no_terminal,
             primary_status: 0,
+            title_tracker: None,
         };
         if !runtime.primary_finished {
             let fds = vec![
@@ -544,7 +587,7 @@ impl Runtime {
         let mut failed = passenger.flush().is_err();
         let output_progress = passenger.queued.len() < queued;
         if self.pending.len() < MAX_PENDING && self.stopping.is_none() {
-            if let Ok(size) = rustix::termios::tcgetwinsize(&passenger.input.file) {
+            if let Ok(size) = rustix::termios::tcgetwinsize(passenger.input_file()) {
                 let dimensions = (size.ws_row, size.ws_col);
                 if passenger.size != Some(dimensions) {
                     passenger.size = Some(dimensions);
@@ -564,7 +607,7 @@ impl Runtime {
         }
         if passenger.read_input && passenger.status.is_none() && self.pending.len() < MAX_PENDING {
             let mut bytes = [0; 16 * 1024];
-            match passenger.input.file.read(&mut bytes) {
+            match passenger.input_file_mut().read(&mut bytes) {
                 Ok(0) => passenger.read_input = false,
                 Ok(count) => input.extend_from_slice(&bytes[..count]),
                 Err(e)
@@ -607,6 +650,9 @@ impl Runtime {
     }
     fn output(&mut self, bytes: &[u8]) {
         self.control.output(bytes);
+        if let Some(tracker) = self.title_tracker.as_mut() {
+            tracker.observe(bytes);
+        }
         if let Some(passenger) = self.passenger.as_mut() {
             if passenger.receive(bytes).is_err() {
                 passenger.fail();
@@ -616,7 +662,8 @@ impl Runtime {
     /// Local descriptors whose readiness lets [`Runtime::local`] or
     /// [`Runtime::pump_passenger`] progress: pending connections, peer
     /// frames, descriptors, closes and reply space, and the passenger.
-    fn poll_descriptors<'a>(&'a self, descriptors: &mut Vec<PollFd<'a>>) {
+    /// Returns the poll slot watching passenger input, if any.
+    fn poll_descriptors<'a>(&'a self, descriptors: &mut Vec<PollFd<'a>>) -> Option<usize> {
         for listener in [&self.mux, &self.ctl].into_iter().flatten() {
             descriptors.push(PollFd::new(listener, PollFlags::IN));
         }
@@ -632,17 +679,37 @@ impl Runtime {
                 descriptors.push(PollFd::new(&peer.socket, flags));
             }
         }
+        let mut passenger_input_index = None;
         if let Some(passenger) = self.passenger.as_ref() {
-            if !passenger.queued.is_empty() {
-                descriptors.push(PollFd::new(&passenger.output.file, PollFlags::OUT));
-            }
-            if passenger.read_input
+            let poll_output = !passenger.queued.is_empty();
+            let poll_input = passenger.read_input
                 && passenger.status.is_none()
-                && self.pending.len() < MAX_PENDING
-            {
-                descriptors.push(PollFd::new(&passenger.input.file, PollFlags::IN));
+                && self.pending.len() < MAX_PENDING;
+            if passenger.read_from_output {
+                let mut flags = PollFlags::empty();
+                if poll_output {
+                    flags |= PollFlags::OUT;
+                }
+                if poll_input {
+                    flags |= PollFlags::IN;
+                }
+                if !flags.is_empty() {
+                    if poll_input {
+                        passenger_input_index = Some(descriptors.len());
+                    }
+                    descriptors.push(PollFd::new(&passenger.output.file, flags));
+                }
+            } else {
+                if poll_output {
+                    descriptors.push(PollFd::new(&passenger.output.file, PollFlags::OUT));
+                }
+                if poll_input {
+                    passenger_input_index = Some(descriptors.len());
+                    descriptors.push(PollFd::new(&passenger.input.file, PollFlags::IN));
+                }
             }
         }
+        passenger_input_index
     }
     /// The next local timer: peer and shutdown timeouts, ControlPersist
     /// expiry, and the passenger's terminal size sample.
@@ -659,6 +726,13 @@ impl Runtime {
                 deadline = earliest(deadline, self.idle + Duration::from_secs(persist.seconds));
             }
         }
+        if let Some(at) = self
+            .title_tracker
+            .as_ref()
+            .and_then(crate::session_store::TitleTracker::next_flush_at)
+        {
+            deadline = earliest(deadline, at);
+        }
         deadline
     }
 }
@@ -667,6 +741,7 @@ pub fn run<F>(
     mut connection: Connection,
     args: &ClientArgs,
     session_id: &str,
+    session: Option<crate::session_store::SessionRef<'_>>,
     prepared: Prepared,
     mut forwarder: Forwarder,
     mut reconnect: F,
@@ -675,6 +750,8 @@ where
     F: FnMut(&mut Connection) -> Result<ReconnectOutcome, ClientError>,
 {
     let mut runtime = Runtime::new(args, prepared).map_err(error)?;
+    runtime.title_tracker =
+        session.map(|entry| crate::session_store::TitleTracker::new(entry.name, entry.id));
     struct Raw(bool);
     impl Drop for Raw {
         fn drop(&mut self) {
@@ -694,6 +771,9 @@ where
         &mut runtime,
         &mut reconnect,
     );
+    if let Some(tracker) = runtime.title_tracker.as_mut() {
+        tracker.flush();
+    }
     if let Some(passenger) = runtime.passenger.as_mut() {
         if passenger.status.is_none() {
             passenger.status = Some(
@@ -796,6 +876,9 @@ where
     let mut transport_ready = true;
     let mut retry = Instant::now();
     loop {
+        if let Some(tracker) = runtime.title_tracker.as_mut() {
+            tracker.tick();
+        }
         if stopped.load(std::sync::atomic::Ordering::Relaxed) && runtime.stopping.is_none() {
             runtime.stop();
             if args.close_on_hangup {
@@ -1080,7 +1163,7 @@ where
                 deadline = earliest(deadline, at);
             }
         }
-        let (signalled, readable) = {
+        let (signalled, readable, passenger_input_nval) = {
             let mut descriptors = vec![PollFd::new(&signal_wake, PollFlags::IN)];
             let mut transport = PollFlags::empty();
             if reads_transport {
@@ -1093,7 +1176,7 @@ where
             if !transport.is_empty() {
                 descriptors.push(PollFd::new(&stream, transport));
             }
-            runtime.poll_descriptors(&mut descriptors);
+            let passenger_input_index = runtime.poll_descriptors(&mut descriptors);
             // A worker thread that could not be taken over still signals
             // outbound packets here; they drain only while connected.
             if producers_polled && connected {
@@ -1121,9 +1204,20 @@ where
                 && descriptors[transport_index]
                     .revents()
                     .intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR);
-            (!descriptors[0].revents().is_empty(), readable)
+            let passenger_input_nval = passenger_input_index
+                .is_some_and(|index| descriptors[index].revents().contains(PollFlags::NVAL));
+            (
+                !descriptors[0].revents().is_empty(),
+                readable,
+                passenger_input_nval,
+            )
         };
         transport_ready = readable;
+        if passenger_input_nval {
+            if let Some(passenger) = runtime.passenger.as_mut() {
+                passenger.handle_input_poll_nval();
+            }
+        }
         if signalled {
             drain_wake(&signal_wake)?;
         }

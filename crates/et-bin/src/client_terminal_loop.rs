@@ -100,6 +100,60 @@ pub(crate) struct PumpOptions<'a> {
     pub(crate) remote_exit: &'a crate::client_terminal::RemoteExit,
     /// `et -W`: leave when the stdio bridge closes, and do not own stdout.
     pub(crate) stdio_forward: bool,
+    /// Optional OSC 0/2 window-title tracker for persisted sessions.
+    pub(crate) title_tracker: Option<&'a mut crate::session_store::TitleTracker>,
+}
+
+/// Unbuffered `Read` + `AsFd` adapter used when `#947` falls back from an
+/// unpollable `/dev/tty` stdin descriptor to a readable tty stdout descriptor.
+#[cfg(unix)]
+struct FdReader<F>(F);
+
+#[cfg(unix)]
+impl<F: std::os::fd::AsFd> std::os::fd::AsFd for FdReader<F> {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
+
+#[cfg(unix)]
+impl<F: std::os::fd::AsFd> Read for FdReader<F> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        rustix::io::read(self.0.as_fd(), buf).map_err(io::Error::from)
+    }
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InputPollAction {
+    Continue,
+    DisableInput { send_eof: bool },
+    CloseTerminal,
+}
+
+/// EternalTerminal #947: defensively handle `POLLNVAL` on terminal input so
+/// an unpollable stdin descriptor never spins the loop at 100% CPU or drops a
+/// live session, while preserving TTY HUP/ERR closure and pipe EOF semantics.
+#[cfg(unix)]
+fn classify_input_revents(
+    input: PollFlags,
+    stdin_is_terminal: bool,
+    binary_stdio: bool,
+) -> InputPollAction {
+    if input.contains(PollFlags::NVAL) {
+        return InputPollAction::DisableInput {
+            send_eof: binary_stdio,
+        };
+    }
+    if !input.contains(PollFlags::IN) && input.intersects(PollFlags::HUP | PollFlags::ERR) {
+        if stdin_is_terminal {
+            return InputPollAction::CloseTerminal;
+        }
+        return InputPollAction::DisableInput {
+            send_eof: binary_stdio,
+        };
+    }
+    InputPollAction::Continue
 }
 
 // Windows redirected stdin is a byte stream, not console events. Keep its
@@ -265,6 +319,7 @@ where
         hangup,
         remote_exit,
         stdio_forward,
+        mut title_tracker,
     } = options;
     // Test the descriptor we read, not stdout: a heredoc can feed a client
     // whose output is still a real terminal. Only real TTY closure ends it.
@@ -330,6 +385,9 @@ where
     }
     let mut pump_probe = PumpProbe::connect()?;
     loop {
+        if let Some(tracker) = title_tracker.as_deref_mut() {
+            tracker.tick();
+        }
         if crate::client_hangup::take_hangup_close(connection, hangup) {
             return Ok(remote_exit.finish_code());
         }
@@ -362,6 +420,7 @@ where
                 forwarder,
                 None,
                 remote_exit,
+                title_tracker,
             )
             .map(|_code| 0);
         }
@@ -376,6 +435,7 @@ where
                 forwarder,
                 None,
                 remote_exit,
+                title_tracker,
             );
         }
         if let Some(probe) = pump_probe.as_mut() {
@@ -401,6 +461,7 @@ where
                     forwarder,
                     None,
                     remote_exit,
+                    title_tracker,
                 );
             }
         }
@@ -432,6 +493,7 @@ where
                         forwarder,
                         None,
                         remote_exit,
+                        title_tracker,
                     );
                 }
             }
@@ -444,6 +506,7 @@ where
                 terminal_modes,
                 &console_output,
                 remote_exit,
+                title_tracker.as_deref_mut(),
             )? {
                 DisplayOutcome::Displayed { cursor_report }
                     if cursor_report && auto_cursor_report && !console_output.is_async() =>
@@ -469,6 +532,7 @@ where
                             forwarder,
                             None,
                             remote_exit,
+                            title_tracker,
                         );
                     }
                 }
@@ -503,6 +567,7 @@ where
                         forwarder,
                         None,
                         remote_exit,
+                        title_tracker,
                     );
                 }
             }
@@ -531,6 +596,12 @@ where
         // A stalled delivery gate releases after `interval` without progress.
         if let Some(release) = delivery_gate.release_at(interval) {
             deadline = deadline.min(release);
+        }
+        if let Some(at) = title_tracker
+            .as_deref()
+            .and_then(crate::session_store::TitleTracker::next_flush_at)
+        {
+            deadline = deadline.min(at);
         }
         if connection.write_pending() {
             network_flags |= PollFlags::OUT;
@@ -681,6 +752,7 @@ where
                         forwarder,
                         None,
                         remote_exit,
+                        title_tracker,
                     );
                 }
             }
@@ -692,6 +764,7 @@ where
                     terminal_modes,
                     &console_output,
                     remote_exit,
+                    title_tracker.as_deref_mut(),
                 )? {
                     DisplayOutcome::Displayed { cursor_report }
                         if cursor_report && auto_cursor_report && !console_output.is_async() =>
@@ -717,6 +790,7 @@ where
                                 forwarder,
                                 None,
                                 remote_exit,
+                                title_tracker,
                             );
                         }
                     }
@@ -749,6 +823,7 @@ where
                             forwarder,
                             None,
                             remote_exit,
+                            title_tracker,
                         );
                     }
                 }
@@ -818,6 +893,7 @@ where
                             terminal_modes,
                             &console_output,
                             remote_exit,
+                            title_tracker.as_deref_mut(),
                         ) {
                             Err(error @ ClientError::MalformedServerPacket(_)) => {
                                 et_cli::logging::warn(error.to_string());
@@ -852,6 +928,7 @@ where
                                             forwarder,
                                             None,
                                             remote_exit,
+                                            title_tracker,
                                         );
                                     }
                                 }
@@ -953,6 +1030,7 @@ where
                             forwarder,
                             Some(packet),
                             remote_exit,
+                            title_tracker,
                         );
                     }
                 }
@@ -992,13 +1070,16 @@ where
                     forwarder,
                     None,
                     remote_exit,
+                    title_tracker,
                 );
             }
             continue;
         }
         let ack_due = bytes_since_ack >= et_core::keepalive::ACK_INTERVAL_BYTES
             && !remote_exit.session_ended();
-        if !connection.write_pending() && !ack_due && (kept_input || input.contains(PollFlags::IN))
+        if !connection.write_pending()
+            && !ack_due
+            && (kept_input || (input.contains(PollFlags::IN) && !input.contains(PollFlags::NVAL)))
         {
             let mut bytes = [0u8; 65_472];
             let read_len = if binary_stdio {
@@ -1079,6 +1160,7 @@ where
                         forwarder,
                         None,
                         remote_exit,
+                        title_tracker,
                     );
                 }
             }
@@ -1143,6 +1225,7 @@ where
                     forwarder,
                     None,
                     remote_exit,
+                    title_tracker,
                 );
             }
             if probe {
@@ -1324,6 +1407,7 @@ fn route_server_packet(
     terminal_modes: &mut TerminalModeState,
     output: &crate::client_output::ConsoleOutput,
     remote_exit: &crate::client_terminal::RemoteExit,
+    mut title_tracker: Option<&mut crate::session_store::TitleTracker>,
 ) -> Result<DisplayOutcome, ClientError> {
     if packet.header() == TerminalPacketType::TerminalExitStatus as u8 {
         crate::client_terminal::note_exit_status(remote_exit, &packet);
@@ -1336,9 +1420,15 @@ fn route_server_packet(
             if binary_stdio || is_stderr {
                 return crate::client_terminal::write_binary_stdio(is_stderr, bytes);
             }
-            output
+            let admitted = output
                 .try_write(bytes, terminal_modes)
-                .map_err(|error| terminal_io("writing terminal output", error))
+                .map_err(|error| terminal_io("writing terminal output", error))?;
+            if admitted {
+                if let Some(tracker) = title_tracker.as_deref_mut() {
+                    tracker.observe(bytes);
+                }
+            }
+            Ok(admitted)
         })?;
         if binary_stdio {
             if let DisplayOutcome::Displayed { .. } = outcome {
@@ -1371,6 +1461,7 @@ fn finish_remote_completion(
     forwarder: &mut Forwarder,
     current_outbound: Option<et_core::packet::Packet>,
     remote_exit: &crate::client_terminal::RemoteExit,
+    mut title_tracker: Option<&mut crate::session_store::TitleTracker>,
 ) -> Result<i32, ClientError> {
     let mut retained = RetainedCompletion::new(pending_output, pending_forward.pop_front());
     let mut output_progress = output
@@ -1394,6 +1485,7 @@ fn finish_remote_completion(
                 terminal_modes,
                 &output,
                 remote_exit,
+                title_tracker.as_deref_mut(),
             )? {
                 DisplayOutcome::Displayed { .. } => Ok(None),
                 DisplayOutcome::Pending(packet) => Ok(Some(packet)),

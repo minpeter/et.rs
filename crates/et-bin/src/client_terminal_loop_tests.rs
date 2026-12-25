@@ -96,6 +96,7 @@ fn pump_services_inbound_while_forwarding_peer_refuses_to_read() {
                 hangup: &crate::client_hangup::HangupClose::disabled(),
                 remote_exit: &crate::client_terminal::RemoteExit::new(false),
                 stdio_forward: false,
+                title_tracker: None,
             },
             &mut forwarder,
             |_| {
@@ -184,6 +185,7 @@ fn saturated_forwarding_upload_yields_to_terminal_input() {
                 hangup: &crate::client_hangup::HangupClose::disabled(),
                 remote_exit: &crate::client_terminal::RemoteExit::new(false),
                 stdio_forward: false,
+                title_tracker: None,
             },
             &mut forwarder,
             |_| Ok(ReconnectOutcome::SessionEnded),
@@ -256,6 +258,7 @@ fn pending_frame_does_not_spin_on_hung_up_resize_wake() {
             hangup: &crate::client_hangup::HangupClose::disabled(),
             remote_exit: &crate::client_terminal::RemoteExit::new(false),
             stdio_forward: false,
+            title_tracker: None,
         },
         &mut Forwarder::start(Vec::new()).unwrap(),
         |_| Ok(ReconnectOutcome::SessionEnded),
@@ -320,6 +323,7 @@ fn close_on_hangup_sends_terminal_close_and_exits_the_loop() {
             hangup: &hangup,
             remote_exit: &crate::client_terminal::RemoteExit::new(false),
             stdio_forward: false,
+            title_tracker: None,
         },
         &mut et_net::forward::Forwarder::start(Vec::new()).unwrap(),
         |_| panic!("hangup close must not reconnect"),
@@ -421,6 +425,7 @@ fn run_exit_pump<R, F>(
             hangup: &crate::client_hangup::HangupClose::disabled(),
             remote_exit: &crate::client_terminal::RemoteExit::new(true),
             stdio_forward,
+            title_tracker: None,
         },
         &mut Forwarder::start(Vec::new()).unwrap(),
         reconnect,
@@ -709,6 +714,7 @@ fn non_tty_eof_or_read_error_disables_input_but_keeps_keepalive_forwarding_and_r
                     hangup: &crate::client_hangup::HangupClose::disabled(),
                     remote_exit: &crate::client_terminal::RemoteExit::new(false),
                     stdio_forward: false,
+                    title_tracker: None,
                 },
                 &mut Forwarder::start(Vec::new()).unwrap(),
                 |connection| {
@@ -822,6 +828,7 @@ fn silent_link_reconnects_two_intervals_after_the_last_packet_even_while_typing(
             hangup: &crate::client_hangup::HangupClose::disabled(),
             remote_exit: &crate::client_terminal::RemoteExit::new(false),
             stdio_forward: false,
+            title_tracker: None,
         },
         &mut Forwarder::start(Vec::new()).unwrap(),
         |_connection| {
@@ -895,6 +902,7 @@ fn packets_buffered_by_recovery_are_handled_without_waiting_for_socket_readiness
                 hangup: &crate::client_hangup::HangupClose::disabled(),
                 remote_exit: &crate::client_terminal::RemoteExit::new(false),
                 stdio_forward: false,
+                title_tracker: None,
             },
             &mut Forwarder::start(Vec::new()).unwrap(),
             |connection| {
@@ -1116,6 +1124,7 @@ fn pending_console_output_does_not_block_terminal_input() {
             &mut modes,
             &output,
             &crate::client_terminal::RemoteExit::new(false),
+            None,
         )
         .unwrap(),
         DisplayOutcome::Pending(_)
@@ -1187,6 +1196,7 @@ fn remote_completion_bounds_a_retained_packet_behind_stalled_output() {
                 &mut forwarder,
                 None,
                 &crate::client_terminal::RemoteExit::new(false),
+                None,
             ))
             .unwrap();
     });
@@ -1232,6 +1242,7 @@ fn remote_completion_attempts_retained_output_before_draining() {
         &mut forwarder,
         None,
         &crate::client_terminal::RemoteExit::new(false),
+        None,
     )
     .unwrap_err();
 
@@ -1324,6 +1335,7 @@ fn forwards_accepted_while_reconnecting_write_no_destination_request() {
             hangup: &crate::client_hangup::HangupClose::disabled(),
             remote_exit: &crate::client_terminal::RemoteExit::new(false),
             stdio_forward: false,
+            title_tracker: None,
         },
         &mut forwarder,
         |_connection| {

@@ -1735,10 +1735,13 @@ fn finish_remote_completion(
                 );
             }
         }
-        if let Some(packet) = forwarder
+        while let Some(packet) = forwarder
             .try_outbound()
             .map_err(|error| terminal_text(error.to_string()))?
         {
+            if et_net::forward::is_benign_teardown_packet(&packet) {
+                continue;
+            }
             let abandoned = forwarder
                 .shutdown_hard()
                 .map_err(|error| terminal_text(error.to_string()))?;

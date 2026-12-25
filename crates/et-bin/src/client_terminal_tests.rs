@@ -182,6 +182,84 @@ fn outbound_forwarding_prevents_successful_remote_completion() {
     assert!(classify_forward_completion(Some(current), false).is_err());
     assert!(classify_forward_completion(None, true).is_err());
     assert!(classify_forward_completion(None, false).is_ok());
+
+    let data_packet = Packet::new(
+        TerminalPacketType::PortForwardData as u8,
+        et_core::proto::PortForwardData {
+            sourcetodestination: Some(false),
+            socketid: Some(7),
+            buffer: Some(b"payload".to_vec()),
+            error: None,
+            closed: Some(true),
+            half_close: None,
+            window: None,
+        }
+        .encode_to_vec(),
+    );
+    assert!(classify_forward_completion(Some(data_packet), false).is_err());
+
+    let error_packet = Packet::new(
+        TerminalPacketType::PortForwardData as u8,
+        et_core::proto::PortForwardData {
+            sourcetodestination: Some(false),
+            socketid: Some(7),
+            buffer: None,
+            error: Some("reset".to_owned()),
+            closed: Some(true),
+            half_close: None,
+            window: None,
+        }
+        .encode_to_vec(),
+    );
+    assert!(classify_forward_completion(Some(error_packet), false).is_err());
+
+    let benign_eof = Packet::new(
+        TerminalPacketType::PortForwardData as u8,
+        et_core::proto::PortForwardData {
+            sourcetodestination: Some(false),
+            socketid: Some(7),
+            buffer: None,
+            error: None,
+            closed: Some(true),
+            half_close: None,
+            window: None,
+        }
+        .encode_to_vec(),
+    );
+    assert!(classify_forward_completion(Some(benign_eof), false).is_ok());
+
+    let benign_half_close = Packet::new(
+        TerminalPacketType::PortForwardData as u8,
+        et_core::proto::PortForwardData {
+            sourcetodestination: Some(false),
+            socketid: Some(7),
+            buffer: None,
+            error: None,
+            closed: None,
+            half_close: Some(true),
+            window: None,
+        }
+        .encode_to_vec(),
+    );
+    assert!(classify_forward_completion(Some(benign_half_close), false).is_ok());
+
+    let benign_credit = Packet::new(
+        TerminalPacketType::PortForwardData as u8,
+        et_core::proto::PortForwardData {
+            sourcetodestination: Some(false),
+            socketid: Some(7),
+            buffer: None,
+            error: None,
+            closed: None,
+            half_close: None,
+            window: Some(et_core::proto::PortForwardWindow {
+                bytes: Some(65536),
+                packets: Some(16),
+            }),
+        }
+        .encode_to_vec(),
+    );
+    assert!(classify_forward_completion(Some(benign_credit), false).is_ok());
 }
 
 #[test]

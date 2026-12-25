@@ -395,7 +395,10 @@ pub(crate) fn classify_forward_completion(
     current_outbound: Option<et_core::packet::Packet>,
     abandoned: bool,
 ) -> Result<(), ClientError> {
-    if current_outbound.is_some() || abandoned {
+    let has_undeliverable_outbound = current_outbound
+        .as_ref()
+        .is_some_and(|packet| !et_net::forward::is_benign_teardown_packet(packet));
+    if has_undeliverable_outbound || abandoned {
         return Err(terminal_text(
             "remote session ended with undeliverable outbound forwarding data",
         ));

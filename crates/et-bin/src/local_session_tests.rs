@@ -771,3 +771,35 @@ fn passenger_poll_nval_falls_back_to_readable_tty_output_and_disables_when_unpol
     let mut descriptors = Vec::new();
     assert_eq!(runtime.poll_descriptors(&mut descriptors), None);
 }
+
+#[test]
+fn prepare_allows_no_remote_command_against_winserver_but_rejects_ctl_and_mux() {
+    let dir = Directory::new();
+    let sock = dir.0.join("mux.sock");
+
+    let tunnel_only =
+        ClientArgs::try_parse_from(["et", "-N", "--winserver", "--tunnel", "8080:80", "winhost"])
+            .unwrap();
+    assert!(prepare(&tunnel_only).unwrap().is_some());
+
+    let mut ctl = ClientArgs::try_parse_from(["et", "--ctl", "--winserver", "winhost"]).unwrap();
+    ctl.session_name = Some("win-ctl".to_owned());
+    assert!(matches!(
+        prepare(&ctl),
+        Err(ClientError::Unsupported(message)) if message.contains("POSIX shell")
+    ));
+
+    let mux = ClientArgs::try_parse_from([
+        "et",
+        "-M",
+        "-S",
+        sock.to_str().unwrap(),
+        "--winserver",
+        "winhost",
+    ])
+    .unwrap();
+    assert!(matches!(
+        prepare(&mux),
+        Err(ClientError::Unsupported(message)) if message.contains("POSIX shell")
+    ));
+}

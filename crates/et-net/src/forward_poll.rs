@@ -2093,7 +2093,12 @@ impl Engine {
     /// Stop everything. Returns whether packets the session never drained
     /// were abandoned.
     pub(crate) fn finish(&mut self, hard: bool) -> bool {
-        let abandoned = self.queued();
+        let abandoned = self
+            .worker
+            .engine_priority
+            .iter()
+            .chain(self.worker.engine_outbound.iter())
+            .any(crate::forward::is_abandoned_outbound);
         self.worker.engine_priority.clear();
         self.worker.engine_outbound.clear();
         self.worker.engine_outbound_bytes = 0;

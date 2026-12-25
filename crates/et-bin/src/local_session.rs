@@ -253,9 +253,10 @@ pub fn prepare(args: &ClientArgs) -> Result<Option<Prepared>, ClientError> {
     if !enabled(args) {
         return Ok(None);
     }
+    let needs_posix_shell = args.ctl || mux::master(args);
     if (args.no_pty && !args.no_remote_command)
         || args.stdio_forward.is_some()
-        || args.remote_is_windows()
+        || (needs_posix_shell && args.remote_is_windows())
     {
         return Err(ClientError::Unsupported(
             "local mux/control sessions require a POSIX shell (no -T/-W)",

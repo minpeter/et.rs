@@ -218,14 +218,18 @@ fn shell_command(script: &str) -> Command {
     }
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+
         let shell = std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_owned());
-        let flag = if shell.to_ascii_lowercase().contains("cmd") {
-            "/c"
+        let mut command = Command::new(&shell);
+        if shell.to_ascii_lowercase().contains("cmd") {
+            // cmd.exe /S /C "<script>" strips exactly the outer quote pair and
+            // executes <script> verbatim without MSVC \" escaping mangling
+            // internal quotes (e.g. quoted paths or PowerShell -Command args).
+            command.arg("/S").arg("/C").raw_arg(format!("\"{script}\""));
         } else {
-            "-c"
-        };
-        let mut command = Command::new(shell);
-        command.arg(flag).arg(script);
+            command.arg("-c").arg(script);
+        }
         command
     }
 }

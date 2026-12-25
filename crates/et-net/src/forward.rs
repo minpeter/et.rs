@@ -12,7 +12,8 @@ use crossbeam_channel as channel;
 use std::time::{Duration, Instant};
 
 use et_core::packet::Packet;
-use et_core::proto::{PortForwardSourceRequest, TerminalPacketType};
+use et_core::proto::{PortForwardData, PortForwardSourceRequest, TerminalPacketType};
+use prost::Message;
 
 use crate::forward_endpoint::{Endpoint, ResolvedEndpoint};
 use crate::forward_io::BoundSource;
@@ -48,6 +49,35 @@ pub const FORWARD_TIMEOUT_SENTINEL: &str = "\nET_ERR:FORWARD_TIMEOUT";
 
 pub fn encode_forward_timeout(message: &str) -> String {
     format!("{message}{FORWARD_TIMEOUT_SENTINEL}")
+}
+
+/// Returns true when an outbound forwarding packet carries no user payload
+/// bytes and no error — only a clean EOF/close notification or a receive-window
+/// credit update. Dropping such a control packet after the remote session has
+/// already ended cleanly (for example, `ssh-agent` closing right as `ssh-add`
+/// exits) loses no forwarding data.
+pub fn is_benign_teardown_packet(packet: &Packet) -> bool {
+    if packet.header() != TerminalPacketType::PortForwardData as u8 {
+        return false;
+    }
+    let Ok(data) = PortForwardData::decode(packet.payload()) else {
+        return false;
+    };
+    let has_data = data
+        .buffer
+        .as_deref()
+        .is_some_and(|bytes| !bytes.is_empty());
+    let has_error = data.error.as_deref().is_some_and(|msg| !msg.is_empty());
+    !has_data
+        && !has_error
+        && (data.closed == Some(true) || data.half_close == Some(true) || data.window.is_some())
+}
+
+pub(crate) fn is_abandoned_outbound(entry: &Outbound) -> bool {
+    match entry {
+        Ok(packet) => !is_benign_teardown_packet(packet),
+        Err(_) => true,
+    }
 }
 
 pub fn decode_forward_timeout(message: &str) -> Option<&str> {
@@ -1635,8 +1665,7 @@ impl Forwarder {
     pub fn shutdown_hard(&mut self) -> Result<bool, ForwardError> {
         self.shutdown.store(true, Ordering::Release);
         self.cancel.take();
-        let mut abandoned =
-            !self.commands.is_empty() || !self.priority.is_empty() || !self.outbound.is_empty();
+        let mut abandoned = !self.commands.is_empty();
         self.commands.shutdown();
         self.retire_listeners();
         #[cfg(unix)]
@@ -1646,11 +1675,11 @@ impl Forwarder {
         if let Some(worker) = self.worker.take() {
             worker.join().map_err(|_| ForwardError::Unavailable)?;
         }
-        while self.outbound.try_recv().is_ok() {
-            abandoned = true;
+        while let Ok(entry) = self.outbound.try_recv() {
+            abandoned |= is_abandoned_outbound(&entry);
         }
-        while self.priority.try_recv().is_ok() {
-            abandoned = true;
+        while let Ok(entry) = self.priority.try_recv() {
+            abandoned |= is_abandoned_outbound(&entry);
         }
         if !self.commands.is_empty() {
             abandoned = true;

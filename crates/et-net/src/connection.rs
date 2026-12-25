@@ -122,6 +122,20 @@ impl ConnectionReader {
         result
     }
 
+    /// Read one packet without blocking, decrypting live frames in place
+    /// inside the receive buffer and passing `(header, payload)` to `f`.
+    pub fn try_read_packet_with<R>(
+        &self,
+        f: impl FnOnce(u8, &[u8]) -> R,
+    ) -> Result<Option<R>, ConnError> {
+        let mut reader = lock_reader(&self.reader);
+        let result = crate::connection_nonblocking::try_read_with(&self.stream, &mut reader, f);
+        if result.is_err() {
+            reader.invalidate();
+        }
+        result
+    }
+
     pub fn has_buffered_read(&self) -> bool {
         lock_reader(&self.reader).has_buffered_data()
     }
@@ -134,7 +148,7 @@ fn lock_reader(reader: &Mutex<BackedReader>) -> MutexGuard<'_, BackedReader> {
 }
 
 pub struct PreparedWrite {
-    live: Option<(Arc<TcpStream>, Arc<Vec<u8>>, Duration)>,
+    live: Option<(Arc<TcpStream>, Arc<[u8]>, Duration)>,
 }
 
 #[derive(Debug)]
@@ -331,7 +345,7 @@ impl Connection {
     pub fn commit_write_packet(
         &mut self,
         reserved: et_core::backed_writer::ReservedWrite,
-        frame: Arc<Vec<u8>>,
+        frame: Arc<[u8]>,
     ) -> PreparedWrite {
         let live_stream = self.writer.connected().then(|| Arc::clone(&self.stream));
         let (header, payload_len) = (reserved.header(), reserved.payload_len());
@@ -516,6 +530,20 @@ impl Connection {
 
     pub fn try_read_packet(&mut self) -> Result<Option<Packet>, ConnError> {
         let result = crate::connection_nonblocking::try_read(&self.stream, &mut self.reader());
+        if result.is_err() {
+            self.disconnect();
+        }
+        result
+    }
+
+    /// Read one packet without blocking, decrypting live frames in place
+    /// inside the receive buffer and passing `(header, payload)` to `f`.
+    pub fn try_read_packet_with<R>(
+        &mut self,
+        f: impl FnOnce(u8, &[u8]) -> R,
+    ) -> Result<Option<R>, ConnError> {
+        let result =
+            crate::connection_nonblocking::try_read_with(&self.stream, &mut self.reader(), f);
         if result.is_err() {
             self.disconnect();
         }

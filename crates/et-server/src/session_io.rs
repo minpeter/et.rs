@@ -37,8 +37,30 @@ impl ActiveSession {
             .is_ok_and(|reader| reader.has_buffered_read())
     }
 
+    fn observe_terminal_input(&self, header: u8, payload: &[u8]) -> Result<(), SessionError> {
+        if self.pipe_mode || header != et_core::proto::TerminalPacketType::TerminalBuffer as u8 {
+            return Ok(());
+        }
+        let Some(flow) = self.output_flow() else {
+            return Ok(());
+        };
+        if let Some((bytes, _)) = et_core::packet::decode_terminal_buffer(payload) {
+            flow.observe_input(bytes)?;
+        } else {
+            use prost::Message;
+            let input = et_core::proto::TerminalBuffer::decode(payload).map_err(|error| {
+                SessionError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+            })?;
+            if let Some(bytes) = input.buffer {
+                flow.observe_input(&bytes)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Read through the receive half: the output writer keeps the connection
     /// lock for its frames, and recovery swaps this handle only between reads.
+    #[cfg_attr(unix, allow(dead_code))]
     pub(crate) fn try_read_packet(&self) -> Result<Option<et_core::packet::Packet>, SessionError> {
         let packet = self
             .reader
@@ -46,30 +68,31 @@ impl ActiveSession {
             .map_err(|_| SessionError::Unavailable)?
             .try_read_packet()
             .map_err(SessionError::Connection)?;
-        if !self.pipe_mode {
-            if let (Some(flow), Some(packet)) = (self.output_flow(), packet.as_ref()) {
-                if packet.header() == et_core::proto::TerminalPacketType::TerminalBuffer as u8 {
-                    if let Some((bytes, _)) =
-                        et_core::packet::decode_terminal_buffer(packet.payload())
-                    {
-                        flow.observe_input(bytes)?;
-                    } else {
-                        use prost::Message;
-                        let input = et_core::proto::TerminalBuffer::decode(packet.payload())
-                            .map_err(|error| {
-                                SessionError::Io(std::io::Error::new(
-                                    std::io::ErrorKind::InvalidData,
-                                    error,
-                                ))
-                            })?;
-                        if let Some(bytes) = input.buffer {
-                            flow.observe_input(&bytes)?;
-                        }
-                    }
-                }
-            }
+        if let Some(packet) = packet.as_ref() {
+            self.observe_terminal_input(packet.header(), packet.payload())?;
         }
         Ok(packet)
+    }
+
+    /// Zero-copy receive through the reader's in-place decryption buffer:
+    /// `f` inspects `(header, payload)` directly before the buffer advances,
+    /// avoiding a `Vec<u8>` copy for packets consumed inline (such as
+    /// `PortForwardData` and `KeepAlive`).
+    #[cfg(unix)]
+    pub(crate) fn try_read_packet_with<R>(
+        &self,
+        f: impl FnOnce(u8, &[u8]) -> Result<R, SessionError>,
+    ) -> Result<Option<R>, SessionError> {
+        let outcome = self
+            .reader
+            .lock()
+            .map_err(|_| SessionError::Unavailable)?
+            .try_read_packet_with(|header, payload| {
+                self.observe_terminal_input(header, payload)?;
+                f(header, payload)
+            })
+            .map_err(SessionError::Connection)?;
+        outcome.transpose()
     }
 
     /// Whether the client input just read flushed output on interrupt. The

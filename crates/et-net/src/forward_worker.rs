@@ -30,6 +30,11 @@ use et_core::proto::SocketEndpoint;
 
 const MAX_ACTIVE_SOCKETS: usize = 256;
 pub(crate) const MAX_DATA_PACKET: usize = 64 * 1024;
+/// Maximum byte length of a `PortForwardData` protobuf header prefix
+/// (`sourcetodestination` + `socketid` varint + `buffer` length varint),
+/// reserved immediately ahead of socket reads in `Worker::read_scratch`.
+#[cfg(unix)]
+pub(crate) const READ_PREFIX_HEADROOM: usize = 24;
 /// Accepted forwards parked until a destination response. A withholding peer
 /// must not exhaust the process by leaving this set unbounded.
 pub(crate) const MAX_UNASSIGNED_FDS: usize = 128;
@@ -705,6 +710,42 @@ pub(crate) struct WorkerChannels {
     pub(crate) spill_pending: Arc<AtomicBool>,
 }
 
+/// Build a session-driven [`poll::Engine`] inline on the caller's thread
+/// without spawning an `et-forwarding` OS thread or handover wake pipe.
+#[cfg(unix)]
+pub(crate) fn build_inline_engine(
+    sources: Vec<BoundSource>,
+    channels: WorkerChannels,
+    session_user: Option<(u32, u32)>,
+) -> Result<poll::Engine, ForwardError> {
+    let WorkerChannels {
+        peer_connected,
+        receiver: commands,
+        sender: command_sender,
+        outbound,
+        priority,
+        cancel,
+        abandoned,
+        stdio_open,
+        next_client_fd,
+        listeners,
+        handover,
+        wake_signalled,
+        spill_pending,
+    } = channels;
+    let _ = handover;
+    let mut worker = Worker::new(command_sender, outbound, priority, None, cancel, abandoned)?;
+    worker.peer_connected = peer_connected;
+    worker.listeners = listeners;
+    worker.next_client_fd = next_client_fd;
+    worker.wake_signalled = wake_signalled;
+    worker.spill_pending = spill_pending;
+    worker.session_user = session_user;
+    worker.stdio_open = stdio_open;
+    worker.start_sources(sources)?;
+    Ok(poll::Engine::new(worker, commands))
+}
+
 /// Run the forwarding worker until shutdown. On Unix the worker may instead
 /// hand its whole state to the session loop (see [`poll::Engine`]); the
 /// thread then ends without tearing anything down.
@@ -852,7 +893,7 @@ struct Worker {
     #[cfg(unix)]
     pub(super) handover_pending: bool,
     #[cfg(unix)]
-    outbound_wake: Arc<UnixStream>,
+    outbound_wake: Option<Arc<UnixStream>>,
     /// Outbound packets the poll loop could not hand to the session because
     /// the channel was full. Drained before new socket reads so ordering holds.
     #[cfg(unix)]
@@ -886,7 +927,7 @@ struct Worker {
     #[cfg(unix)]
     held: std::collections::VecDeque<(Role, i32, Vec<u8>)>,
     #[cfg(unix)]
-    read_scratch: Box<[u8; crate::forward_io::READ_CHUNK]>,
+    read_scratch: Box<[u8; READ_PREFIX_HEADROOM + crate::forward_io::READ_CHUNK]>,
     /// Window the peer advertised for a socket still being connected, held
     /// until the socket becomes active and credit can be attached to it.
     pending_windows: HashMap<i32, Option<FlowWindow>>,
@@ -950,10 +991,12 @@ impl Worker {
         abandoned: Arc<AtomicBool>,
     ) -> Result<Self, ForwardError> {
         #[cfg(unix)]
-        let outbound_wake = {
-            let wake = outbound_wake.ok_or(ForwardError::Unavailable)?;
-            wake.set_nonblocking(true).map_err(ForwardError::Io)?;
-            Arc::new(wake)
+        let outbound_wake = match outbound_wake {
+            Some(wake) => {
+                wake.set_nonblocking(true).map_err(ForwardError::Io)?;
+                Some(Arc::new(wake))
+            }
+            None => None,
         };
         Ok(Self {
             commands,
@@ -1004,7 +1047,7 @@ impl Worker {
             #[cfg(unix)]
             held: std::collections::VecDeque::new(),
             #[cfg(unix)]
-            read_scratch: Box::new([0u8; crate::forward_io::READ_CHUNK]),
+            read_scratch: Box::new([0u8; READ_PREFIX_HEADROOM + crate::forward_io::READ_CHUNK]),
             pending_windows: HashMap::new(),
             threads: Vec::new(),
             next_socket_id: 1,
@@ -1079,7 +1122,12 @@ impl Worker {
                     self.commands.clone(),
                     self.cancel.clone(),
                     self.next_client_fd.clone(),
-                    (self.stdio_open.clone(), self.outbound_wake.try_clone().ok()),
+                    (
+                        self.stdio_open.clone(),
+                        self.outbound_wake
+                            .as_ref()
+                            .and_then(|wake| wake.try_clone().ok()),
+                    ),
                 )
                 .map_err(ForwardError::Io)?;
                 self.push_thread(handle);

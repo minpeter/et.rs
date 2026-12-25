@@ -10,7 +10,7 @@ use et_core::packet::Packet;
 use et_core::proto::{TerminalInfo, TerminalPacketType};
 use et_net::connection::ConnError;
 use et_net::forward::{is_forward_packet, Forwarder};
-use et_net::local_packet::{LocalPacketDecoder, RouterFraming, RouterHead};
+use et_net::local_packet::{BufferedLocalPacketDecoder, RouterFraming, RouterHead};
 use prost::Message;
 #[cfg(unix)]
 use rustix::event::{poll, PollFd, PollFlags};
@@ -225,7 +225,7 @@ fn run_mode_poll(
     terminal.set_nonblocking(true).map_err(SessionError::Io)?;
     let mut wake = session.take_wake_reader()?;
     wake.set_nonblocking(true).map_err(SessionError::Io)?;
-    let mut decoder = LocalPacketDecoder::new();
+    let mut decoder = BufferedLocalPacketDecoder::new();
     let framing = mode.framing();
     let (mut connected, mut connection_generation) = session.connection_state()?;
     session.note_bridge_generation(connection_generation)?;
@@ -311,10 +311,12 @@ fn run_mode_poll(
             }
         }
         let polled_generation = cached_client.as_ref().map(|(_, gen)| *gen);
+        let has_buffered_terminal = !held_terminal.is_empty() || decoder.has_buffered_packet();
+        let terminal_can_buffer =
+            pending_terminal.is_none() && session.can_buffer_write((READ_BUFFER * 2) as i64)?;
+        let terminal_buffered = has_buffered_terminal && terminal_can_buffer;
         let terminal_flags = terminal_poll_flags(
-            pending_terminal.is_none()
-                && held_terminal.is_empty()
-                && session.can_buffer_write((READ_BUFFER * 2) as i64)?,
+            !has_buffered_terminal && terminal_can_buffer,
             pending_local.is_some() || sockets.wants_write(),
             terminal_closing,
         );
@@ -332,14 +334,16 @@ fn run_mode_poll(
                 // Darwin also rechecks a lost client every 10ms; elsewhere the
                 // disconnect deadline below bounds a disconnected wait.
                 !pending_forward.is_empty() || (cfg!(target_os = "macos") && !connected),
-                client_buffered
-                    || (pending_terminal.is_none()
-                        && !held_terminal.is_empty()
-                        && session.can_buffer_write((READ_BUFFER * 2) as i64)?),
+                client_buffered,
             ),
             output_state.deadline,
             output_state.wake,
         );
+        if terminal_buffered {
+            // Drain already-buffered terminal packets immediately even when
+            // client reads are blocked (e.g. while disconnected).
+            client_policy.1 = Some(Duration::ZERO);
+        }
         // A write above may have found the client gone: hold forwards
         // accepted while this loop waits (EternalTerminal #917).
         forwarder.set_peer_connected(connected);
@@ -358,7 +362,7 @@ fn run_mode_poll(
         let (terminal_events, wake_events, forward_events, client_events, ready) = wait(
             &terminal,
             &wake,
-            forwarder.wake().map_err(forward_error)?,
+            forwarder.wake_if_threaded(),
             cached_client.as_ref().map(|(stream, _)| stream),
             terminal_flags,
             client_policy,
@@ -412,8 +416,8 @@ fn run_mode_poll(
             sockets.flush(&terminal);
         }
         if pending_terminal.is_none()
-            && (!terminal_eof || !held_terminal.is_empty())
-            && ((!held_terminal.is_empty()
+            && (!terminal_eof || !held_terminal.is_empty() || decoder.has_buffered_packet())
+            && (((!held_terminal.is_empty() || decoder.has_buffered_packet())
                 && session.can_buffer_write((READ_BUFFER * 2) as i64)?)
                 || terminal_closing
                 || terminal_events.contains(PollFlags::IN)
@@ -424,10 +428,7 @@ fn run_mode_poll(
                 let next = match held_terminal.pop_front() {
                     Some(packet) => Ok(Some(packet)),
                     None => match read_terminal_packet(&mut terminal, &mut decoder) {
-                        Ok(Some(packet)) => {
-                            decoder = LocalPacketDecoder::new();
-                            accept_terminal_packet(&session, mode, packet)
-                        }
+                        Ok(Some(packet)) => accept_terminal_packet(&session, mode, packet),
                         Ok(None) => break,
                         Err(SessionError::Io(error))
                             if (terminal_closing || decoder.is_empty())
@@ -460,7 +461,6 @@ fn run_mode_poll(
                             {
                                 match read_terminal_packet(&mut terminal, &mut decoder) {
                                     Ok(Some(raw)) => {
-                                        decoder = LocalPacketDecoder::new();
                                         let Some(accepted) =
                                             accept_terminal_packet(&session, mode, raw)?
                                         else {
@@ -520,7 +520,11 @@ fn run_mode_poll(
                 }
             }
         }
-        if terminal_eof && pending_terminal.is_none() && held_terminal.is_empty() {
+        if terminal_eof
+            && pending_terminal.is_none()
+            && held_terminal.is_empty()
+            && !decoder.has_buffered_packet()
+        {
             finish_killed_session(&session);
             return Ok(());
         }
@@ -545,13 +549,85 @@ fn run_mode_poll(
             && pending_local.is_none()
         {
             client_buffered = false;
+            let mut forward_in_batch = 0usize;
             for index in 0..CLIENT_READ_BATCH {
-                let read_packet = match session.try_read_packet() {
+                enum ClientReadItem {
+                    ForwardHandled,
+                    KeepAliveAck(Option<i64>),
+                    Packet(Packet),
+                }
+                let read_result = session.try_read_packet_with(|header, payload| {
+                    if mode != BridgeMode::Jumphost && is_forward_packet(header) {
+                        if pending_forward.is_empty()
+                            && forwarder
+                                .try_receive_slice(header, payload)
+                                .map_err(forward_error)?
+                        {
+                            return Ok(ClientReadItem::ForwardHandled);
+                        }
+                        return Ok(ClientReadItem::Packet(Packet::new(
+                            header,
+                            payload.to_vec(),
+                        )));
+                    }
+                    if mode != BridgeMode::Jumphost && header == TerminalPacketType::KeepAlive as u8
+                    {
+                        return Ok(ClientReadItem::KeepAliveAck(
+                            et_core::keepalive::decode_ack(payload),
+                        ));
+                    }
+                    Ok(ClientReadItem::Packet(Packet::new(
+                        header,
+                        payload.to_vec(),
+                    )))
+                });
+                let read_packet = match read_result {
+                    Ok(Some(ClientReadItem::ForwardHandled)) => {
+                        forward_in_batch += 1;
+                        if forward_in_batch >= 4 {
+                            forward_in_batch = 0;
+                            if pending_outbound.is_empty() && forwarder.has_fast_outbound() {
+                                client_buffered = true;
+                                break;
+                            }
+                        }
+                        true
+                    }
+                    Ok(Some(ClientReadItem::KeepAliveAck(ack))) => {
+                        let echo = match session.keepalive_echo(ack) {
+                            Ok(echo) => Some(echo),
+                            Err(error) => {
+                                if client_transport_error(
+                                    &error,
+                                    &session,
+                                    &mut connected,
+                                    &mut connection_generation,
+                                )? {
+                                    None
+                                } else {
+                                    return Err(error);
+                                }
+                            }
+                        };
+                        if let Some(echo) = echo {
+                            enqueue_outbound(
+                                &session,
+                                &mut pending_outbound,
+                                Packet::new(TerminalPacketType::KeepAlive as u8, echo),
+                                &mut connected,
+                                &mut connection_generation,
+                            )?;
+                            true
+                        } else {
+                            false
+                        }
+                    }
                     // Jumphost relays every packet verbatim to the jump
                     // terminal, which owns the destination connection.
-                    Ok(Some(packet)) if mode == BridgeMode::Jumphost => {
+                    Ok(Some(ClientReadItem::Packet(packet))) if mode == BridgeMode::Jumphost => {
                         let packet = jumphost_client_packet(&session, packet)?;
-                        let emitted = interrupt_emitted(&session, &terminal)?;
+                        let emitted =
+                            interrupt_emitted(&session, &terminal, decoder.buffered_bytes())?;
                         let mut frame =
                             PendingLocalFrame::new(packet, framing).map_err(SessionError::Io)?;
                         match frame.try_write(&mut terminal) {
@@ -575,7 +651,9 @@ fn run_mode_poll(
                         }
                         true
                     }
-                    Ok(Some(packet)) if is_forward_packet(packet.header()) => {
+                    Ok(Some(ClientReadItem::Packet(packet)))
+                        if is_forward_packet(packet.header()) =>
+                    {
                         pending_forward.push_back(packet);
                         if pending_forward.len() >= 4 {
                             flush_forwarding(&forwarder, &mut pending_forward)?;
@@ -586,7 +664,7 @@ fn run_mode_poll(
                         }
                         true
                     }
-                    Ok(Some(packet)) => {
+                    Ok(Some(ClientReadItem::Packet(packet))) => {
                         let forwarded = match forward_client_packet(&session, packet) {
                             Ok(forwarded) => Some(forwarded),
                             Err(error) => {
@@ -605,7 +683,11 @@ fn run_mode_poll(
                         if let Some(forwarded) = forwarded {
                             match forwarded {
                                 ClientForward::ToTerminal(packet) => {
-                                    let emitted = interrupt_emitted(&session, &terminal)?;
+                                    let emitted = interrupt_emitted(
+                                        &session,
+                                        &terminal,
+                                        decoder.buffered_bytes(),
+                                    )?;
                                     if !terminal_input_closed {
                                         let mut frame = PendingLocalFrame::new(packet, framing)
                                             .map_err(SessionError::Io)?;
@@ -705,8 +787,39 @@ fn run_mode_poll(
             )?;
         }
         // Service whatever this iteration's poll recorded (it also releases
-        // the descriptors); drain only while the transport has room.
-        let fast_ready = forwarder.service_fast_poll(&mut fast_poll) && pending_outbound.is_empty();
+        // the descriptors); encrypt forwarding data directly from scratch when
+        // nothing is queued, and drain any remaining engine outbound queue.
+        let fast_ready = if pending_outbound.is_empty() {
+            let mut direct_disconnected = false;
+            let service_result =
+                forwarder.service_fast_poll_with(&mut fast_poll, |header, payload| {
+                    if !connected || direct_disconnected {
+                        return Ok(false);
+                    }
+                    match output.try_send_direct_slice(header, payload)? {
+                        crate::session::DirectSendOutcome::Sent { disconnected } => {
+                            if disconnected {
+                                direct_disconnected = true;
+                            }
+                            Ok(true)
+                        }
+                        crate::session::DirectSendOutcome::Fallback { disconnected } => {
+                            if disconnected {
+                                direct_disconnected = true;
+                            }
+                            Ok(false)
+                        }
+                    }
+                });
+            if direct_disconnected {
+                (connected, connection_generation) = session.connection_state()?;
+                forwarder.set_peer_connected(connected);
+            }
+            service_result?
+        } else {
+            let _ = forwarder.service_fast_poll(&mut fast_poll);
+            false
+        };
         if pending_outbound.is_empty()
             && (resume_outbound_drain
                 || fast_ready
@@ -746,7 +859,7 @@ fn run_mode_windows(
     terminal.set_nonblocking(true).map_err(SessionError::Io)?;
     let mut wake = session.take_wake_reader()?;
     wake.set_nonblocking(true).map_err(SessionError::Io)?;
-    let mut decoder = LocalPacketDecoder::new();
+    let mut decoder = BufferedLocalPacketDecoder::new();
     let framing = mode.framing();
     let (mut connected, mut connection_generation) = session.connection_state()?;
     session.note_bridge_generation(connection_generation)?;
@@ -840,7 +953,6 @@ fn run_mode_windows(
                     Ok(Some(packet)) => {
                         // A refused packet still counts as terminal progress.
                         progress = true;
-                        decoder = LocalPacketDecoder::new();
                         accept_terminal_packet(&session, mode, packet)
                     }
                     other => other,
@@ -1203,7 +1315,7 @@ fn connection_ended(error: &io::Error) -> bool {
 fn wait(
     terminal: &LocalStream,
     wake: &LocalStream,
-    forward_wake: &LocalStream,
+    forward_wake: Option<&LocalStream>,
     client: Option<&std::net::TcpStream>,
     terminal_flags: Option<PollFlags>,
     client_policy: (PollFlags, Option<Duration>),
@@ -1223,10 +1335,15 @@ fn wait(
     let timeout = timeout.map(|duration| {
         Timespec::try_from(duration).expect("forwarding retry duration fits timespec")
     });
-    let mut descriptors = vec![
-        PollFd::new(wake, PollFlags::IN | PollFlags::HUP),
-        PollFd::new(forward_wake, PollFlags::IN | PollFlags::HUP),
-    ];
+    let mut descriptors = Vec::with_capacity(8);
+    descriptors.push(PollFd::new(wake, PollFlags::IN | PollFlags::HUP));
+    let forward_wake_index = if let Some(forward_wake) = forward_wake {
+        let index = descriptors.len();
+        descriptors.push(PollFd::new(forward_wake, PollFlags::IN | PollFlags::HUP));
+        Some(index)
+    } else {
+        None
+    };
     // Queued terminal socket requests; the bridge drains it when it flushes.
     if let Some(socket_wake) = socket_wake.as_ref() {
         descriptors.push(PollFd::new(socket_wake, PollFlags::IN));
@@ -1259,10 +1376,14 @@ fn wait(
         Some(_) => descriptors[terminal_index].revents(),
         None => PollFlags::empty(),
     };
+    let forward_events = match forward_wake_index {
+        Some(index) => descriptors[index].revents(),
+        None => PollFlags::empty(),
+    };
     Ok((
         terminal_events,
         descriptors[0].revents(),
-        descriptors[1].revents(),
+        forward_events,
         descriptors
             .get(client_index)
             .filter(|_| client.is_some())
@@ -1367,13 +1488,18 @@ fn forward_error(error: et_net::forward::ForwardError) -> SessionError {
 fn interrupt_emitted(
     session: &ActiveSession,
     terminal: &LocalStream,
+    buffered_bytes: usize,
 ) -> Result<Option<usize>, SessionError> {
     if !session.take_interrupt_drain()? {
         return Ok(None);
     }
     let emitted =
         rustix::io::ioctl_fionread(terminal).map_err(|error| SessionError::Io(error.into()))?;
-    Ok(Some(usize::try_from(emitted).unwrap_or(usize::MAX)))
+    Ok(Some(
+        usize::try_from(emitted)
+            .unwrap_or(usize::MAX)
+            .saturating_add(buffered_bytes),
+    ))
 }
 
 /// Client input that flushed queued output on interrupt is reaching the
@@ -1388,7 +1514,7 @@ fn drain_discard_terminal(
     session: &ActiveSession,
     mode: BridgeMode,
     terminal: &mut LocalStream,
-    decoder: &mut LocalPacketDecoder,
+    decoder: &mut BufferedLocalPacketDecoder,
     pending_terminal: &mut Option<Packet>,
     held_terminal: &mut VecDeque<Packet>,
     emitted: usize,
@@ -1413,7 +1539,6 @@ fn drain_discard_terminal(
     while drained < emitted.min(INTERRUPT_DRAIN_BYTES) {
         match read_terminal_packet(terminal, decoder) {
             Ok(Some(packet)) => {
-                *decoder = LocalPacketDecoder::new();
                 drained += LOCAL_PACKET_PREFIX + packet.wire_len();
                 if let Some(packet) = accept_terminal_packet(session, mode, packet)? {
                     sort(packet);
@@ -1432,9 +1557,13 @@ fn drain_discard_terminal(
 
 fn read_terminal_packet(
     terminal: &mut LocalStream,
-    decoder: &mut LocalPacketDecoder,
+    decoder: &mut BufferedLocalPacketDecoder,
 ) -> Result<Option<Packet>, SessionError> {
-    match decoder.read_from(terminal) {
+    #[cfg(unix)]
+    let result = decoder.read_from_fd(&*terminal);
+    #[cfg(windows)]
+    let result = decoder.read_from(terminal);
+    match result {
         Ok(packet) => Ok(packet),
         Err(et_net::local_packet::LocalPacketError::Io(error)) => Err(SessionError::Io(error)),
         Err(error) => Err(SessionError::Io(io::Error::new(

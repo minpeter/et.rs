@@ -560,31 +560,39 @@ fn handle_new(
         let registration = start.registration();
         (registration.uid, registration.gid)
     };
+    #[cfg(unix)]
+    let forward_start = et_net::forward::Forwarder::start_with_user_deadline_inline(
+        payload.reversetunnels.clone(),
+        Some(owner),
+        initialization_deadline - INITIALIZATION_RESPONSE_MARGIN,
+        core.forward_resolver.clone(),
+    );
+    #[cfg(windows)]
+    let forward_start = et_net::forward::Forwarder::start_with_user_deadline(
+        payload.reversetunnels.clone(),
+        Some(owner),
+        initialization_deadline - INITIALIZATION_RESPONSE_MARGIN,
+        core.forward_resolver.clone(),
+    );
     #[cfg_attr(windows, allow(unused_mut))]
-    let (mut forwarder, forward_environment) =
-        match et_net::forward::Forwarder::start_with_user_deadline(
-            payload.reversetunnels.clone(),
-            Some(owner),
-            initialization_deadline - INITIALIZATION_RESPONSE_MARGIN,
-            core.forward_resolver.clone(),
-        ) {
-            Ok(started) => started,
-            Err(error) => {
-                crate::diag::info(format!(
-                    "id={id}: reverse-tunnel setup failed for {peer}: {error}"
-                ));
-                let message = error.to_string();
-                if error.is_timeout() {
-                    send_initial_error(
-                        &mut connection,
-                        &et_net::forward::encode_forward_timeout(&message),
-                    );
-                } else {
-                    send_initial_error(&mut connection, &message);
-                }
-                return;
+    let (mut forwarder, forward_environment) = match forward_start {
+        Ok(started) => started,
+        Err(error) => {
+            crate::diag::info(format!(
+                "id={id}: reverse-tunnel setup failed for {peer}: {error}"
+            ));
+            let message = error.to_string();
+            if error.is_timeout() {
+                send_initial_error(
+                    &mut connection,
+                    &et_net::forward::encode_forward_timeout(&message),
+                );
+            } else {
+                send_initial_error(&mut connection, &message);
             }
-        };
+            return;
+        }
+    };
     #[cfg(unix)]
     let mut x11_authority = None;
     #[cfg_attr(windows, allow(unused_mut))]
@@ -832,7 +840,11 @@ fn run_jumphost(
         return;
     }
     // A jumphost session owns no local forwarding: the destination side does.
-    let Ok(forwarder) = et_net::forward::Forwarder::start(Vec::new()) else {
+    #[cfg(unix)]
+    let forwarder_result = et_net::forward::Forwarder::start_inline(Vec::new());
+    #[cfg(windows)]
+    let forwarder_result = et_net::forward::Forwarder::start(Vec::new());
+    let Ok(forwarder) = forwarder_result else {
         crate::diag::info(format!("id={id}: jumphost forwarder start failed"));
         let _ = active.shutdown();
         return;
@@ -1236,7 +1248,11 @@ fn resume_pty_session(
     if start.activate(active.clone()).is_err() {
         return;
     }
-    let Ok(forwarder) = et_net::forward::Forwarder::start(Vec::new()) else {
+    #[cfg(unix)]
+    let forwarder_result = et_net::forward::Forwarder::start_inline(Vec::new());
+    #[cfg(windows)]
+    let forwarder_result = et_net::forward::Forwarder::start(Vec::new());
+    let Ok(forwarder) = forwarder_result else {
         let _ = active.shutdown();
         return;
     };

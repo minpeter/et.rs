@@ -1,10 +1,13 @@
-//! A single replay-owned live frame, advanced without monopolizing the reader.
-use std::io;
+//! Replay-owned live frame(s), advanced without monopolizing the reader.
+use std::collections::VecDeque;
 #[cfg(windows)]
 use std::io::Write;
+use std::io::{self, IoSlice};
 use std::net::{Shutdown, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use et_core::backed_writer::WriterOutcome;
 
 use super::{ConnError, Connection, PreparedWrite, WritePacketError};
 use crate::connection_nonblocking::wait_writable;
@@ -13,6 +16,7 @@ use crate::connection_nonblocking::wait_writable;
 // Sized above a full 64 KiB framed forwarding packet (65,558 bytes) so an ordinary
 // data packet never spills 22 leftover bytes across an extra poll/advance cycle.
 const WRITE_QUANTUM: usize = 256 * 1024;
+const MAX_BATCH_SLICES: usize = 16;
 
 /// What the peer has sent so far: packets this side read (reader sequence)
 /// and bytes still queued unread in the kernel.
@@ -20,8 +24,9 @@ type InboundMark = (i64, u64);
 
 pub(super) struct PendingWrite {
     stream: Arc<TcpStream>,
-    frame: Arc<Vec<u8>>,
+    frame: Arc<[u8]>,
     offset: usize,
+    tail: VecDeque<Arc<[u8]>>,
     pub(super) deadline: Instant,
     /// What the peer had sent at the last elapsed deadline, and when it was
     /// last known to be sending (see [`Self::defer_while_peer_talks`]).
@@ -34,6 +39,7 @@ impl PreparedWrite {
             stream,
             frame,
             offset: 0,
+            tail: VecDeque::new(),
             deadline: Instant::now() + timeout,
             heard: None,
         })
@@ -41,6 +47,47 @@ impl PreparedWrite {
 }
 
 impl PendingWrite {
+    fn from_frames(
+        stream: Arc<TcpStream>,
+        mut frames: VecDeque<Arc<[u8]>>,
+        timeout: Duration,
+    ) -> Option<Self> {
+        let frame = frames.pop_front()?;
+        Some(Self {
+            stream,
+            frame,
+            offset: 0,
+            tail: frames,
+            deadline: Instant::now() + timeout,
+            heard: None,
+        })
+    }
+
+    fn is_done(&self) -> bool {
+        self.offset == self.frame.len() && self.tail.is_empty()
+    }
+
+    fn consume(&mut self, mut written: usize) -> bool {
+        while written > 0 {
+            let remaining = self.frame.len() - self.offset;
+            if written >= remaining {
+                written -= remaining;
+                if let Some(next) = self.tail.pop_front() {
+                    self.frame = next;
+                    self.offset = 0;
+                } else {
+                    self.offset = self.frame.len();
+                    debug_assert_eq!(written, 0);
+                    return true;
+                }
+            } else {
+                self.offset += written;
+                return false;
+            }
+        }
+        self.is_done()
+    }
+
     /// Moves an elapsed deadline while the peer is still sending, for at
     /// most `silence` after it was last heard, `timeout` at a time. `inbound`
     /// marks what the peer has sent so far (see [`Connection::inbound_mark`]):
@@ -74,7 +121,6 @@ impl PendingWrite {
                 "live write deadline elapsed",
             ));
         }
-        let end = self.frame.len().min(self.offset + WRITE_QUANTUM);
         // Darwin's MSG_DONTWAIT only avoids the send-buffer lock; it does
         // not avoid waiting for buffer space. Keep O_NONBLOCK on all clones
         // permanently; synchronous Connection I/O waits for readiness.
@@ -88,26 +134,68 @@ impl PendingWrite {
         };
         #[cfg(all(unix, not(target_vendor = "apple")))]
         let flags = rustix::net::SendFlags::DONTWAIT | rustix::net::SendFlags::NOSIGNAL;
-        #[cfg(unix)]
-        match rustix::net::send(&self.stream, &self.frame[self.offset..end], flags) {
-            Ok(0) => Err(io::ErrorKind::WriteZero.into()),
-            Ok(count) => {
-                self.offset += count;
-                Ok(self.offset == self.frame.len())
-            }
-            Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => Ok(false),
-            Err(error) => Err(error.into()),
-        }
-        #[cfg(windows)]
-        {
-            // Preparation enabled nonblocking mode before replay admission;
-            // cloned Winsock handles keep that shared mode permanently.
-            match (&*self.stream).write(&self.frame[self.offset..end]) {
+
+        if self.tail.is_empty() {
+            let end = self.frame.len().min(self.offset + WRITE_QUANTUM);
+            #[cfg(unix)]
+            match rustix::net::send(&self.stream, &self.frame[self.offset..end], flags) {
                 Ok(0) => Err(io::ErrorKind::WriteZero.into()),
-                Ok(count) => {
-                    self.offset += count;
-                    Ok(self.offset == self.frame.len())
+                Ok(count) => Ok(self.consume(count)),
+                Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => Ok(false),
+                Err(error) => Err(error.into()),
+            }
+            #[cfg(windows)]
+            {
+                // Preparation enabled nonblocking mode before replay admission;
+                // cloned Winsock handles keep that shared mode permanently.
+                match (&*self.stream).write(&self.frame[self.offset..end]) {
+                    Ok(0) => Err(io::ErrorKind::WriteZero.into()),
+                    Ok(count) => Ok(self.consume(count)),
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        Ok(false)
+                    }
+                    Err(error) => Err(error),
                 }
+            }
+        } else {
+            let mut slices = [IoSlice::new(&[]); MAX_BATCH_SLICES];
+            let mut count = 0usize;
+            let mut budget = WRITE_QUANTUM;
+
+            let first_len = (self.frame.len() - self.offset).min(budget);
+            slices[0] = IoSlice::new(&self.frame[self.offset..self.offset + first_len]);
+            count += 1;
+            budget -= first_len;
+
+            for frame in &self.tail {
+                if count >= MAX_BATCH_SLICES || budget == 0 {
+                    break;
+                }
+                let take = frame.len().min(budget);
+                slices[count] = IoSlice::new(&frame[..take]);
+                count += 1;
+                budget -= take;
+            }
+
+            #[cfg(unix)]
+            {
+                let mut ancillary = rustix::net::SendAncillaryBuffer::default();
+                match rustix::net::sendmsg(&self.stream, &slices[..count], &mut ancillary, flags) {
+                    Ok(0) => Err(io::ErrorKind::WriteZero.into()),
+                    Ok(written) => Ok(self.consume(written)),
+                    Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => Ok(false),
+                    Err(error) => Err(error.into()),
+                }
+            }
+            #[cfg(windows)]
+            match (&*self.stream).write_vectored(&slices[..count]) {
+                Ok(0) => Err(io::ErrorKind::WriteZero.into()),
+                Ok(written) => Ok(self.consume(written)),
                 Err(error)
                     if matches!(
                         error.kind(),
@@ -143,7 +231,7 @@ impl PendingWrite {
 
 impl Drop for PendingWrite {
     fn drop(&mut self) {
-        if self.offset != self.frame.len() {
+        if !self.is_done() {
             // Abandoning a partial record must also abandon its transport.
             // The complete encrypted record remains exclusively in replay.
             let _ = self.stream.shutdown(Shutdown::Both);
@@ -172,6 +260,63 @@ impl Connection {
             .prepare_write_packet_unprobed(header, payload)?
             .into_pending();
         self.advance_write().map(|_| ())
+    }
+
+    /// Admit a batch of packets to replay and transmit them in a single
+    /// vectored nonblocking `sendmsg` (`writev`) syscall.
+    ///
+    /// Returns `Ok(admitted)` where `admitted` is the prefix of `packets`
+    /// committed to replay (all of them on normal connected writes; caller
+    /// checks [`Self::write_pending`] for partial transmission). On error,
+    /// returns `(admitted, error)` so the caller knows exactly how many
+    /// leading packets are already owned by replay.
+    pub fn start_write_batch_owned_unprobed<'a>(
+        &mut self,
+        packets: impl IntoIterator<Item = (u8, &'a [u8])>,
+    ) -> Result<usize, (usize, WritePacketError)> {
+        if self.pending_live.is_some() {
+            return Err((0, WritePacketError::BeforeReplay(ConnError::Backpressure)));
+        }
+        let mut frames = VecDeque::new();
+        let mut admitted = 0usize;
+        for (header, payload) in packets {
+            let outcome = match self.writer.write_packet(header, payload) {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    if admitted == 0 {
+                        return Err((0, WritePacketError::BeforeReplay(ConnError::Encrypt(error))));
+                    }
+                    break;
+                }
+            };
+            self.note_output(&outcome, header, payload.len());
+            match outcome {
+                WriterOutcome::Send(frame) => {
+                    frames.push_back(frame);
+                    admitted += 1;
+                }
+                WriterOutcome::BufferedOnly => {
+                    admitted += 1;
+                }
+                WriterOutcome::Skipped => {
+                    if admitted == 0 {
+                        return Err((0, WritePacketError::BeforeReplay(ConnError::Backpressure)));
+                    }
+                    break;
+                }
+            }
+        }
+        if !frames.is_empty() && self.writer.connected() {
+            self.pending_live = PendingWrite::from_frames(
+                Arc::clone(&self.stream),
+                frames,
+                self.live_write_timeout,
+            );
+            if let Err(error) = self.advance_write() {
+                return Err((admitted, error));
+            }
+        }
+        Ok(admitted)
     }
 
     pub fn finish_pending_live_detached(

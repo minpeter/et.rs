@@ -179,6 +179,26 @@ fn blocking_io(
     }
 }
 
+fn recv_nonblocking(stream: &TcpStream, reader: &mut BackedReader) -> io::Result<usize> {
+    #[cfg(unix)]
+    {
+        let (buf, _limit) = reader.prepare_socket_read_spare();
+        rustix::net::recv(
+            stream,
+            rustix::buffer::spare_capacity(buf),
+            rustix::net::RecvFlags::DONTWAIT,
+        )
+        .map(|(count, _)| count)
+        .map_err(io::Error::from)
+    }
+    #[cfg(windows)]
+    {
+        let buffer = reader.prepare_socket_read();
+        stream.set_nonblocking(true)?;
+        (&*stream).read(buffer)
+    }
+}
+
 pub(crate) fn try_read(
     stream: &TcpStream,
     reader: &mut BackedReader,
@@ -188,17 +208,7 @@ pub(crate) fn try_read(
             ReadItem::Packet(packet) => return Ok(Some(packet)),
             ReadItem::NeedMore => {}
         }
-        let buffer = reader.prepare_socket_read();
-        #[cfg(unix)]
-        let read = rustix::net::recv(stream, buffer, rustix::net::RecvFlags::DONTWAIT)
-            .map(|(count, _)| count)
-            .map_err(io::Error::from);
-        #[cfg(windows)]
-        let read = {
-            stream.set_nonblocking(true)?;
-            (&*stream).read(buffer)
-        };
-        match read {
+        match recv_nonblocking(stream, reader) {
             Ok(0) => return Err(ConnError::Io(io::ErrorKind::UnexpectedEof.into())),
             Ok(count) => reader.commit_socket_read(count),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
@@ -210,4 +220,31 @@ pub(crate) fn try_read(
         ReadItem::Packet(packet) => Ok(Some(packet)),
         ReadItem::NeedMore => Ok(None),
     }
+}
+
+pub(crate) fn try_read_with<R>(
+    stream: &TcpStream,
+    reader: &mut BackedReader,
+    f: impl FnOnce(u8, &[u8]) -> R,
+) -> Result<Option<R>, ConnError> {
+    let mut f = Some(f);
+    for _ in 0..4 {
+        if let Some(value) = reader.pop_with(|header, payload| {
+            f.take().expect("pop_with invokes closure once")(header, payload)
+        })? {
+            return Ok(Some(value));
+        }
+        match recv_nonblocking(stream, reader) {
+            Ok(0) => return Err(ConnError::Io(io::ErrorKind::UnexpectedEof.into())),
+            Ok(count) => reader.commit_socket_read(count),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => return Ok(None),
+            Err(error) => return Err(ConnError::Io(error)),
+        }
+    }
+    reader
+        .pop_with(|header, payload| {
+            f.take().expect("pop_with invokes closure once")(header, payload)
+        })
+        .map_err(ConnError::Read)
 }

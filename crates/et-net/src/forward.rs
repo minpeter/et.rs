@@ -20,7 +20,7 @@ use crate::forward_io::BoundSource;
 use crate::forward_io::{spawn_listener, ListenerStop};
 #[cfg(unix)]
 use crate::forward_worker::poll::{
-    Engine, EngineFd, HandoverLink, ListenerEntry, ListenerRegistry,
+    Engine, EngineFd, HandoverLink, ListenerEntry, ListenerRegistry, ServiceError,
 };
 pub use crate::forward_worker::PeerLink;
 
@@ -464,11 +464,12 @@ pub struct Forwarder {
     /// Readiness channel for outbound packets. Unix callers poll it exactly
     /// like upstream's `select()`; Windows callers drain [`Forwarder::try_outbound`]
     /// on the client loop's 10ms cadence instead, because a socket pair created
-    /// this way is not selectable there.
+    /// this way is not selectable there. Inline Unix forwarders create this
+    /// lazily only if a legacy caller invokes [`Forwarder::wake`].
     #[cfg(unix)]
-    wake: UnixStream,
+    wake: OnceLock<(UnixStream, Option<UnixStream>)>,
     #[cfg(unix)]
-    wake_writer: Arc<UnixStream>,
+    wake_writer: Option<Arc<UnixStream>>,
     #[cfg(unix)]
     wake_signalled: Arc<AtomicBool>,
     /// Set by the worker thread before it sleeps with packets spilled past
@@ -561,6 +562,68 @@ impl Forwarder {
         resolver: Arc<dyn ForwardResolver>,
     ) -> Result<(Self, ForwardEnvironment), ForwardError> {
         Self::start_with_user_deadline_hook(sources, owner, deadline, resolver, || {})
+    }
+
+    /// Like [`Forwarder::start`], but builds the session-driven [`Engine`]
+    /// inline on the caller's thread without spawning an `et-forwarding`
+    /// thread or wake pipe. Intended for Unix session loops that always drive
+    /// forwarding via `collect_fast_poll_routes` / `service_fast_poll`.
+    #[cfg(unix)]
+    pub fn start_inline(sources: Vec<PortForwardSourceRequest>) -> Result<Self, ForwardError> {
+        let sources = sources.into_iter().map(ForwardSource::explicit).collect();
+        start_forwarder_inline(
+            sources,
+            None,
+            Instant::now() + Duration::from_secs(30),
+            Arc::new(SystemForwardResolver),
+        )
+        .map(|(forwarder, _, _)| forwarder)
+    }
+
+    #[cfg(unix)]
+    pub fn start_with_origins_inline(
+        sources: Vec<ForwardSource>,
+    ) -> Result<(Self, Vec<SkippedForward>), ForwardError> {
+        Self::start_with_origins_deadline_inline(
+            sources,
+            Instant::now() + Duration::from_secs(30),
+            Arc::new(SystemForwardResolver),
+        )
+    }
+
+    #[cfg(unix)]
+    pub fn start_with_origins_deadline_inline(
+        sources: Vec<ForwardSource>,
+        deadline: Instant,
+        resolver: Arc<dyn ForwardResolver>,
+    ) -> Result<(Self, Vec<SkippedForward>), ForwardError> {
+        start_forwarder_inline(sources, None, deadline, resolver)
+            .map(|(forwarder, _, skipped)| (forwarder, skipped))
+    }
+
+    #[cfg(unix)]
+    pub fn start_with_user_inline(
+        sources: Vec<PortForwardSourceRequest>,
+        owner: Option<(u32, u32)>,
+    ) -> Result<(Self, ForwardEnvironment), ForwardError> {
+        Self::start_with_user_deadline_inline(
+            sources,
+            owner,
+            Instant::now() + Duration::from_secs(30),
+            Arc::new(SystemForwardResolver),
+        )
+    }
+
+    #[cfg(unix)]
+    pub fn start_with_user_deadline_inline(
+        sources: Vec<PortForwardSourceRequest>,
+        owner: Option<(u32, u32)>,
+        deadline: Instant,
+        resolver: Arc<dyn ForwardResolver>,
+    ) -> Result<(Self, ForwardEnvironment), ForwardError> {
+        let sources = sources.into_iter().map(ForwardSource::explicit).collect();
+        start_forwarder_inline(sources, owner, deadline, resolver)
+            .map(|(forwarder, environment, _)| (forwarder, environment))
     }
 
     fn start_with_user_deadline_hook(
@@ -749,9 +812,13 @@ fn start_forwarder_hook(
         priority: priority_rx,
         cancel: Some(cancel_tx),
         #[cfg(unix)]
-        wake,
+        wake: {
+            let cell = OnceLock::new();
+            let _ = cell.set((wake, None));
+            cell
+        },
         #[cfg(unix)]
-        wake_writer: forwarder_wake_writer,
+        wake_writer: Some(forwarder_wake_writer),
         #[cfg(unix)]
         wake_signalled,
         #[cfg(unix)]
@@ -784,6 +851,95 @@ fn start_forwarder_hook(
         local_mutation_allowed: owner.is_none(),
     };
     before_publish();
+    ensure_setup_deadline(deadline)?;
+    Ok((forwarder, environment, skipped))
+}
+
+#[cfg(unix)]
+fn start_forwarder_inline(
+    sources: Vec<ForwardSource>,
+    owner: Option<(u32, u32)>,
+    deadline: Instant,
+    resolver: Arc<dyn ForwardResolver>,
+) -> Result<(Forwarder, ForwardEnvironment, Vec<SkippedForward>), ForwardError> {
+    let (sources, environment, skipped) = bind_sources(
+        sources,
+        owner,
+        deadline,
+        resolver.clone(),
+        MAX_SESSION_LISTENERS,
+    )?;
+    ensure_setup_deadline(deadline)?;
+    let (commands_tx, commands_rx) = command_channel(CHANNEL_CAPACITY);
+    let (outbound_tx, outbound_rx) = channel::bounded(1);
+    let (priority_tx, priority_rx) = channel::bounded(1);
+    let (cancel_tx, cancel_rx) = channel::bounded(1);
+    let abandoned = Arc::new(AtomicBool::new(false));
+    let wake_signalled = Arc::new(AtomicBool::new(false));
+    let spill_pending = Arc::new(AtomicBool::new(false));
+    let (handover_request, handover_request_rx) = channel::bounded(1);
+    let (handover_reply_tx, handover_reply) = channel::bounded(1);
+    let peer_link = PeerLink::new(&commands_tx);
+    let stdio_open = sources
+        .iter()
+        .any(|source| source.stdio)
+        .then(|| Arc::new(AtomicBool::new(true)));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let next_client_fd = Arc::new(AtomicI32::new(1));
+    let listeners = ListenerRegistry::default();
+    let mut worker_sources = Vec::new();
+    for source in sources {
+        if !source.stdio {
+            listeners.push(ListenerEntry::new(source));
+            continue;
+        }
+        worker_sources.push(source);
+    }
+    let engine = crate::forward_worker::build_inline_engine(
+        worker_sources,
+        WorkerChannels {
+            peer_connected: peer_link.flag(),
+            receiver: commands_rx,
+            sender: commands_tx.clone(),
+            outbound: outbound_tx,
+            priority: priority_tx,
+            cancel: cancel_rx,
+            abandoned: abandoned.clone(),
+            stdio_open: stdio_open.clone(),
+            next_client_fd,
+            listeners: listeners.clone(),
+            handover: HandoverLink {
+                request: handover_request_rx,
+                reply: handover_reply_tx,
+            },
+            wake_signalled: wake_signalled.clone(),
+            spill_pending: spill_pending.clone(),
+        },
+        owner,
+    )?;
+    let forwarder = Forwarder {
+        peer_link,
+        commands: commands_tx,
+        outbound: outbound_rx,
+        priority: priority_rx,
+        cancel: Some(cancel_tx),
+        wake: OnceLock::new(),
+        wake_writer: None,
+        wake_signalled,
+        spill_pending,
+        engine: Mutex::new(Some(Box::new(engine))),
+        engine_active: AtomicBool::new(true),
+        handover_attempted: AtomicBool::new(true),
+        handover_request,
+        handover_reply,
+        listeners,
+        shutdown,
+        worker: None,
+        abandoned,
+        stdio_open,
+        resolver,
+        local_mutation_allowed: owner.is_none(),
+    };
     ensure_setup_deadline(deadline)?;
     Ok((forwarder, environment, skipped))
 }
@@ -986,7 +1142,9 @@ impl Forwarder {
         engine.adopt_channels(&self.priority, &self.outbound);
         // Wake bytes the thread wrote for packets now held by the engine.
         if self.wake_signalled.load(Ordering::Acquire) {
-            let _ = drain_wake(&self.wake);
+            if let Some((wake, _)) = self.wake.get() {
+                let _ = drain_wake(wake);
+            }
             self.wake_signalled.store(false, Ordering::Release);
         }
         *self.engine.lock().unwrap() = Some(engine);
@@ -1000,7 +1158,25 @@ impl Forwarder {
         if !self.engine_active.load(Ordering::Acquire) {
             self.commands.flush_wake();
         }
-        Ok(&self.wake)
+        if let Some((wake, _)) = self.wake.get() {
+            return Ok(wake);
+        }
+        let (reader, writer) = UnixStream::pair().map_err(ForwardError::Io)?;
+        reader.set_nonblocking(true).map_err(ForwardError::Io)?;
+        let (wake, _) = self.wake.get_or_init(|| (reader, Some(writer)));
+        Ok(wake)
+    }
+
+    /// Return the threaded worker's outbound wake handle, or `None` when this
+    /// forwarder runs inline in the session loop (saving a poll FD and avoiding
+    /// allocating an unused socketpair).
+    #[cfg(unix)]
+    pub fn wake_if_threaded(&self) -> Option<&UnixStream> {
+        if self.engine_active.load(Ordering::Acquire) {
+            return None;
+        }
+        self.commands.flush_wake();
+        self.wake.get().map(|(wake, _)| wake)
     }
 
     /// True while `et -W` still has an active local stdio socket, or reply
@@ -1171,21 +1347,54 @@ impl Forwarder {
     /// reported there too.
     #[cfg(unix)]
     pub fn service_fast_poll(&self, state: &mut FastPollState) -> bool {
+        match self.service_fast_poll_with(state, |_, _| Ok::<bool, std::convert::Infallible>(false))
+        {
+            Ok(ready) => ready,
+            Err(never) => match never {},
+        }
+    }
+
+    /// Like [`Forwarder::service_fast_poll`], but offers newly read
+    /// `PortForwardData` slices directly to `on_data` when the engine's
+    /// outbound queues are empty so the session can encrypt straight from the
+    /// forwarding scratch buffer with zero intermediate allocation.
+    #[cfg(unix)]
+    pub fn service_fast_poll_with<E>(
+        &self,
+        state: &mut FastPollState,
+        on_data: impl FnMut(u8, &[u8]) -> Result<bool, E>,
+    ) -> Result<bool, E> {
         let ready = {
             let revents = state.revents.borrow();
-            self.with_engine(|engine| {
+            match self.with_engine(|engine| -> Result<bool, E> {
                 if !state.entries.is_empty() && revents.len() == state.entries.len() {
-                    if let Err(error) = engine.service(&state.entries, &revents) {
-                        engine.record(error);
+                    match engine.service_with(&state.entries, &revents, on_data) {
+                        Ok(()) => {}
+                        Err(ServiceError::Forward(error)) => engine.record(error),
+                        Err(ServiceError::Sink(error)) => return Err(error),
                     }
                 }
-                engine.has_outbound()
-            })
-            .unwrap_or(false)
+                Ok(engine.has_outbound())
+            }) {
+                Some(result) => result,
+                None => Ok(false),
+            }
         };
         // Release the shared descriptors so a closed socket really closes.
         state.entries.clear();
         ready
+    }
+
+    /// Zero-copy fast path for an inbound forwarding packet slice decrypted
+    /// in-place by the session's transport reader. Returns `Ok(true)` when
+    /// consumed inline without allocating an owned [`Packet`], or `Ok(false)`
+    /// to fall back to [`Forwarder::try_receive_queue`].
+    #[cfg(unix)]
+    pub fn try_receive_slice(&self, header: u8, payload: &[u8]) -> Result<bool, ForwardError> {
+        if let Some(result) = self.with_engine(|engine| engine.try_receive_slice(header, payload)) {
+            return result;
+        }
+        Ok(false)
     }
 
     /// Hand session packets to forwarding. A session-driven engine handles
@@ -1235,12 +1444,16 @@ impl Forwarder {
                         // packet at any point, the re-check sees it and writes
                         // a fresh byte; the worker's own write cannot be
                         // drained by a stale drain.
-                        drain_wake(&self.wake)?;
+                        if let Some((wake, _)) = self.wake.get() {
+                            drain_wake(wake)?;
+                        }
                         self.wake_signalled.store(false, Ordering::Release);
                         if (!self.priority.is_empty() || !self.outbound.is_empty())
                             && !self.wake_signalled.swap(true, Ordering::AcqRel)
                         {
-                            let _ = (&*self.wake_writer).write(&[1]);
+                            if let Some(writer) = &self.wake_writer {
+                                let _ = (&**writer).write(&[1]);
+                            }
                         }
                     }
                     Ok(None)
@@ -2326,5 +2539,123 @@ mod tests {
         drop(retry);
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_dir(&directory).unwrap();
+    }
+
+    #[test]
+    fn inline_forwarder_spawns_no_worker_and_supports_zero_copy_tx_rx() {
+        let dest_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let dest_addr = dest_listener.local_addr().unwrap();
+        let src_probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let src_port = src_probe.local_addr().unwrap().port();
+        drop(src_probe);
+
+        let request = PortForwardSourceRequest {
+            source: Some(SocketEndpoint {
+                name: Some(Ipv4Addr::LOCALHOST.to_string()),
+                port: Some(i32::from(src_port)),
+            }),
+            destination: Some(SocketEndpoint {
+                name: Some(Ipv4Addr::LOCALHOST.to_string()),
+                port: Some(i32::from(dest_addr.port())),
+            }),
+            environmentvariable: None,
+        };
+        let src_fwd = Forwarder::start_inline(vec![request]).unwrap();
+        let dst_fwd = Forwarder::start_inline(Vec::new()).unwrap();
+        assert!(src_fwd.worker.is_none());
+        assert!(dst_fwd.worker.is_none());
+        assert!(src_fwd.wake_if_threaded().is_none());
+        assert!(dst_fwd.wake_if_threaded().is_none());
+
+        let mut app_client = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, src_port)).unwrap();
+        app_client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+
+        let mut src_state = FastPollState::new();
+        let mut dst_state = FastPollState::new();
+        let pump = |fwd: &Forwarder, state: &mut FastPollState| {
+            fwd.collect_fast_poll_routes(state);
+            let mut fds = Vec::new();
+            state.push_descriptors(&mut fds);
+            let timeout = rustix::event::Timespec {
+                tv_sec: 0,
+                tv_nsec: 20_000_000,
+            };
+            let _ = rustix::event::poll(&mut fds, Some(&timeout));
+            state.record_revents(&fds);
+            drop(fds);
+        };
+
+        // 1. Accept on source -> DestinationRequest -> Destination connects -> Response
+        let req = loop {
+            pump(&src_fwd, &mut src_state);
+            src_fwd.service_fast_poll(&mut src_state);
+            if let Some(pkt) = src_fwd.try_outbound().unwrap() {
+                break pkt;
+            }
+        };
+        dst_fwd.receive(req).unwrap();
+        let (mut app_server, _) = dest_listener.accept().unwrap();
+        app_server
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let resp = loop {
+            pump(&dst_fwd, &mut dst_state);
+            dst_fwd.service_fast_poll(&mut dst_state);
+            if let Some(pkt) = dst_fwd.try_outbound().unwrap() {
+                break pkt;
+            }
+        };
+        src_fwd.receive(resp).unwrap();
+
+        // 2. Client writes payload -> source captures zero-copy via service_fast_poll_with
+        //    -> delivered straight into destination via try_receive_slice!
+        let msg = b"zero-copy-inline-payload";
+        app_client.write_all(msg).unwrap();
+        let mut direct_slices: Vec<(u8, Vec<u8>)> = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while direct_slices.is_empty() {
+            assert!(Instant::now() < deadline, "timed out waiting for direct TX");
+            pump(&src_fwd, &mut src_state);
+            src_fwd
+                .service_fast_poll_with(&mut src_state, |header, payload| {
+                    direct_slices.push((header, payload.to_vec()));
+                    Ok::<bool, std::convert::Infallible>(true)
+                })
+                .unwrap();
+        }
+        assert!(src_fwd.try_outbound().unwrap().is_none());
+        for (header, payload) in direct_slices {
+            assert!(dst_fwd.try_receive_slice(header, &payload).unwrap());
+        }
+        let mut received = vec![0u8; msg.len()];
+        app_server.read_exact(&mut received).unwrap();
+        assert_eq!(&received, msg);
+
+        // 3. Reply flows back via fallback (on_data returns Ok(false))
+        let reply = b"reply-via-fallback";
+        app_server.write_all(reply).unwrap();
+        let reply_pkt = loop {
+            assert!(Instant::now() < deadline, "timed out waiting for reply");
+            pump(&dst_fwd, &mut dst_state);
+            dst_fwd
+                .service_fast_poll_with(&mut dst_state, |_, _| {
+                    Ok::<bool, std::convert::Infallible>(false)
+                })
+                .unwrap();
+            if let Some(pkt) = dst_fwd.try_outbound().unwrap() {
+                break pkt;
+            }
+        };
+        assert!(src_fwd
+            .try_receive_slice(reply_pkt.header(), reply_pkt.payload())
+            .unwrap());
+        let mut got_reply = vec![0u8; reply.len()];
+        app_client.read_exact(&mut got_reply).unwrap();
+        assert_eq!(&got_reply, reply);
+
+        src_fwd.shutdown().unwrap();
+        dst_fwd.shutdown().unwrap();
     }
 }

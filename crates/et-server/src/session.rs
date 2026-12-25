@@ -102,7 +102,7 @@ mod session_io;
 mod session_recovery;
 use session_flow::FlowControl;
 #[cfg(unix)]
-pub(crate) use session_flow::OutputPump;
+pub(crate) use session_flow::{DirectSendOutcome, OutputPump};
 pub(crate) use session_recovery::PeerProof;
 
 pub(crate) struct ActiveSession {

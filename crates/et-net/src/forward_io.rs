@@ -432,6 +432,7 @@ where
     O: Write + Send + 'static,
 {
     let (bridge_open, mut bridge_wake) = bridge;
+    let stdout_commands = bridge_wake.is_none().then(|| commands.clone());
     let (worker_end, app_end) = std::os::unix::net::UnixStream::pair()?;
     let client_fd = next_client_fd.fetch_add(1, Ordering::Relaxed);
     if client_fd <= 0 {
@@ -486,6 +487,8 @@ where
         }
         if let Some(wake) = bridge_wake.as_mut() {
             let _ = wake.write(&[1]);
+        } else if let Some(commands) = stdout_commands {
+            commands.force_wake();
         }
     });
     Ok(thread::spawn(move || {

@@ -368,6 +368,62 @@ fn keeps_plain_output_in_order_under_a_stale_tmux_cc_latch() {
     assert_eq!(stream.promote_control(b"plain output line\n%done\n"), None);
     assert_eq!(stream.promote_control(b"\n%done\n"), None);
 
+    // A single plain line or blank line anywhere outside a response block
+    // disqualifies promotion even when `%` control lines are also present.
+    assert_eq!(
+        stream.promote_control(b"plain line\n%output %0 flood\n%done\n"),
+        None
+    );
+    assert_eq!(stream.promote_control(b"%output %0 flood\n\n%done\n"), None);
+    assert_eq!(
+        stream.promote_control(b"%output %0 flood\r\n\r\n%done\r\n"),
+        None
+    );
+    assert_eq!(
+        stream.promote_control(b"%output %0 flood\n%layout-change @1 vis\nplain trailing"),
+        None
+    );
+    assert_eq!(
+        stream.promote_control(b"%output %0 flood\n%exit\n\x1b\\\n"),
+        None
+    );
+
+    // An unlatched first line that both enters and exits control mode via ST
+    // must not allow later notifications to overtake it.
+    let fresh = TerminalStream::default();
+    assert_eq!(
+        fresh.promote_control(b"\x1bP1000p%output %0 flood\x1b\\\n%layout-change @1 vis\n"),
+        None
+    );
+    assert_eq!(
+        fresh.promote_control(b"%output %0 flood\x1b\\\n%layout-change @1 vis\n"),
+        None
+    );
+
+    // Mid-line inside plain text under a stale latch must also refuse promotion.
+    let mut plain_midline = stream;
+    plain_midline.observe(b"plain prefix");
+    assert_eq!(
+        plain_midline.promote_control(b" rest\n%output %0 flood\n%done\n"),
+        None
+    );
+
+    // Split ANSI CSI escape (`\x1b` + `[32m...`) or `\x1b ` under a stale latch
+    // must not be mistaken for a split tmux DCS introducer.
+    let mut ansi_midline = stream;
+    ansi_midline.observe(b"\x1b");
+    assert_eq!(
+        ansi_midline.promote_control(b"[32mok\x1b[0m\n%output %0 flood\n%done\n"),
+        None
+    );
+    let mut esc_space_midline = stream;
+    esc_space_midline.observe(b"\x1b ");
+    assert_eq!(
+        esc_space_midline.promote_control(b"P1000p%output %0 flood\n%done\n"),
+        None
+    );
+
+    // End-to-end through OutputQueue above FLUSH_THRESHOLD: byte-exact order.
     let mut queue = queue();
     queue.push(terminal(b"%end 1 1 0\n")).unwrap();
     assert!(queue.pop().is_some());
@@ -395,4 +451,63 @@ fn midline_tmux_cc_continuation_still_promotes_response_blocks() {
         stream.promote_control(chunk).as_deref(),
         Some(b" rest\n%begin 1 2\nplain body\n%end 1 2\n%output %0 flood\n".as_slice())
     );
+
+    // A mid-line `%output` continuation finishes its line first, then promotes
+    // following control notifications ahead of queued `%output` lines.
+    let midline = mid_line_control();
+    let tail = b" rest\n";
+    let midline_backlog = [tail.as_slice(), pane.as_bytes(), notify.as_slice()].concat();
+    assert_eq!(
+        midline.promote_control(&midline_backlog),
+        Some([tail.as_slice(), notify.as_slice(), pane.as_bytes()].concat())
+    );
+
+    // A `%begin`..`%end` response block containing plain and blank body lines
+    // still promotes ahead of `%output`.
+    let response = b"%begin 1 2\nplain body\n\nmore body\n%end 1 2\n";
+    let block_backlog = [pane.as_bytes(), response.as_slice()].concat();
+    assert_eq!(
+        stream.promote_control(&block_backlog),
+        Some([response.as_slice(), pane.as_bytes()].concat())
+    );
+
+    // A genuinely split DCS introducer (`\x1bP10` + `00p%...`) under an armed
+    // latch still finishes the line and promotes later notifications.
+    let mut split_dcs = stream;
+    split_dcs.observe(b"\x1bP10");
+    let dcs_tail = b"00p%begin 1 2\n";
+    let dcs_end = b"%end 1 2\n";
+    let dcs_backlog = [
+        dcs_tail.as_slice(),
+        dcs_end.as_slice(),
+        pane.as_bytes(),
+        notify.as_slice(),
+    ]
+    .concat();
+    assert_eq!(
+        split_dcs.promote_control(&dcs_backlog),
+        Some(
+            [
+                dcs_tail.as_slice(),
+                dcs_end.as_slice(),
+                notify.as_slice(),
+                pane.as_bytes()
+            ]
+            .concat()
+        )
+    );
+
+    // Ctrl-C interrupt filtering (`filter` / `flush_terminal_on_interrupt`)
+    // keeps its existing behavior under a latched stream: `%output` and plain
+    // lines are dropped while control notifications and ST survive.
+    let mut queue = queue();
+    queue.push(terminal(b"%end 1 1 0\n")).unwrap();
+    assert!(queue.pop().is_some());
+    let flood = format!(
+        "plain line\n%output %0 {}\n%window-add @3\n%exit\n\x1b\\\n",
+        "z".repeat(70 * 1024)
+    );
+    queue.push(terminal(flood.as_bytes())).unwrap();
+    assert!(queue.flush_terminal_on_interrupt() >= 70 * 1024);
+    assert_eq!(drain(&mut queue), b"%window-add @3\n%exit\n\x1b\\\n");
 }

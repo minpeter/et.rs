@@ -792,6 +792,212 @@ impl LocalPacketDecoder {
     }
 }
 
+/// Chunk size read per syscall by [`BufferedLocalPacketDecoder`]. Also caps
+/// per-step buffer growth so a declared length prefix never triggers a huge
+/// upfront allocation (upstream #890).
+const BUFFERED_READ_CHUNK: usize = 64 * 1024;
+/// Minimum free tail space ensured before issuing a `read()` syscall so a
+/// single syscall can always read at least a full 16 KiB terminal chunk
+/// without reallocating on every small partial read.
+const BUFFERED_MIN_ROOM: usize = 16 * 1024;
+/// Buffer capacity threshold above which a drained [`BufferedLocalPacketDecoder`]
+/// releases memory back to the allocator so an idle bridge stays compact.
+const BUFFERED_IDLE_CAPACITY: usize = 128 * 1024;
+
+/// Persistent, buffered streaming decoder for local `etterminal <-> etserver`
+/// framed packets.
+///
+/// Unlike [`LocalPacketDecoder`] (one decoder per packet, 3 `read()` syscalls
+/// per packet), this decoder keeps a reusable 64 KiB buffer across packets and
+/// drains multiple frames per single `read()` syscall without zero-filling on
+/// Unix.
+pub struct BufferedLocalPacketDecoder {
+    buf: Vec<u8>,
+    offset: usize,
+    filled: usize,
+    max_packet_len: usize,
+}
+
+impl Default for BufferedLocalPacketDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BufferedLocalPacketDecoder {
+    pub fn new() -> Self {
+        Self::with_max_len(MAX_LOCAL_PACKET_LEN)
+    }
+
+    pub fn with_max_len(max_packet_len: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            offset: 0,
+            filled: 0,
+            max_packet_len,
+        }
+    }
+
+    /// True when no unread bytes remain in the userspace buffer.
+    pub fn is_empty(&self) -> bool {
+        self.offset == self.filled
+    }
+
+    /// Number of unread bytes currently buffered in userspace.
+    pub fn buffered_bytes(&self) -> usize {
+        self.filled - self.offset
+    }
+
+    /// True when the userspace buffer already contains at least one complete
+    /// packet (or a malformed frame header ready to report) without needing
+    /// another syscall.
+    pub fn has_buffered_packet(&self) -> bool {
+        let available = &self.buf[self.offset..self.filled];
+        if available.len() < PREFIX_LEN {
+            return false;
+        }
+        let prefix: [u8; PREFIX_LEN] = available[..PREFIX_LEN].try_into().unwrap();
+        match parse_length(prefix, self.max_packet_len) {
+            Ok(expected) => {
+                expected < et_core::packet::HEADER_LEN || available.len() >= PREFIX_LEN + expected
+            }
+            Err(_) => true,
+        }
+    }
+
+    /// Decode and pop one complete packet from already-buffered bytes without
+    /// performing I/O.
+    pub fn pop_buffered(&mut self) -> Result<Option<Packet>, LocalPacketError> {
+        let available = &self.buf[self.offset..self.filled];
+        if available.len() < PREFIX_LEN {
+            return Ok(None);
+        }
+        let prefix: [u8; PREFIX_LEN] = available[..PREFIX_LEN].try_into().unwrap();
+        let expected = parse_length(prefix, self.max_packet_len)?;
+        if expected < et_core::packet::HEADER_LEN {
+            return Err(LocalPacketError::MalformedPacket(PacketError::Short));
+        }
+        let total = PREFIX_LEN + expected;
+        if available.len() < total {
+            return Ok(None);
+        }
+        let hdr_start = self.offset + PREFIX_LEN;
+        let encrypted = self.buf[hdr_start] != 0;
+        let header = self.buf[hdr_start + 1];
+        let body_start = hdr_start + et_core::packet::HEADER_LEN;
+        let end = self.offset + total;
+        let payload = self.buf[body_start..end].to_vec();
+        self.offset = end;
+        if self.offset == self.filled {
+            self.offset = 0;
+            self.filled = 0;
+            if self.buf.capacity() > BUFFERED_IDLE_CAPACITY {
+                self.buf = Vec::new();
+            }
+        }
+        Ok(Some(Packet::raw(encrypted, header, payload)))
+    }
+
+    #[cfg(unix)]
+    fn prepare_read_fd(&mut self) {
+        self.buf.truncate(self.filled);
+        if self.offset == self.filled {
+            self.offset = 0;
+            self.filled = 0;
+            self.buf.clear();
+        } else if self.offset > 0
+            && (self.buf.capacity().saturating_sub(self.filled) < BUFFERED_MIN_ROOM
+                || self.offset >= BUFFERED_READ_CHUNK / 2)
+        {
+            let remaining = self.filled - self.offset;
+            self.buf.copy_within(self.offset..self.filled, 0);
+            self.filled = remaining;
+            self.buf.truncate(remaining);
+            self.offset = 0;
+        }
+        if self.buf.capacity() - self.filled < BUFFERED_MIN_ROOM {
+            self.buf.reserve_exact(BUFFERED_READ_CHUNK);
+        }
+    }
+
+    fn prepare_read_portable(&mut self) {
+        if self.offset == self.filled {
+            self.offset = 0;
+            self.filled = 0;
+        } else if self.offset > 0
+            && (self.buf.len().saturating_sub(self.filled) < BUFFERED_MIN_ROOM
+                || self.offset >= BUFFERED_READ_CHUNK / 2)
+        {
+            let remaining = self.filled - self.offset;
+            self.buf.copy_within(self.offset..self.filled, 0);
+            self.filled = remaining;
+            self.offset = 0;
+        }
+        if self.buf.len().saturating_sub(self.filled) < BUFFERED_MIN_ROOM {
+            let target = self.filled + BUFFERED_READ_CHUNK;
+            self.buf.resize(target, 0);
+        }
+    }
+
+    /// Read from a Unix file descriptor directly into uninitialized spare
+    /// capacity (zero zero-fill) until one complete packet is decoded or the
+    /// descriptor would block.
+    #[cfg(unix)]
+    pub fn read_from_fd<Fd: std::os::fd::AsFd>(
+        &mut self,
+        fd: Fd,
+    ) -> Result<Option<Packet>, LocalPacketError> {
+        if let Some(packet) = self.pop_buffered()? {
+            return Ok(Some(packet));
+        }
+        loop {
+            self.prepare_read_fd();
+            match rustix::io::read(&fd, rustix::buffer::spare_capacity(&mut self.buf)) {
+                Ok(0) => {
+                    return Err(LocalPacketError::Io(io::ErrorKind::UnexpectedEof.into()));
+                }
+                Ok(_) => {
+                    self.filled = self.buf.len();
+                    if let Some(packet) = self.pop_buffered()? {
+                        return Ok(Some(packet));
+                    }
+                }
+                Err(rustix::io::Errno::AGAIN) => return Ok(None),
+                Err(rustix::io::Errno::INTR) => {}
+                Err(error) => return Err(LocalPacketError::Io(io::Error::from(error))),
+            }
+        }
+    }
+
+    /// Portable streaming read for any `Read` source (including Windows and
+    /// in-memory tests).
+    pub fn read_from<R: Read>(
+        &mut self,
+        reader: &mut R,
+    ) -> Result<Option<Packet>, LocalPacketError> {
+        if let Some(packet) = self.pop_buffered()? {
+            return Ok(Some(packet));
+        }
+        loop {
+            self.prepare_read_portable();
+            match reader.read(&mut self.buf[self.filled..]) {
+                Ok(0) => {
+                    return Err(LocalPacketError::Io(io::ErrorKind::UnexpectedEof.into()));
+                }
+                Ok(count) => {
+                    self.filled += count;
+                    if let Some(packet) = self.pop_buffered()? {
+                        return Ok(Some(packet));
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(LocalPacketError::Io(error)),
+            }
+        }
+    }
+}
+
 /// Reads the router stream `etterminal` receives once a session runs.
 ///
 /// Unlike [`LocalPacketDecoder`], one decoder reads the whole stream: each

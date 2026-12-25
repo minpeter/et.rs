@@ -135,6 +135,7 @@ impl BackedReader {
 
     pub fn commit_read(&mut self, count: usize) {
         self.filled += count;
+        self.partial.truncate(self.filled);
     }
 
     /// Space for the next socket read, sized by recent reads: it starts at
@@ -144,6 +145,48 @@ impl BackedReader {
     /// drained buffer that grew for a burst is released once reads are back
     /// at the minimum. Report the result with [`Self::commit_socket_read`].
     pub fn prepare_socket_read(&mut self) -> &mut [u8] {
+        self.maybe_release_idle_buffer();
+        let size = self.aligned_read_len(self.read_hint);
+        self.read_requested = size;
+        &mut self.prepare_read_slice(size)[..size]
+    }
+
+    /// Prepare `partial`'s uninitialized spare capacity for a zero-fill-free
+    /// socket read (e.g. `rustix::net::recv` with `rustix::buffer::spare_capacity`).
+    ///
+    /// On return, `buf.len() == filled` and `buf.capacity() - buf.len() >= limit`,
+    /// where `limit` is the target read size. After reading `count` bytes into
+    /// `buf`'s spare capacity (advancing `buf.len()` by `count`), report `count`
+    /// with [`Self::commit_socket_read`].
+    pub fn prepare_socket_read_spare(&mut self) -> (&mut Vec<u8>, usize) {
+        self.maybe_release_idle_buffer();
+        let size = self.aligned_read_len(self.read_hint);
+        self.read_requested = size;
+        if self.offset == self.filled {
+            self.offset = 0;
+            self.filled = 0;
+            self.partial.clear();
+        } else if self.offset > 0
+            && (self.partial.capacity().saturating_sub(self.filled) < size
+                || self.offset >= 64 * 1024
+                || (self.filled - self.offset) <= 16 * 1024)
+        {
+            let remaining = self.filled - self.offset;
+            self.partial.copy_within(self.offset..self.filled, 0);
+            self.offset = 0;
+            self.filled = remaining;
+            self.partial.truncate(self.filled);
+        } else {
+            self.partial.truncate(self.filled);
+        }
+        let spare = self.partial.capacity() - self.filled;
+        if spare < size {
+            self.partial.reserve_exact(size);
+        }
+        (&mut self.partial, size)
+    }
+
+    fn maybe_release_idle_buffer(&mut self) {
         if self.offset == self.filled
             && self.read_hint == MIN_SOCKET_READ
             && self.partial.capacity() > 4 * MIN_SOCKET_READ
@@ -152,9 +195,6 @@ impl BackedReader {
             self.offset = 0;
             self.filled = 0;
         }
-        let size = self.aligned_read_len(self.read_hint);
-        self.read_requested = size;
-        &mut self.prepare_read_slice(size)[..size]
     }
 
     /// A read size near `limit` that ends on a frame boundary when the frames
@@ -224,6 +264,76 @@ impl BackedReader {
         self.pop_live()
     }
 
+    /// Pop the next packet and pass `(header, payload)` directly to `f`.
+    ///
+    /// On the live path (empty reconnect replay queue), decryption runs
+    /// in-place inside `BackedReader`'s receive buffer with zero heap
+    /// allocation and zero payload copy.
+    pub fn pop_with<R>(&mut self, f: impl FnOnce(u8, &[u8]) -> R) -> Result<Option<R>, ReadError> {
+        if !self.connected {
+            return Ok(None);
+        }
+        if let Some(packet) = self.replay.pop_front() {
+            return Ok(Some(f(packet.header(), packet.payload())));
+        }
+        self.pop_live_with(f)
+    }
+
+    fn pop_live_with<R>(&mut self, f: impl FnOnce(u8, &[u8]) -> R) -> Result<Option<R>, ReadError> {
+        if !self.connected {
+            return Ok(None);
+        }
+        let available = &self.partial[self.offset..self.filled];
+        if available.len() < 4 {
+            return Ok(None);
+        }
+        let len = crate::framing::parse_be_u32_len(available).map_err(ReadError::Frame)?;
+        if len < crate::packet::HEADER_LEN {
+            return Err(ReadError::Frame(crate::framing::FrameError::TooSmall));
+        }
+        if available.len() < 4 + len {
+            return Ok(None);
+        }
+        let start = self.offset + 4;
+        let end = start + len;
+        self.offset = end;
+        self.last_frame_len = 4 + len;
+        let encrypted = self.partial[start];
+        let header = self.partial[start + 1];
+        if encrypted == 0 {
+            self.reset_if_drained();
+            return Err(ReadError::Unencrypted);
+        }
+        let ct_start = start + crate::packet::HEADER_LEN;
+        if end - ct_start < crate::crypto::MAC_LEN {
+            self.reset_if_drained();
+            return Err(ReadError::Crypto(DecryptError::Short));
+        }
+        let Some(pt_len) = self
+            .crypto
+            .decrypt_in_place(&mut self.partial[ct_start..end])
+        else {
+            self.reset_if_drained();
+            return Err(ReadError::Crypto(DecryptError::BadMac));
+        };
+        self.sequence += 1;
+        if header != KEEP_ALIVE {
+            self.data_sequence = self.sequence;
+        }
+        let out = f(header, &self.partial[ct_start..ct_start + pt_len]);
+        self.reset_if_drained();
+        Ok(Some(out))
+    }
+
+    #[inline]
+    fn reset_if_drained(&mut self) {
+        if self.offset == self.filled {
+            self.offset = 0;
+            self.filled = 0;
+            self.partial.clear();
+        }
+    }
+
     pub fn pop_live(&mut self) -> Result<ReadItem, ReadError> {
         if !self.connected {
             return Ok(ReadItem::NeedMore);
@@ -246,10 +356,7 @@ impl BackedReader {
         self.offset = end;
         self.last_frame_len = 4 + len;
         let result = Self::decode_packet(&mut self.crypto, &self.partial[start..end]);
-        if self.offset == self.filled {
-            self.offset = 0;
-            self.filled = 0;
-        }
+        self.reset_if_drained();
         let packet = result?;
         self.sequence += 1;
         self.note_data(&packet);

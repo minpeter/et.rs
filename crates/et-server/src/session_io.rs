@@ -31,6 +31,7 @@ impl ActiveSession {
         Ok((stream, generation))
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn has_buffered_read(&self) -> bool {
         self.reader
             .lock()

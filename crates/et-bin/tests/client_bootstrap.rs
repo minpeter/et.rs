@@ -299,7 +299,7 @@ if [ "${ET_FAKE_CMD_REMOTE:-0}" = "1" ]; then
     *"'--jump'"*) ;;
     printf\ *)
       printf "'printf' is not recognized as an internal or external command\r\n" >&2
-      exit 1
+      exit "${ET_FAKE_CMD_EXIT:-1}"
       ;;
   esac
 fi
@@ -2739,4 +2739,76 @@ fn diagnostics_go_to_stderr_and_queries_stay_on_stdout() {
         "Master running (pid=4242)\n"
     );
     assert!(check.stderr.is_empty(), "{check:?}");
+}
+
+#[test]
+fn windows_cmd_pipeline_exit_255_triggers_shell_probe_and_cmd_bootstrap() {
+    // Real Windows OpenSSH cmd.exe returns exit code 255 for piped POSIX
+    // bootstrap commands (`printf '...' | 'etterminal' ...`).
+    // 1. With an active ControlMaster, ET probes directly over the master.
+    let (port, server) = initial_payload_server();
+    let fake = FakeSsh::new();
+    let output = fake
+        .command(RESOLVED_CONFIG, VALID_MARKER, 0, "")
+        .env("TERM", "xterm-256color")
+        .env("ET_FAKE_CMD_REMOTE", "1")
+        .env("ET_FAKE_CMD_EXIT", "255")
+        .env(
+            "ET_FAKE_PROBE_STDOUT",
+            "__ET_COMSPEC__C:\\WINDOWS\\system32\\cmd.exe\r\n",
+        )
+        .args(["--no-terminal", &format!("server-alias:{port}")])
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let invocations = fake.work_invocations();
+    assert_eq!(invocations.len(), 4, "{invocations:?}");
+    assert!(invocations[1].last().unwrap().starts_with("printf '%s\\n'"));
+    assert!(invocations[2]
+        .last()
+        .unwrap()
+        .contains(WINDOWS_PROBE_SENTINEL));
+    assert!(
+        !invocations[2].iter().any(|arg| arg == "-oBatchMode=yes"),
+        "active master should not force BatchMode=yes on shell probe: {:?}",
+        invocations[2]
+    );
+    assert!(invocations[3].last().unwrap().starts_with("echo "));
+
+    // 2. Without an active ControlMaster (e.g. ControlMaster failure or Windows
+    // client), exit 255 probes in BatchMode=yes so interactive auth failures
+    // never prompt twice while key-authenticated Windows hosts still auto-detect.
+    let (port2, server2) = initial_payload_server();
+    let fake2 = FakeSsh::new();
+    let output2 = fake2
+        .command(RESOLVED_CONFIG, VALID_MARKER, 0, "")
+        .env("TERM", "xterm-256color")
+        .env("ET_FAKE_MASTER_EXIT", "255")
+        .env("ET_FAKE_CMD_REMOTE", "1")
+        .env("ET_FAKE_CMD_EXIT", "255")
+        .env(
+            "ET_FAKE_PROBE_STDOUT",
+            "__ET_COMSPEC__C:\\WINDOWS\\system32\\cmd.exe\r\n",
+        )
+        .args(["--no-terminal", &format!("server-alias:{port2}")])
+        .output()
+        .unwrap();
+    server2.join().unwrap();
+    assert!(output2.status.success(), "{}", stderr(&output2));
+
+    let invocations2 = fake2.work_invocations();
+    assert_eq!(invocations2.len(), 4, "{invocations2:?}");
+    assert!(invocations2[2]
+        .last()
+        .unwrap()
+        .contains(WINDOWS_PROBE_SENTINEL));
+    assert_eq!(
+        invocations2[2].first().map(String::as_str),
+        Some("-oBatchMode=yes"),
+        "unmultiplexed 255 probe must force BatchMode=yes: {:?}",
+        invocations2[2]
+    );
+    assert!(invocations2[3].last().unwrap().starts_with("echo "));
 }

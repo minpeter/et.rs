@@ -11,6 +11,7 @@ use crate::ssh_process::{run_bootstrap, SshRunner};
 
 /// Resolve the agent socket from an `ssh -G` dump, following OpenSSH
 /// `IdentityAgent` rules (`none`, `SSH_AUTH_SOCK`, `$VAR`, or a path).
+#[cfg_attr(not(unix), allow(dead_code))]
 pub fn identity_agent_socket(dump: &str) -> Option<PathBuf> {
     let configured = dump.lines().find_map(|line| {
         let line = line.trim_end_matches('\r');
@@ -34,6 +35,7 @@ pub fn identity_agent_socket(dump: &str) -> Option<PathBuf> {
 /// Prepend the recorder socket. OpenSSH keeps the first value of an option,
 /// so these override config and `--ssh-option`. `ControlMaster=no` stops a
 /// persisting master from inheriting the temporary proxy.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub fn with_agent_recorder(invocation: &SshInvocation, socket: &Path) -> SshInvocation {
     let mut invocation = invocation.clone();
     invocation.args.splice(

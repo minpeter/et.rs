@@ -62,6 +62,7 @@ impl SystemSsh {
 const CONTROL_MODE_NONE: u8 = 0;
 const CONTROL_MODE_AUTO_PERSIST: u8 = 1;
 const CONTROL_MODE_REUSE: u8 = 2;
+const CONTROL_MODE_USER_REUSE: u8 = 3;
 const REMOTE_SHELL_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// User-configured SSH `ControlPath` status discovered from `ssh -G`.
@@ -131,7 +132,7 @@ impl<'a> SshSession<'a> {
             return Self {
                 runner,
                 control_path: None,
-                mode: AtomicU8::new(CONTROL_MODE_NONE),
+                mode: AtomicU8::new(CONTROL_MODE_USER_REUSE),
                 shell_cache_path,
             };
         }
@@ -233,6 +234,16 @@ impl<'a> SshSession<'a> {
         if let Some(path) = self.shell_cache_path.as_deref() {
             clear_shell_cache(path);
         }
+    }
+
+    /// True when this session has an established SSH ControlMaster (either ET's
+    /// private socket or a user-configured master), proving transport/auth
+    /// already succeeded.
+    pub fn has_active_master(&self) -> bool {
+        matches!(
+            self.mode.load(Ordering::Acquire),
+            CONTROL_MODE_REUSE | CONTROL_MODE_USER_REUSE
+        )
     }
 }
 

@@ -462,12 +462,7 @@ where
                         bytes_since_ack = bytes_since_ack.saturating_add(packet.payload().len());
                     }
                     if is_forward_packet(packet.header()) {
-                        if let Some(packet) = forwarder
-                            .try_receive(packet)
-                            .map_err(|error| terminal_text(error.to_string()))?
-                        {
-                            pending_forward.push_back(packet);
-                        }
+                        enqueue_forwarding(forwarder, &mut pending_forward, packet)?;
                     } else {
                         match route_server_packet(
                             packet,
@@ -672,6 +667,28 @@ where
             std::thread::sleep(POLL_INTERVAL);
         }
     }
+}
+
+fn enqueue_forwarding(
+    forwarder: &Forwarder,
+    pending: &mut VecDeque<et_core::packet::Packet>,
+    packet: et_core::packet::Packet,
+) -> Result<(), ClientError> {
+    // Preserve strict FIFO order once backpressure queues a packet; calling
+    // `try_receive` directly while `pending` is non-empty can let a later
+    // packet overtake an earlier one if a slot opens mid-batch.
+    if pending.is_empty() {
+        if let Some(packet) = forwarder
+            .try_receive(packet)
+            .map_err(|error| terminal_text(error.to_string()))?
+        {
+            pending.push_back(packet);
+        }
+    } else {
+        debug_assert!(pending.len() < FORWARD_BACKLOG_CAPACITY);
+        pending.push_back(packet);
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

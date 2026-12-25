@@ -411,7 +411,17 @@ fn run_client(
                     session.clear_cached_remote_shell();
                 }
             }
-            let probe = build_shell_probe(&probe_request);
+            let mut probe = build_shell_probe(&probe_request);
+            // Windows cmd.exe returns exit code 255 when a piped POSIX bootstrap
+            // (`printf ... | ...`) fails. When we don't already have an active
+            // SSH ControlMaster, probe in BatchMode=yes so an interactive SSH
+            // auth/transport 255 fails immediately without re-prompting.
+            let ssh_master_active = ssh_session
+                .as_ref()
+                .is_some_and(SshSession::has_active_master);
+            if matches!(initial_error, ClientError::SshNonZero(Some(255))) && !ssh_master_active {
+                probe.args.insert(0, "-oBatchMode=yes".to_owned());
+            }
             let probe_runner: &dyn SshRunner = match ssh_session.as_ref() {
                 Some(session) => session,
                 None => runner,
@@ -1128,7 +1138,7 @@ fn resolved_user_control_path(
 }
 
 fn is_shell_mismatch_candidate(error: &ClientError) -> bool {
-    matches!(error, ClientError::SshNonZero(Some(code)) if *code != 255)
+    matches!(error, ClientError::SshNonZero(Some(_)))
         || matches!(error, ClientError::MissingIdPasskeyMarker)
 }
 

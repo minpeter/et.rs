@@ -352,3 +352,23 @@ fn a_plain_exit_line_does_not_enter_tmux_control_mode() {
     assert_eq!(queue.flush_terminal_on_interrupt(), flood.len());
     assert!(drain(&mut queue).is_empty());
 }
+
+#[test]
+fn keeps_plain_output_in_order_under_a_stale_tmux_cc_latch() {
+    // Upstream #930: a shell printing `%end 1 1 0\n` arms the tmux -CC latch,
+    // after which plain output containing blank lines or `%` lines must not be
+    // reordered by control promotion.
+    let mut stream = TerminalStream::default();
+    stream.observe(b"%end 1 1 0\n");
+
+    let log = b"     Running unittests src/lib.rs\n\nrunning 2 tests\ntest a ... ok\n%done\n\ntest result: ok\n\n     Running tests/it.rs\n";
+    assert_eq!(stream.promote_control(log), None);
+
+    let mut queue = queue();
+    queue.push(terminal(b"%end 1 1 0\n")).unwrap();
+    assert!(queue.pop().is_some());
+
+    queue.push(terminal(&log[..40])).unwrap();
+    queue.push(terminal(&log[40..])).unwrap();
+    assert_eq!(drain(&mut queue), log);
+}

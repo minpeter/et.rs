@@ -3,6 +3,8 @@ use std::collections::VecDeque;
 #[cfg(unix)]
 use std::io::{self, IsTerminal, Read, Write};
 #[cfg(unix)]
+use std::os::fd::{AsFd, BorrowedFd};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 #[cfg(unix)]
 use std::time::{Duration, Instant};
@@ -133,6 +135,39 @@ pub(crate) fn redirected_input<R: std::io::Read + Send + 'static>(
     Ok(receiver)
 }
 
+/// Decide whether a `POLLNVAL` stdin descriptor should fall back to reading
+/// from `stdout` (EternalTerminal #947). On macOS, `et host </dev/tty` gives a
+/// `/dev/tty` stdin where `poll()` returns `POLLNVAL` immediately, spinning
+/// the event loop while `stdout` still points at the readable controlling PTY.
+#[cfg(unix)]
+fn should_fallback_to_stdout_input(
+    stdin_revents: PollFlags,
+    stdin_is_tty: bool,
+    stdout_is_tty: bool,
+    stdout_flags: rustix::fs::OFlags,
+) -> bool {
+    stdin_revents.contains(PollFlags::NVAL)
+        && stdin_is_tty
+        && stdout_is_tty
+        && (stdout_flags & rustix::fs::OFlags::ACCMODE) != rustix::fs::OFlags::WRONLY
+}
+
+#[cfg(unix)]
+fn probe_stdin_poll_fallback(stdin: BorrowedFd<'_>, stdout: BorrowedFd<'_>) -> bool {
+    if !(stdin.is_terminal() && stdout.is_terminal()) {
+        return false;
+    }
+    let mut probe = [PollFd::new(&stdin, PollFlags::IN)];
+    let zero = Timespec::default();
+    if poll(&mut probe, Some(&zero)).is_err() {
+        return false;
+    }
+    let Ok(stdout_flags) = rustix::fs::fcntl_getfl(stdout) else {
+        return false;
+    };
+    should_fallback_to_stdout_input(probe[0].revents(), true, true, stdout_flags)
+}
+
 #[cfg(unix)]
 pub fn pump<F>(
     connection: &mut Connection,
@@ -145,6 +180,23 @@ pub fn pump<F>(
 where
     F: FnMut(&mut Connection) -> Result<ReconnectOutcome, ClientError>,
 {
+    if options.read_stdin && probe_stdin_poll_fallback(io::stdin().as_fd(), io::stdout().as_fd()) {
+        let fallback = rustix::io::dup(io::stdout())
+            .map(std::fs::File::from)
+            .map_err(|error| {
+                terminal_io("duplicating readable tty stdout for input", error.into())
+            })?;
+        return pump_with_stdin_mode(
+            connection,
+            wake,
+            options,
+            forwarder,
+            reconnect,
+            reconnect_input,
+            fallback,
+            true,
+        );
+    }
     pump_with_stdin_mode(
         connection,
         wake,
@@ -1029,7 +1081,10 @@ where
         }
         // IN|HUP still owns unread pipe bytes, possibly more than one input
         // chunk. Drain those on later turns, servicing pending writes first.
-        if !input.contains(PollFlags::IN) && input.intersects(PollFlags::HUP | PollFlags::ERR) {
+        // Also stop polling on NVAL so an invalid/closed stdin never spins.
+        if !input.contains(PollFlags::IN)
+            && input.intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL)
+        {
             if stdin_is_terminal {
                 finish_pending_recovering(
                     connection,

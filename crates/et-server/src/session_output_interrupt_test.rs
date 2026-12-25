@@ -316,6 +316,91 @@ fn output_interrupt_discards_emitted_output_behind_a_queued_frame() {
     assert_interrupt_discards_emitted_output(BridgeMode::Jumphost, true);
 }
 
+#[test]
+fn pipe_mode_jumphost_preserves_output_on_binary_interrupt_bytes() {
+    // Upstream #944: in -T/-W pipe mode (`no_pty = true`), binary stdin
+    // containing 0x03/0x1a/0x1c must not flush queued terminal output even
+    // through a jumphost relay.
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (server, _) = listener.accept().unwrap();
+    let mut client = Connection::new_client(client, &[7; 32]);
+    client.set_io_timeout(Some(TIMEOUT)).unwrap();
+    let (terminal_socket, _peer) = et_net::local::wake_pair().unwrap();
+    let session = Arc::new(
+        ActiveSession::new_with_pipe(
+            Connection::new_server(server, &[7; 32]),
+            &terminal_socket,
+            None,
+            true,
+        )
+        .unwrap(),
+    );
+    session.start_output();
+    let mut output = OutputPump::new(&session);
+    let (stream, _) = session.try_clone_stream().unwrap();
+
+    let permit = session.try_begin_recover().unwrap();
+    let payload_bytes = vec![b'B'; 96 * 1024];
+    for chunk in payload_bytes.chunks(16 * 1024) {
+        let packet = terminal(chunk);
+        session
+            .send_packet(packet.header(), packet.payload())
+            .unwrap();
+    }
+
+    let binary_stdin = terminal(b"\x03\x1a\x1c");
+    client
+        .write_packet(binary_stdin.header(), binary_stdin.payload())
+        .unwrap();
+    let deadline = Instant::now() + TIMEOUT;
+    let read_back = loop {
+        if let Some(packet) = session.try_read_packet().unwrap() {
+            break packet;
+        }
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .expect("binary stdin was not readable before deadline");
+        let timeout = rustix::time::Timespec::try_from(remaining).unwrap();
+        let mut descriptors = [PollFd::new(&stream, PollFlags::IN)];
+        match poll(&mut descriptors, Some(&timeout)) {
+            Ok(_) | Err(rustix::io::Errno::INTR) => {}
+            Err(error) => panic!("poll failed: {error}"),
+        }
+    };
+    assert_eq!(read_back, binary_stdin);
+    assert!(!session.take_interrupt_drain().unwrap());
+
+    let trailer = terminal(b"END_BINARY");
+    session
+        .send_packet(trailer.header(), trailer.payload())
+        .unwrap();
+
+    let reader = std::thread::spawn(move || {
+        let mut received = Vec::new();
+        loop {
+            let packet = client.read_packet().unwrap();
+            let decoded = TerminalBuffer::decode(packet.payload())
+                .unwrap()
+                .buffer
+                .unwrap();
+            received.extend_from_slice(&decoded);
+            if received.ends_with(b"END_BINARY") {
+                return received;
+            }
+        }
+    });
+    drop(permit);
+    output.run_until_idle(&stream);
+    let received = reader.join().unwrap();
+    drop(output);
+    session.shutdown().unwrap();
+
+    let mut expected = payload_bytes;
+    expected.extend_from_slice(b"END_BINARY");
+    assert_eq!(received, expected);
+}
+
 /// With `read_ahead`, the lane keeps room for one more frame: the bridge
 /// reads and queues the first emitted packet before the interrupt arrives,
 /// and the rest still count as emitted.

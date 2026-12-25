@@ -11,6 +11,8 @@ use et_core::flow_control::{
 use et_core::packet::Packet;
 use et_net::connection::ConnError;
 
+#[cfg(windows)]
+use super::SessionWriteError;
 use super::{ActiveSession, SessionError, FLOW_CONTROL_BUFFER_BYTES};
 
 /// Unsent output staged while the client is connected, summed over both
@@ -206,7 +208,7 @@ impl FlowControl {
         // fair control lane overtake preceding terminal output. The bridge
         // retains this packet and retries after the writer's completion wake.
         if packet.header() == et_core::proto::TerminalPacketType::TerminalExitStatus as u8
-            && (state.in_flight || !state.queue.is_empty())
+            && (state.in_flight || state.has_pending_live() || !state.queue.is_empty())
         {
             state.bridge_waiting.drain = true;
             return Err((packet, SessionError::Connection(ConnError::Backpressure)));
@@ -240,28 +242,40 @@ impl FlowControl {
         &self,
         session: &ActiveSession,
         packet: Packet,
-    ) -> Result<(), (Packet, SessionError)> {
+    ) -> Result<(), (Packet, SessionWriteError)> {
+        let map_before_replay = |(packet, error)| (packet, SessionWriteError::BeforeReplay(error));
         #[cfg(test)]
         if self.enqueue_hook.lock().unwrap().is_some()
             || session.prepared_write_hook.lock().unwrap().is_some()
         {
-            return self.enqueue_owned(packet);
+            return self.enqueue_owned(packet).map_err(map_before_replay);
         }
         if session.recovering.load(Ordering::Acquire) {
-            return self.enqueue_owned(packet);
+            return self.enqueue_owned(packet).map_err(map_before_replay);
         }
         let mut state = match self.state.lock() {
             Ok(state) => state,
-            Err(_) => return Err((packet, SessionError::Unavailable)),
+            Err(_) => {
+                return Err((
+                    packet,
+                    SessionWriteError::BeforeReplay(SessionError::Unavailable),
+                ));
+            }
         };
         if state.stop != StopMode::Running {
-            return Err((packet, SessionError::Unavailable));
+            return Err((
+                packet,
+                SessionWriteError::BeforeReplay(SessionError::Unavailable),
+            ));
         }
         if packet.header() == et_core::proto::TerminalPacketType::TerminalExitStatus as u8
-            && (state.in_flight || !state.queue.is_empty())
+            && (state.in_flight || state.has_pending_live() || !state.queue.is_empty())
         {
             state.bridge_waiting.drain = true;
-            return Err((packet, SessionError::Connection(ConnError::Backpressure)));
+            return Err((
+                packet,
+                SessionWriteError::BeforeReplay(SessionError::Connection(ConnError::Backpressure)),
+            ));
         }
         let is_forward_data = matches!(
             packet.header(),
@@ -285,13 +299,17 @@ impl FlowControl {
                                 state.wait_for_lane(&packet);
                                 return Err((
                                     packet,
-                                    SessionError::Connection(ConnError::Backpressure),
+                                    SessionWriteError::BeforeReplay(SessionError::Connection(
+                                        ConnError::Backpressure,
+                                    )),
                                 ));
                             }
                             Err(QueuePushError::Oversized(packet)) => {
                                 return Err((
                                     packet,
-                                    SessionError::Connection(ConnError::PacketTooLarge),
+                                    SessionWriteError::BeforeReplay(SessionError::Connection(
+                                        ConnError::PacketTooLarge,
+                                    )),
                                 ));
                             }
                         }
@@ -313,9 +331,9 @@ impl FlowControl {
                                 drop(connection);
                                 drop(_write_serial);
                                 state.pending_live_in_flight.push(packet);
-                                if !is_forward_data {
-                                    state.in_flight = true;
-                                    drop(state);
+                                let should_wake = !is_forward_data && state.writer_waiting;
+                                drop(state);
+                                if should_wake {
                                     self.wake.notify_one();
                                 }
                                 return Ok(());
@@ -326,16 +344,32 @@ impl FlowControl {
                                 state.queue.restore_front(packet);
                                 drop(connection);
                                 drop(_write_serial);
+                                let should_wake = state.writer_waiting;
                                 drop(state);
-                                self.wake.notify_one();
+                                if should_wake {
+                                    self.wake.notify_one();
+                                }
                                 return Ok(());
                             }
                             Err(error) => {
+                                connection.disconnect();
                                 drop(connection);
                                 drop(_write_serial);
                                 state.queue.complete(&packet);
                                 state.set_connected(false);
-                                return Err((packet, SessionError::Connection(error.into_inner())));
+                                let write_error = match error {
+                                    et_net::connection::WritePacketError::BeforeReplay(error) => {
+                                        SessionWriteError::BeforeReplay(SessionError::Connection(
+                                            error,
+                                        ))
+                                    }
+                                    et_net::connection::WritePacketError::ReplayOwned(error) => {
+                                        SessionWriteError::ReplayOwned(SessionError::Connection(
+                                            error,
+                                        ))
+                                    }
+                                };
+                                return Err((packet, write_error));
                             }
                         }
                     }
@@ -344,7 +378,8 @@ impl FlowControl {
         }
         match state.queue.push(packet) {
             Ok(()) => {
-                let should_wake = !state.in_flight && (!is_forward_data && was_empty);
+                let should_wake =
+                    !state.in_flight && !is_forward_data && was_empty && state.writer_waiting;
                 drop(state);
                 if should_wake {
                     self.wake.notify_one();
@@ -353,22 +388,31 @@ impl FlowControl {
             }
             Err(QueuePushError::Full(packet)) => {
                 state.wait_for_lane(&packet);
-                Err((packet, SessionError::Connection(ConnError::Backpressure)))
+                Err((
+                    packet,
+                    SessionWriteError::BeforeReplay(SessionError::Connection(
+                        ConnError::Backpressure,
+                    )),
+                ))
             }
-            Err(QueuePushError::Oversized(packet)) => {
-                Err((packet, SessionError::Connection(ConnError::PacketTooLarge)))
-            }
+            Err(QueuePushError::Oversized(packet)) => Err((
+                packet,
+                SessionWriteError::BeforeReplay(SessionError::Connection(
+                    ConnError::PacketTooLarge,
+                )),
+            )),
         }
     }
 
     #[cfg(windows)]
     pub(super) fn flush_bridge_wake(&self) {
-        if let Ok(mut state) = self.state.lock() {
-            if state.has_pending_live() {
-                state.in_flight = true;
-                drop(state);
-                self.wake.notify_one();
-            } else if !state.queue.is_empty() && !state.in_flight {
+        if let Ok(state) = self.state.lock() {
+            if (state.has_pending_live() || !state.queue.is_empty())
+                && !state.in_flight
+                && state.connected
+                && !state.paused
+                && state.writer_waiting
+            {
                 drop(state);
                 self.wake.notify_one();
             }
@@ -730,7 +774,7 @@ impl FlowControl {
     /// The session loop stopped while one or more frames were still partly on
     /// the wire. The blocking drain that follows finishes them first.
     #[cfg(unix)]
-    fn hand_back_live_batch(&self, batch: Vec<Packet>) {
+    pub(super) fn hand_back_live_batch(&self, batch: Vec<Packet>) {
         if let Ok(mut state) = self.state.lock() {
             debug_assert!(state.pending_live_in_flight.is_empty());
             state.pending_live_in_flight = batch;

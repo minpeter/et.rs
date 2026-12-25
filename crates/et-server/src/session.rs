@@ -468,11 +468,11 @@ impl ActiveSession {
         if let Some(state) = self.output_flow() {
             // The Unix bridge writes the queue itself after enqueueing.
             #[cfg(unix)]
-            let staged = state.enqueue_owned(packet);
-            #[cfg(windows)]
-            let staged = state.enqueue_bridge_owned(self, packet);
-            return staged
+            return state
+                .enqueue_owned(packet)
                 .map_err(|(packet, error)| (packet, SessionWriteError::BeforeReplay(error)));
+            #[cfg(windows)]
+            return state.enqueue_bridge_owned(self, packet);
         }
         match self.send_packet_owned(packet.header(), packet.payload()) {
             Ok(()) => Ok(()),

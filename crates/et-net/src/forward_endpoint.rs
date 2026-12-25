@@ -698,10 +698,10 @@ impl ForwardStream {
         };
     }
 
+    #[cfg(unix)]
     pub(crate) fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
         match self {
             Self::Tcp(stream) => stream.set_read_timeout(timeout),
-            #[cfg(unix)]
             Self::Unix(stream) => stream.set_read_timeout(timeout),
         }
     }
@@ -739,11 +739,9 @@ impl ForwardStream {
     }
 
     #[cfg(windows)]
-    pub(crate) fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+    pub(crate) fn tcp_stream(&self) -> &TcpStream {
         match self {
-            Self::Tcp(stream) => stream.set_write_timeout(timeout),
-            #[cfg(unix)]
-            Self::Unix(stream) => stream.set_write_timeout(timeout),
+            Self::Tcp(stream) => stream,
         }
     }
 }

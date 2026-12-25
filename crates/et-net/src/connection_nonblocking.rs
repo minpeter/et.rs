@@ -118,6 +118,11 @@ fn blocking_io(
     }
 }
 
+#[cfg(windows)]
+pub(crate) fn wait_readable(stream: &TcpStream, deadline: Instant) -> io::Result<()> {
+    wait_ready(stream, Readiness::Read, Some(deadline))
+}
+
 pub(crate) fn wait_writable(stream: &TcpStream, deadline: Instant) -> io::Result<()> {
     #[cfg(unix)]
     {

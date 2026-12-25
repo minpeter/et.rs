@@ -1279,3 +1279,72 @@ fn output_pump_direct_slice_delivers_falls_back_when_queued_and_finishes_pending
     assert_eq!(received.header(), header);
     assert_eq!(received.payload(), expected.as_slice());
 }
+
+#[test]
+fn exit_status_waits_for_pending_live_output() {
+    use et_core::packet::Packet;
+    use et_core::proto::{TerminalBuffer, TerminalExitStatus, TerminalPacketType};
+
+    let flow = FlowControl::new_default();
+    let payload = Packet::new(
+        TerminalPacketType::TerminalBuffer as u8,
+        TerminalBuffer {
+            buffer: Some(b"pending-live\n".to_vec()),
+            is_stderr: None,
+        }
+        .encode_to_vec(),
+    );
+    let status = Packet::new(
+        TerminalPacketType::TerminalExitStatus as u8,
+        TerminalExitStatus { exitcode: Some(0) }.encode_to_vec(),
+    );
+    flow.enqueue(payload.clone()).unwrap();
+    let taken = flow.next_packet().unwrap();
+    assert_eq!(taken, payload);
+    // Hand back as pending live so queue is empty and in_flight is false,
+    // while the partial frame still has not completed.
+    #[cfg(unix)]
+    flow.hand_back_live_batch(vec![taken]);
+    #[cfg(windows)]
+    {
+        flow.complete(taken, &FlowWriteResult::Delivered, true);
+        // Re-enqueue a packet to verify normal in_flight ordering on Windows.
+        flow.enqueue(payload.clone()).unwrap();
+        let taken = flow.next_packet().unwrap();
+        assert!(matches!(
+            flow.enqueue(status.clone()),
+            Err(SessionError::Connection(ConnError::Backpressure))
+        ));
+        assert!(flow.complete(taken, &FlowWriteResult::Delivered, true));
+        flow.enqueue(status.clone()).unwrap();
+        assert_eq!(flow.next_packet().unwrap(), status);
+        return;
+    }
+    #[cfg(unix)]
+    {
+        assert!(matches!(
+            flow.enqueue(status.clone()),
+            Err(SessionError::Connection(ConnError::Backpressure))
+        ));
+        let pending = flow.next_packet().unwrap();
+        assert_eq!(pending, payload);
+        assert!(flow.complete(pending, &FlowWriteResult::Delivered, true));
+        flow.enqueue(status.clone()).unwrap();
+        assert_eq!(flow.next_packet().unwrap(), status);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_pending_live_flush_and_pause_do_not_deadlock() {
+    let flow = FlowControl::new_default();
+    flow.enqueue(et_core::packet::Packet::new(46, b"queued".to_vec()))
+        .unwrap();
+    flow.flush_bridge_wake();
+    // Must return immediately without deadlocking on a speculative in_flight flag.
+    flow.pause().unwrap();
+    flow.resume(true);
+    let packet = flow.next_packet().unwrap();
+    assert_eq!(packet.payload(), b"queued");
+    assert!(flow.complete(packet, &FlowWriteResult::Delivered, true));
+}

@@ -302,6 +302,13 @@ impl Connection {
         if self.pending_live.is_some() {
             return Err(WritePacketError::BeforeReplay(ConnError::Backpressure));
         }
+        #[cfg(windows)]
+        if self.writer.connected() {
+            self.stream
+                .set_nonblocking(true)
+                .map_err(ConnError::Io)
+                .map_err(WritePacketError::BeforeReplay)?;
+        }
         let live_stream = self.writer.connected().then(|| Arc::clone(&self.stream));
         let outcome = self
             .writer

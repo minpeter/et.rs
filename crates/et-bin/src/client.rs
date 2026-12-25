@@ -492,7 +492,7 @@ fn run_client(
             destination_host: endpoint.host.clone(),
             destination_port: endpoint.port,
             jump_server_fifo: args.jserverfifo.clone(),
-            terminal_path: args.terminal_path.clone(),
+            terminal_path: jump_terminal_path(args, remote_mode.bootstrap_shell),
             kill_other_sessions: args.kill_other_sessions,
             verbose: args.verbose,
             ssh_config: ssh_config.clone(),
@@ -984,7 +984,25 @@ fn effective_user(
     command_user(positional, option).or(ssh_config)
 }
 
+fn jump_terminal_path(args: &ClientArgs, destination_shell: RemoteShell) -> Option<String> {
+    let path = args.terminal_path.as_deref()?;
+    // A destination-only Windows executable path (e.g. `C:\...\et.exe`) cannot
+    // execute on a POSIX jumphost; let the jumphost resolve `etterminal` via PATH.
+    if destination_shell == RemoteShell::Cmd
+        && (path.contains('\\') || path.to_ascii_lowercase().ends_with(".exe"))
+    {
+        return None;
+    }
+    Some(path.to_owned())
+}
+
 fn validate_bootstrap_mode(args: &ClientArgs) -> Result<(), ClientError> {
+    #[cfg(windows)]
+    if args.forward_ssh_agent {
+        return Err(ClientError::Unsupported(
+            "SSH agent forwarding is not supported on Windows",
+        ));
+    }
     if args.jserverfifo.is_some() && args.jumphost.is_none() {
         return Err(ClientError::Unsupported(
             "--jserverfifo requires --jumphost",
@@ -1890,6 +1908,35 @@ mod tests {
                 terminal_shell: RemoteShellKind::Posix,
                 terminal_path: None,
             }
+        );
+    }
+
+    #[test]
+    fn jump_terminal_path_drops_windows_destination_exe_for_posix_jumphost() {
+        let args = ClientArgs::try_parse_from([
+            "et",
+            "-J",
+            "jump",
+            "--winserver",
+            "--terminal-path",
+            r"C:\Users\dev\AppData\Local\et\et.exe",
+            "winhost",
+        ])
+        .unwrap();
+        assert_eq!(jump_terminal_path(&args, RemoteShell::Cmd), None);
+
+        let posix = ClientArgs::try_parse_from([
+            "et",
+            "-J",
+            "jump",
+            "--terminal-path",
+            "/opt/et/bin/etterminal",
+            "linhost",
+        ])
+        .unwrap();
+        assert_eq!(
+            jump_terminal_path(&posix, RemoteShell::Posix).as_deref(),
+            Some("/opt/et/bin/etterminal")
         );
     }
 

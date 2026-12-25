@@ -229,6 +229,10 @@ fn terminal_disconnected(
             first_error.get_or_insert(RuntimeError::SessionTable(error));
         }
     }
+    if let Err(error) = core.handlers.reap() {
+        crate::diag::info(format!("could not reap finished handler threads: {error}"));
+        first_error.get_or_insert(error);
+    }
     // The removed session and its replay queues are out of scope; now return
     // their freed allocator pages to the kernel.
     #[cfg(target_os = "linux")]

@@ -245,25 +245,48 @@ impl HandlerThreads {
     }
 
     pub(crate) fn push(&self, handle: JoinHandle<()>) -> Result<(), RuntimeError> {
-        let mut completed = Vec::new();
-        match self.handles.lock() {
+        let completed = match self.handles.lock() {
             Ok(mut handles) => {
-                let mut pending = Vec::with_capacity(handles.len() + 1);
-                for existing in handles.drain(..) {
-                    if existing.is_finished() {
-                        completed.push(existing);
-                    } else {
-                        pending.push(existing);
-                    }
-                }
-                pending.push(handle);
-                *handles = pending;
+                let completed = Self::drain_finished(&mut handles);
+                handles.push(handle);
+                completed
             }
             Err(_) => {
                 let _ = handle.join();
                 return Err(RuntimeError::WorkerUnavailable);
             }
+        };
+        Self::join_completed(completed)
+    }
+
+    /// Reap finished handler threads without waiting for another connection
+    /// to arrive (EternalTerminal #946).
+    pub(crate) fn reap(&self) -> Result<(), RuntimeError> {
+        let completed = {
+            let mut handles = self
+                .handles
+                .lock()
+                .map_err(|_| RuntimeError::WorkerUnavailable)?;
+            Self::drain_finished(&mut handles)
+        };
+        Self::join_completed(completed)
+    }
+
+    fn drain_finished(handles: &mut Vec<JoinHandle<()>>) -> Vec<JoinHandle<()>> {
+        let mut completed = Vec::new();
+        let mut pending = Vec::with_capacity(handles.len());
+        for existing in handles.drain(..) {
+            if existing.is_finished() {
+                completed.push(existing);
+            } else {
+                pending.push(existing);
+            }
         }
+        *handles = pending;
+        completed
+    }
+
+    fn join_completed(completed: Vec<JoinHandle<()>>) -> Result<(), RuntimeError> {
         let mut panicked = false;
         for existing in completed {
             if existing.join().is_err() {
@@ -332,6 +355,27 @@ mod handler_tests {
             result,
             Err(RuntimeError::WorkerPanicked("TCP session handler"))
         ));
+    }
+
+    #[test]
+    fn finished_handlers_are_reaped_without_new_connections() {
+        let workers = HandlerThreads::new();
+        for _ in 0..8 {
+            workers.push(completed_handle()).unwrap();
+        }
+        let (stop_tx, stop_rx) = mpsc::channel();
+        workers
+            .push(thread::spawn(move || stop_rx.recv().unwrap()))
+            .unwrap();
+        workers.reap().unwrap();
+        assert_eq!(workers.handles.lock().unwrap().len(), 1);
+        stop_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !workers.handles.lock().unwrap()[0].is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        workers.reap().unwrap();
+        assert_eq!(workers.handles.lock().unwrap().len(), 0);
     }
 
     fn completed_handle() -> JoinHandle<()> {

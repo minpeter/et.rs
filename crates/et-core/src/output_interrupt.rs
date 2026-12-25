@@ -123,6 +123,47 @@ fn arms_control_mode(token: &[u8]) -> bool {
     token != b"%exit" && is_tmux_control_token(token)
 }
 
+/// True when every non-response line in `bytes` is a `%` control message, the
+/// only shape `tmux -CC` emits outside `%begin ... %end/%error` response
+/// blocks. A leading partial line (the tail of one already partly sent, or a
+/// DCS introducer prefix) is skipped. Plain text or a blank line outside a
+/// response block means the stream is ordinary shell output under a stale
+/// latch, so its lines must not be reordered (EternalTerminal #930).
+fn tmux_cc_lines_are_control(bytes: &[u8], initial_in_block: bool) -> bool {
+    let mut in_block = initial_in_block;
+    let mut offset = 0;
+    if !bytes.is_empty() && bytes[0] != b'%' {
+        let first_end = bytes
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map_or(bytes.len(), |newline| newline + 1);
+        let first_token = line_first_token(&bytes[..first_end]);
+        match first_token {
+            b"%begin" => in_block = true,
+            b"%end" | b"%error" => in_block = false,
+            _ => {}
+        }
+        offset = first_end;
+    }
+    while offset < bytes.len() {
+        let end = bytes[offset..]
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map_or(bytes.len(), |newline| offset + newline + 1);
+        let line = &bytes[offset..end];
+        if !in_block && line[0] != b'%' {
+            return false;
+        }
+        match line_first_token(line) {
+            b"%begin" => in_block = true,
+            b"%end" | b"%error" => in_block = false,
+            _ => {}
+        }
+        offset = end;
+    }
+    true
+}
+
 fn line_first_token(line: &[u8]) -> &[u8] {
     let token = line
         .split(|byte| byte.is_ascii_whitespace())
@@ -262,6 +303,12 @@ impl TerminalStream {
                 .split(|byte| *byte == b'\n')
                 .any(|line| is_tmux_control_token(line_first_token(line)))
         {
+            return None;
+        }
+        // EternalTerminal #930: a stale tmux -CC latch over plain output must
+        // keep bytes in order instead of reordering blank or `%` lines ahead
+        // of plain text.
+        if !tmux_cc_lines_are_control(bytes, self.block) {
             return None;
         }
         // The incomplete suffix is an ordering barrier, including response

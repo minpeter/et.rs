@@ -1346,3 +1346,61 @@ fn forwards_accepted_while_reconnecting_write_no_destination_request() {
         "a destination request was produced while reconnecting"
     );
 }
+
+/// EternalTerminal #947 (51b4398): on macOS `/dev/tty`, poll(stdin) can report
+/// POLLNVAL while stdout is a readable TTY pointing to the same terminal.
+#[test]
+fn stdin_pollnval_fallback_requires_readable_tty_stdout() {
+    use rustix::fs::OFlags;
+
+    assert!(should_fallback_to_stdout_input(
+        PollFlags::NVAL,
+        true,
+        true,
+        OFlags::RDWR
+    ));
+    assert!(should_fallback_to_stdout_input(
+        PollFlags::NVAL | PollFlags::HUP,
+        true,
+        true,
+        OFlags::RDONLY
+    ));
+    // Normal poll readiness or errors other than POLLNVAL must not fall back.
+    assert!(!should_fallback_to_stdout_input(
+        PollFlags::empty(),
+        true,
+        true,
+        OFlags::RDWR
+    ));
+    assert!(!should_fallback_to_stdout_input(
+        PollFlags::IN,
+        true,
+        true,
+        OFlags::RDWR
+    ));
+    assert!(!should_fallback_to_stdout_input(
+        PollFlags::ERR,
+        true,
+        true,
+        OFlags::RDWR
+    ));
+    // Guard scope: both stdin and stdout must be TTYs, and stdout must not be O_WRONLY.
+    assert!(!should_fallback_to_stdout_input(
+        PollFlags::NVAL,
+        false,
+        true,
+        OFlags::RDWR
+    ));
+    assert!(!should_fallback_to_stdout_input(
+        PollFlags::NVAL,
+        true,
+        false,
+        OFlags::RDWR
+    ));
+    assert!(!should_fallback_to_stdout_input(
+        PollFlags::NVAL,
+        true,
+        true,
+        OFlags::WRONLY
+    ));
+}

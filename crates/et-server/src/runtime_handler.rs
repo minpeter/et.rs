@@ -796,7 +796,12 @@ fn run_jumphost(
     {
         return;
     }
-    let active = match ActiveSession::new(connection, &terminal, payload.flowcontrol) {
+    let active = match ActiveSession::new_with_pipe(
+        connection,
+        &terminal,
+        payload.flowcontrol,
+        payload.no_pty.unwrap_or(false),
+    ) {
         Ok(active) => active,
         Err(error) => {
             crate::diag::info(format!(

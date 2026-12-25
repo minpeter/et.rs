@@ -1258,3 +1258,81 @@ commits:
     status: skip
     note: "Merge #941. See e9c07c7. PROTOCOL_VERSION stays 6."
     et_pr: 941
+  - sha: 31e61477b87b0b9e403301c2945a4c0b7a94ee5e
+    date: "2026-12-07"
+    kind: product
+    status: ported
+    note: "#930 guard TerminalStream::promote_control with tmux_cc_lines_are_control so plain or blank lines under a stale tmux -CC latch stay in order while %begin..%end/%error response blocks stay promoted. Test: crates/et-core/tests/output_interrupt.rs::keeps_plain_output_in_order_under_a_stale_tmux_cc_latch. PROTOCOL_VERSION stays 6."
+    et_pr: 930
+  - sha: 3fc0d7597fe58b6cdda873917c9f7f8bc81339d1
+    date: "2026-12-08"
+    kind: product
+    status: skip
+    note: "#931 etctl run slow-start parked detection in EtctlMain.cpp. et.rs does not ship etctl (same skip as #820/#929). PROTOCOL_VERSION stays 6."
+    et_pr: 931
+  - sha: 0f0b5421d9534c105564de7601a61594641cd124
+    date: "2026-12-08"
+    kind: product
+    status: skip
+    note: "#942 upstream UserTerminalRouter::registerTerminal unconditionally overwrote idInfoMap[id], stranding a superseded terminal pump. et.rs already prevents this: Registry::register (crates/et-server/src/registry.rs) rejects live duplicate ids with RegistrationError::Duplicate (replacing only when peer_closed is true), assigns a unique generation RegistrationIdentity per registration, and terminal_disconnected detaches obsolete sessions via ActiveSession::detach. PROTOCOL_VERSION stays 6."
+    et_pr: 942
+  - sha: 1a24ec0fcd9950d90c19ec097b83c835c827c4cf
+    date: "2026-12-08"
+    kind: product
+    status: skip
+    note: "Merge #942. See 0f0b542. PROTOCOL_VERSION stays 6."
+    et_pr: 942
+  - sha: 1e7a769061c4e7b7c51b9424c561a3d540cee365
+    date: "2026-12-10"
+    kind: product
+    status: skip
+    note: "#943 do not reset client keepalive timer on outbound writes. et.rs is already equivalent: KeepaliveClock (crates/et-bin/src/keepalive_clock.rs) never advances the deadline on outbound writes, and client_terminal_loop.rs, client_terminal_windows.rs, and local_session.rs call alive() only on inbound packets and ReconnectOutcome::Recovered (pinned by silent_link_reconnects_two_intervals_after_the_last_packet_even_while_typing). PROTOCOL_VERSION stays 6."
+    et_pr: 943
+  - sha: 2a775e5913991d8565ec5abf4c1ce27602971ad5
+    date: "2026-12-10"
+    kind: product
+    status: skip
+    note: "Merge #943. See 1e7a769. PROTOCOL_VERSION stays 6."
+    et_pr: 943
+  - sha: 7e61e2883bfc891d322bcae10a4d850fca848e67
+    date: "2026-12-10"
+    kind: product
+    status: ported
+    note: "#946 bound BackedWriter memory accounting with per-packet PACKET_OVERHEAD_BYTES (crates/et-core/src/backed_writer.rs) and reap finished session handler threads on terminal disconnect via HandlerThreads::reap (crates/et-server/src/runtime_state.rs, runtime_lifecycle.rs); port-forward local source EOF map cleanup is already equivalent in crates/et-net/src/forward_poll.rs::read_closed and forward_worker_state.rs. Tests: backup_size_accounts_for_per_packet_overhead, finished_handlers_are_reaped_without_new_connections. PROTOCOL_VERSION stays 6."
+    et_pr: 946
+  - sha: ed08121271e7ba2a66e860818dd97984b1de4510
+    date: "2026-12-10"
+    kind: ci
+    status: skip
+    note: "#946 ci(openwrt): cache rootfs opkg lists and packages. Upstream OpenWrt CI only. PROTOCOL_VERSION stays 6."
+    et_pr: 946
+  - sha: 5293928c1ea81f07554b848b73317662ccb68f7e
+    date: "2026-12-10"
+    kind: product
+    status: ported
+    note: "#944 keep -T/-W stdio binary-safe. Client loops (client_terminal_loop.rs, client_terminal_windows.rs) and server handle_new already gated interrupt scanning on !binary_stdio/no_pty; ported the missed jumphost path in crates/et-server/src/runtime_handler.rs::run_jumphost via ActiveSession::new_with_pipe(..., payload.no_pty.unwrap_or(false)). Test: crates/et-server/src/session_output_interrupt_test.rs::pipe_mode_jumphost_preserves_output_on_binary_interrupt_bytes. PROTOCOL_VERSION stays 6."
+    et_pr: 944
+  - sha: b41527931bdf96aab038967839c89fac8fda8769
+    date: "2026-12-10"
+    kind: product
+    status: skip
+    note: "#944 send client diagnostics to stderr instead of stdout. et.rs is already equivalent: crates/et-bin/src/client.rs writes client errors via eprintln! and crates/et-cli/src/logging.rs logs to files (never stdout unless --logtostdout is explicitly set). PROTOCOL_VERSION stays 6."
+    et_pr: 944
+  - sha: a0fb11b85decd85b75917eadb6998a4af1d639fe
+    date: "2026-12-14"
+    kind: product
+    status: ported
+    note: "Merge #946. See 7e61e28 (ported) and ed08121 (skip: OpenWrt CI). PROTOCOL_VERSION stays 6."
+    et_pr: 946
+  - sha: 51b43987ea848ecf99e076091bfd8cd030c5f490
+    date: "2026-12-15"
+    kind: product
+    status: ported
+    note: "#947 probe stdin with zero-timeout poll() in crates/et-bin/src/client_terminal_loop.rs; on POLLNVAL with TTY stdin and readable TTY stdout (macOS /dev/tty), duplicate stdout via rustix::io::dup as the polled input fd and treat PollFlags::NVAL as non-spinning termination. Test: client_terminal_loop_tests::stdin_pollnval_fallback_requires_readable_tty_stdout. Not executed on macOS in this Linux verification. PROTOCOL_VERSION stays 6."
+    et_pr: 947
+  - sha: 1475ffa0a8e28ed72758e64c39acba39e98c7510
+    date: "2026-12-15"
+    kind: product
+    status: ported
+    note: "Merge #944. See 5293928 (ported: jumphost pipe-mode fix) and b415279 (skip: stderr diagnostics already equivalent). PROTOCOL_VERSION stays 6."
+    et_pr: 944

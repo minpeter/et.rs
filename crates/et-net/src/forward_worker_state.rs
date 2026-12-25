@@ -104,6 +104,7 @@ impl Worker {
         destination: SocketEndpoint,
         pending: super::PendingAccept,
     ) -> Result<(), ForwardError> {
+        self.reap_finished_threads();
         if self.total_sockets() >= MAX_ACTIVE_SOCKETS || self.pending.len() >= MAX_UNASSIGNED_FDS {
             pending.stream.shutdown();
             if pending.stdio {
@@ -169,7 +170,10 @@ impl Worker {
         result: io::Result<ForwardStream>,
         peer_advertised: Option<FlowWindow>,
     ) -> Result<(), ForwardError> {
+        self.reap_finished_threads();
         self.connecting.remove(&socket_id);
+        let queued_window = self.pending_windows.remove(&socket_id).flatten();
+        let peer_advertised = peer_advertised.or(queued_window);
         let pending_binds = self.pending_agent_binds.remove(&socket_id);
         let x11_setup = self.pending_x11_setups.remove(&socket_id);
         let error = match result {
@@ -346,7 +350,7 @@ impl Worker {
         if let Some(pending) = agent_binds {
             self.pending_agent_binds.insert(socket_id, pending);
         }
-        self.threads.push(spawn_connector(
+        self.push_thread(spawn_connector(
             client_fd,
             socket_id,
             destination,
@@ -815,7 +819,7 @@ impl Worker {
             },
         );
         self.map(role).insert(socket_id, active);
-        self.threads.extend(handles);
+        self.extend_threads(handles);
         Ok(())
     }
 
@@ -830,6 +834,7 @@ impl Worker {
         if let Some(active) = self.map(role).remove(&socket_id) {
             super::stop_io(active);
         }
+        self.reap_finished_threads();
     }
 
     #[cfg(windows)]

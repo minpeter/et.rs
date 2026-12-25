@@ -495,6 +495,10 @@ impl Worker {
         }
         // Dropping the socket closes the local descriptor in full.
         self.map_mut(role).remove(&socket_id);
+        if !self.held.is_empty() {
+            self.held
+                .retain(|(held_role, id, _)| !(*held_role == role && *id == socket_id));
+        }
     }
 
     pub(crate) fn apply_window(&mut self, role: Role, socket_id: i32, delivered: FlowWindow) {
@@ -695,24 +699,35 @@ impl Worker {
     }
 
     /// Move held network data into socket queues that have room again.
-    fn flush_held(&mut self) {
+    pub(super) fn flush_held(&mut self) {
+        if self.held.is_empty() {
+            return;
+        }
+        // Drop held buffers for any socket that closed or stopped accepting
+        // writes, even if an earlier congested socket sits at the front.
+        let sources = &self.sources;
+        let destinations = &self.destinations;
+        self.held.retain(|(role, socket_id, _)| {
+            let map = match role {
+                Role::Source => sources,
+                Role::Destination => destinations,
+            };
+            map.get(socket_id)
+                .is_some_and(|socket| !socket.write_closed())
+        });
         while let Some((role, socket_id)) = self.held.front().map(|(role, id, _)| (*role, *id)) {
             let map = match role {
                 Role::Source => &mut self.sources,
                 Role::Destination => &mut self.destinations,
             };
-            match map.get_mut(&socket_id) {
-                Some(socket) if !socket.write_closed() => {
-                    let (_, _, buffer) = self.held.pop_front().unwrap();
-                    if let Err(buffer) = socket.queue_write(buffer) {
-                        self.held.push_front((role, socket_id, buffer));
-                        return;
-                    }
-                }
-                // Socket closed while its data was held: drop it, keep going.
-                _ => {
-                    self.held.pop_front();
-                }
+            let Some(socket) = map.get_mut(&socket_id) else {
+                self.held.pop_front();
+                continue;
+            };
+            let (_, _, buffer) = self.held.pop_front().unwrap();
+            if let Err(buffer) = socket.queue_write(buffer) {
+                self.held.push_front((role, socket_id, buffer));
+                return;
             }
         }
     }
@@ -1114,6 +1129,7 @@ impl Worker {
             self.defer_outbound_wake = true;
             self.flush_outbound_spill()?;
             self.expire_parked();
+            self.reap_finished_threads();
             self.flush_unsent_requests()?;
             self.flush_held();
             self.flush_due_credits()?;
@@ -1715,6 +1731,7 @@ impl Engine {
         let prepared = self.guard(|engine| {
             engine.drain_commands(false)?;
             engine.worker.expire_parked();
+            engine.worker.reap_finished_threads();
             engine.worker.flush_unsent_requests()?;
             engine.worker.flush_held();
             engine.worker.flush_due_credits()

@@ -369,9 +369,14 @@ fn finish_socks_handshake(
         return None;
     }
     // Follow-on bytes can already be buffered after CONNECT completes.
+    // Cap at one forwarding data packet so pipelined clients cannot cause
+    // unbounded memory growth or exceed MAX_DATA_PACKET; remaining bytes
+    // stay in the socket receive buffer and are read in order once active.
     let _ = stream.set_nonblocking(true);
-    loop {
-        match stream.read(&mut buffer) {
+    while state.early_data.len() < crate::forward_worker::MAX_DATA_PACKET {
+        let remaining = crate::forward_worker::MAX_DATA_PACKET - state.early_data.len();
+        let limit = remaining.min(buffer.len());
+        match stream.read(&mut buffer[..limit]) {
             Ok(0) | Err(_) => break,
             Ok(count) => state.early_data.extend_from_slice(&buffer[..count]),
         }
@@ -1298,6 +1303,49 @@ mod socks_limits {
                 assert_eq!(destination.port, Some(80));
                 assert!(early.is_empty());
                 assert_eq!(socks_version, Some(5));
+            }
+            _ => panic!("expected an accepted command"),
+        }
+    }
+
+    #[test]
+    fn pipelined_socks_early_data_is_capped_and_preserves_stream_order() {
+        use crate::forward_worker::MAX_DATA_PACKET;
+
+        let (mut peer, accepted) = pair();
+        let (_cancel_tx, cancel) = channel::bounded::<()>(1);
+        let mut request = vec![0x05, 0x01, 0x00, 0x05, 0x01, 0x00, 0x03, 11];
+        request.extend_from_slice(b"example.com");
+        request.extend_from_slice(&[0x00, 80]);
+        let payload: Vec<u8> = (0..(MAX_DATA_PACKET + 4096))
+            .map(|index| (index % 251) as u8)
+            .collect();
+        let expected = payload.clone();
+        let writer = std::thread::spawn(move || {
+            peer.write_all(&request).unwrap();
+            peer.write_all(&payload).unwrap();
+            let _ = peer.shutdown(std::net::Shutdown::Write);
+        });
+        writer.join().unwrap();
+
+        let accepted = finish_socks_handshake(
+            9,
+            ForwardStream::Tcp(accepted),
+            &cancel,
+            Instant::now() + Duration::from_secs(2),
+        )
+        .expect("handshake");
+        match accepted {
+            Command::Accepted {
+                mut stream, early, ..
+            } => {
+                assert_eq!(early.len(), MAX_DATA_PACKET);
+                let mut rest = Vec::new();
+                stream.read_to_end(&mut rest).unwrap();
+                assert_eq!(rest.len(), 4096);
+                let mut combined = early;
+                combined.extend_from_slice(&rest);
+                assert_eq!(combined, expected);
             }
             _ => panic!("expected an accepted command"),
         }

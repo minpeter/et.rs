@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use et_core::crypto::{
-    random_bytes, reset_decision_proof, verify_connection_proof, AUTH_CHALLENGE_BYTES,
-    EPOCH_SALT_BYTES, KEY_LEN,
+    constant_time_eq, random_bytes, reset_decision_proof, verify_connection_proof,
+    AUTH_CHALLENGE_BYTES, EPOCH_SALT_BYTES, KEY_LEN,
 };
 use et_core::proto::{
     ConnectAuth, ConnectResponse, ConnectStatus, EtPacketType, InitialPayload, InitialResponse,
@@ -194,7 +194,9 @@ pub(crate) fn handle(
     };
     if !legacy {
         match core.registry.get(&id) {
-            Ok(Some(current)) if current.key == registration.key => registration = current,
+            Ok(Some(current)) if constant_time_eq(&current.key, &registration.key) => {
+                registration = current
+            }
             // The terminal ended after the challenge was issued. The proof
             // already matched; this is a missing session, not a bad passkey.
             Ok(None) | Err(_) => {
@@ -299,7 +301,10 @@ pub(crate) fn handle(
         }
     };
     match claim {
-        SessionClaim::New { .. } => {
+        SessionClaim::New { replaced, .. } => {
+            if let Some(replaced) = replaced {
+                let _ = replaced.shutdown();
+            }
             // The active session changed while this connection was being
             // classified. Roll back and let the client retry from a fresh
             // plaintext handshake rather than assigning the wrong status.
@@ -1181,7 +1186,15 @@ fn resume_pty_session(
             start,
             replaced: None,
         }) => start,
-        Ok(_) => {
+        Ok(SessionClaim::New {
+            replaced: Some(replaced),
+            ..
+        }) => {
+            let _ = replaced.shutdown();
+            crate::diag::info(format!("id={id}: session changed during resume"));
+            return;
+        }
+        Ok(SessionClaim::Returning(_)) => {
             crate::diag::info(format!("id={id}: session changed during resume"));
             return;
         }

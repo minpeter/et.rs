@@ -377,7 +377,7 @@ fn run_mode_poll(
         // connectivity is this thread's own wake.
         let client_events_are_stale = woken || output_state.wake;
         if client_events_are_stale {
-            if session.is_shutting_down() {
+            if session.is_shutting_down() || session.retire_if_unreachable()? {
                 return Ok(());
             }
             (connected, connection_generation) = session.connection_state()?;
@@ -823,7 +823,7 @@ fn run_mode_windows(
 
         // Connection state changes are announced through the wake channel.
         if drain_available(&mut wake)? {
-            if session.is_shutting_down() {
+            if session.is_shutting_down() || session.retire_if_unreachable()? {
                 return Ok(());
             }
             (connected, connection_generation) = session.connection_state()?;

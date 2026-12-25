@@ -8,7 +8,7 @@ use std::io;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use et_core::crypto::KEY_LEN;
+use et_core::crypto::{constant_time_eq, KEY_LEN};
 use et_core::proto::TerminalUserInfo;
 
 use crate::registry_validation::{validate, PeerIdentity};
@@ -63,6 +63,9 @@ pub(crate) struct RegisteredTerminal {
     /// The terminal re-registered a live PTY after its router socket died,
     /// so its recovery grace must be swept.
     pub(crate) resumed: bool,
+    /// Previous registration generation replaced when a dead-peer duplicate
+    /// re-registered with matching credentials (EternalTerminal #942).
+    pub(crate) superseded: Option<RegistrationIdentity>,
 }
 
 struct StoredRegistration {
@@ -173,15 +176,22 @@ impl Registry {
                     startup_ack,
                     router_framing,
                     resumed,
+                    superseded: None,
                 })
             }
             Entry::Occupied(mut entry) => {
                 // A terminal that lost its router socket re-registers the same
-                // id. Replace only a peer that has already closed; a live
-                // duplicate stays rejected.
-                if !peer_closed(&entry.get().stream) {
+                // id. Replace only a dead peer with matching uid and passkey
+                // (upstream UserTerminalRouter + EternalTerminal #942); a live
+                // duplicate or credential mismatch stays rejected without
+                // clobbering the existing slot.
+                let existing = entry.get();
+                let same_credentials = constant_time_eq(&existing.info.key, &registration.key)
+                    && existing.info.uid == registration.uid;
+                if !same_credentials || !peer_closed(&existing.stream) {
                     return Err(RegistrationError::Duplicate);
                 }
+                let superseded = Some(existing.info.identity());
                 let startup_ack = registration.startup_ack;
                 let router_framing = registration.router_framing;
                 let startup = if startup_ack {
@@ -202,6 +212,7 @@ impl Registry {
                     startup_ack,
                     router_framing,
                     resumed,
+                    superseded,
                 })
             }
         }
@@ -419,14 +430,14 @@ fn prune_removed(removed: &mut HashMap<String, Instant>, now: Instant) {
 
 /// True when the registered terminal socket is already closed.
 ///
-/// A blocking peek is only attempted after `poll` reports readability, so a
-/// live idle session is not stalled.
+/// Treats `POLLHUP`/`POLLERR` as closed even when unread output remains
+/// buffered in the socket (e.g., under bridge backpressure), and peeks
+/// non-blockingly on plain `POLLIN` so a live idle or concurrently-read
+/// session is never stalled.
 #[cfg(unix)]
 fn peer_closed(stream: &LocalStream) -> bool {
-    use std::os::fd::AsRawFd;
-
-    use nix::sys::socket::{recv, MsgFlags};
     use rustix::event::{poll, PollFd, PollFlags};
+    use rustix::net::{recv, RecvFlags};
 
     let mut descriptors = [PollFd::new(
         stream,
@@ -439,17 +450,20 @@ fn peer_closed(stream: &LocalStream) -> bool {
         return false;
     }
     let events = descriptors[0].revents();
-    if events.intersects(PollFlags::ERR) {
+    if events.intersects(PollFlags::HUP | PollFlags::ERR) {
         return true;
     }
-    if !events.intersects(PollFlags::IN | PollFlags::HUP) {
+    if !events.intersects(PollFlags::IN) {
         return false;
     }
     let mut byte = [0u8; 1];
-    match recv(stream.as_raw_fd(), &mut byte, MsgFlags::MSG_PEEK) {
-        Ok(0) => true,
+    match recv(stream, &mut byte, RecvFlags::PEEK | RecvFlags::DONTWAIT) {
+        Ok((_, 0)) => true,
         Ok(_) => false,
-        Err(_) => events.intersects(PollFlags::HUP),
+        Err(error) if error == rustix::io::Errno::AGAIN || error == rustix::io::Errno::INTR => {
+            false
+        }
+        Err(_) => true,
     }
 }
 
@@ -499,5 +513,168 @@ impl RegistrationIdentity {
 
     pub(crate) fn same_generation(&self, other: &Self) -> bool {
         self.id == other.id && Arc::ptr_eq(&self.identity, &other.identity)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+
+    const ID: &str = "supersededid0001";
+    const KEY_A: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef";
+    const KEY_B: &str = "0123456789abcdefghijklmnopqrstuv";
+
+    fn user_info(id: &str, key: &str, uid: u32, gid: u32) -> TerminalUserInfo {
+        TerminalUserInfo {
+            id: Some(id.to_owned()),
+            passkey: Some(key.to_owned()),
+            uid: Some(i64::from(uid)),
+            gid: Some(i64::from(gid)),
+            fd: None,
+            ptyactive: None,
+            hadreversetunnels: None,
+            disconnect_timeout_seconds: None,
+            upstream_router_stream: None,
+            supports_socket_connect: None,
+        }
+    }
+
+    #[test]
+    fn dead_peer_replacement_requires_matching_uid_and_key() {
+        let registry = Registry::new();
+        let (server1, peer1) = UnixStream::pair().unwrap();
+        let first = registry
+            .register(
+                user_info(ID, KEY_A, 1000, 1000),
+                server1,
+                PeerIdentity::Unix {
+                    uid: 1000,
+                    gid: 1000,
+                },
+            )
+            .unwrap();
+        assert!(first.superseded.is_none());
+
+        // Close the first peer so the existing slot is dead.
+        drop(peer1);
+
+        // Wrong passkey must be rejected without clobbering the dead slot.
+        let (server_wrong_key, _peer_wrong_key) = UnixStream::pair().unwrap();
+        let err = registry
+            .register(
+                user_info(ID, KEY_B, 1000, 1000),
+                server_wrong_key,
+                PeerIdentity::Unix {
+                    uid: 1000,
+                    gid: 1000,
+                },
+            )
+            .err()
+            .expect("wrong passkey must not replace dead peer");
+        assert!(matches!(err, RegistrationError::Duplicate));
+        assert!(registry.contains(&first.identity).unwrap());
+        assert_eq!(registry.get(ID).unwrap().unwrap().key, *KEY_A.as_bytes());
+
+        // Wrong uid must be rejected without clobbering the dead slot.
+        let (server_wrong_uid, _peer_wrong_uid) = UnixStream::pair().unwrap();
+        let err = registry
+            .register(
+                user_info(ID, KEY_A, 1001, 1001),
+                server_wrong_uid,
+                PeerIdentity::Unix {
+                    uid: 1001,
+                    gid: 1001,
+                },
+            )
+            .err()
+            .expect("wrong uid must not replace dead peer");
+        assert!(matches!(err, RegistrationError::Duplicate));
+        assert!(registry.contains(&first.identity).unwrap());
+
+        // Matching uid + passkey supersedes the dead peer and returns its identity.
+        let (server2, _peer2) = UnixStream::pair().unwrap();
+        let second = registry
+            .register(
+                user_info(ID, KEY_A, 1000, 1000),
+                server2,
+                PeerIdentity::Unix {
+                    uid: 1000,
+                    gid: 1000,
+                },
+            )
+            .unwrap();
+        let superseded = second
+            .superseded
+            .expect("superseding a dead peer must return the old identity");
+        assert!(superseded.same_generation(&first.identity));
+        assert!(!registry.contains(&first.identity).unwrap());
+        assert!(registry.contains(&second.identity).unwrap());
+    }
+
+    #[test]
+    fn dead_peer_replacement_succeeds_with_unread_bytes_and_live_peer_is_protected() {
+        let registry = Registry::new();
+        let (server1, mut peer1) = UnixStream::pair().unwrap();
+        let first = registry
+            .register(
+                user_info(ID, KEY_A, 1000, 1000),
+                server1,
+                PeerIdentity::Unix {
+                    uid: 1000,
+                    gid: 1000,
+                },
+            )
+            .unwrap();
+
+        // Live idle peer cannot be replaced even with matching credentials.
+        let (server_idle_dup, _peer_idle_dup) = UnixStream::pair().unwrap();
+        assert!(matches!(
+            registry.register(
+                user_info(ID, KEY_A, 1000, 1000),
+                server_idle_dup,
+                PeerIdentity::Unix {
+                    uid: 1000,
+                    gid: 1000,
+                },
+            ),
+            Err(RegistrationError::Duplicate)
+        ));
+
+        // Live peer with unread buffered output still cannot be replaced.
+        peer1.write_all(b"buffered-output").unwrap();
+        let (server_live_dup, _peer_live_dup) = UnixStream::pair().unwrap();
+        assert!(matches!(
+            registry.register(
+                user_info(ID, KEY_A, 1000, 1000),
+                server_live_dup,
+                PeerIdentity::Unix {
+                    uid: 1000,
+                    gid: 1000,
+                },
+            ),
+            Err(RegistrationError::Duplicate)
+        ));
+        assert!(registry.contains(&first.identity).unwrap());
+
+        // Once the peer closes, unread buffered bytes must not hide HUP.
+        drop(peer1);
+        let (server2, _peer2) = UnixStream::pair().unwrap();
+        let second = registry
+            .register(
+                user_info(ID, KEY_A, 1000, 1000),
+                server2,
+                PeerIdentity::Unix {
+                    uid: 1000,
+                    gid: 1000,
+                },
+            )
+            .unwrap();
+        assert!(second
+            .superseded
+            .as_ref()
+            .is_some_and(|old| old.same_generation(&first.identity)));
+        assert!(registry.contains(&second.identity).unwrap());
     }
 }

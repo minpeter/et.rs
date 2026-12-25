@@ -838,3 +838,185 @@ fn clients_that_reset_before_accept_do_not_stop_the_listener() {
     assert_eq!(response.status, Some(ConnectStatus::NewClient as i32));
     server.runtime.shutdown().unwrap();
 }
+
+/// EternalTerminal #944: `et -T -J` (`jumphost: true`, `no_pty: true`) must
+/// keep binary stdout intact even when binary stdin carries `0x03`, `0x1a`, or
+/// `0x1c` while more than 64 KiB of output is queued in the jump server.
+#[test]
+fn jumphost_no_pty_preserves_binary_output_across_interrupt_bytes_over_backlog() {
+    use et_net::local_packet::{encode_local_packet, LocalPacketDecoder};
+    use rustix::event::{poll, PollFd, PollFlags};
+    use rustix::net::{connect, socket, sockopt, AddressFamily, SocketType};
+
+    const CHUNK_SIZE: usize = 16 * 1024;
+    const CHUNK_COUNT: usize = 32; // 512 KiB total, well over the 64 KiB flush threshold.
+
+    let mut server = TestRuntime::start();
+    let mut terminal = server.register(ID_A, KEY_A);
+    terminal.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let _ = sockopt::set_socket_send_buffer_size(&terminal, 16 * 1024);
+
+    // Fix the client receive window small from the SYN so unread terminal
+    // output builds a >64 KiB backlog inside the server's OutputQueue.
+    let client_sock = socket(AddressFamily::INET, SocketType::STREAM, None).unwrap();
+    sockopt::set_socket_recv_buffer_size(&client_sock, 4 * 1024).unwrap();
+    connect(&client_sock, &server.address).unwrap();
+    let mut stream = TcpStream::from(client_sock);
+    bound(&stream);
+    write_proto(&mut stream, &client_request(ID_A)).unwrap();
+    let response: ConnectResponse = read_proto_limited(&mut stream, 64 * 1024).unwrap();
+    assert_eq!(response.status, Some(ConnectStatus::NewClient as i32));
+
+    let key = passkey_to_key(KEY_A).unwrap();
+    let mut payload = default_payload();
+    payload.jumphost = Some(true);
+    payload.no_pty = Some(true);
+    payload.command = Some("cat".to_owned());
+    let (mut client, initial) = runtime_support::initialize(stream, &key, payload);
+    assert_eq!(initial.error, None);
+    let init = read_local_packet(&mut terminal).unwrap();
+    assert_eq!(init.header(), TerminalPacketType::JumphostInit as u8);
+    terminal.set_nonblocking(true).unwrap();
+
+    // Build 512 KiB of deterministic binary output (including control bytes and
+    // newlines that an interrupt filter would otherwise discard).
+    let expected: Vec<u8> = (0..(CHUNK_SIZE * CHUNK_COUNT))
+        .map(|index| ((index.wrapping_mul(31) ^ (index >> 8)) & 0xff) as u8)
+        .collect();
+    let expected_chunks: Vec<Vec<u8>> = expected.chunks(CHUNK_SIZE).map(<[u8]>::to_vec).collect();
+
+    let interrupt_inputs: Vec<Vec<u8>> = vec![
+        vec![0x03],
+        vec![0x1a],
+        vec![0x1c],
+        vec![0x00, 0x03, 0x1a, 0x1c, 0xff],
+    ];
+    let expected_input_count = interrupt_inputs.len();
+
+    let mut terminal_reader = terminal.try_clone().unwrap();
+    let (interrupts_tx, interrupts_rx) = mpsc::sync_channel(1);
+    let reader_thread = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut received = Vec::with_capacity(expected_input_count);
+        let mut decoder = LocalPacketDecoder::new();
+        while received.len() < expected_input_count {
+            match decoder.read_from(&mut terminal_reader).unwrap() {
+                Some(packet) => {
+                    decoder = LocalPacketDecoder::new();
+                    if packet.header() == TerminalPacketType::TerminalBuffer as u8 {
+                        let decoded = TerminalBuffer::decode(packet.payload()).unwrap();
+                        received.push(decoded.buffer.unwrap_or_default());
+                    }
+                }
+                None => {
+                    let remaining = deadline
+                        .checked_duration_since(Instant::now())
+                        .expect("timed out reading binary interrupt inputs from jump terminal");
+                    let wait = rustix::time::Timespec::try_from(remaining).unwrap();
+                    let mut fds = [PollFd::new(&terminal_reader, PollFlags::IN)];
+                    let _ = poll(&mut fds, Some(&wait));
+                }
+            }
+        }
+        interrupts_tx.send(received).unwrap();
+    });
+
+    let (backlog_ready_tx, backlog_ready_rx) = mpsc::sync_channel(1);
+    let writer_thread = std::thread::spawn(move || {
+        let mut signaled = false;
+        let wait_50ms = rustix::time::Timespec::try_from(Duration::from_millis(50)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        for (index, chunk) in expected_chunks.into_iter().enumerate() {
+            let frame = encode_local_packet(&Packet::new(
+                TerminalPacketType::TerminalBuffer as u8,
+                TerminalBuffer {
+                    buffer: Some(chunk),
+                    is_stderr: None,
+                }
+                .encode_to_vec(),
+            ))
+            .unwrap();
+            let mut offset = 0usize;
+            while offset < frame.len() {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out writing binary jumphost output chunk {index}"
+                );
+                match terminal.write(&frame[offset..]) {
+                    Ok(0) => panic!("jump terminal socket returned write zero"),
+                    Ok(count) => offset += count,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        let mut fds = [PollFd::new(&terminal, PollFlags::OUT)];
+                        let ready = match poll(&mut fds, Some(&wait_50ms)) {
+                            Ok(ready) => ready,
+                            Err(rustix::io::Errno::INTR) => continue,
+                            Err(error) => panic!("jump terminal poll failed: {error}"),
+                        };
+                        if !signaled && ready == 0 && index >= 5 {
+                            let _ = backlog_ready_tx.send(());
+                            signaled = true;
+                        }
+                    }
+                    Err(error) => panic!("jump terminal write failed: {error}"),
+                }
+            }
+            if !signaled && index >= 20 {
+                let _ = backlog_ready_tx.send(());
+                signaled = true;
+            }
+        }
+        if !signaled {
+            let _ = backlog_ready_tx.send(());
+        }
+    });
+
+    // Wait until a >64 KiB output backlog is staged inside the jumphost server,
+    // then send 0x03 / 0x1a / 0x1c binary stdin and verify the jump terminal
+    // receives every packet BEFORE the client drains output.
+    backlog_ready_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("output backlog did not build");
+    for input in &interrupt_inputs {
+        let body = TerminalBuffer {
+            buffer: Some(input.clone()),
+            is_stderr: None,
+        }
+        .encode_to_vec();
+        client
+            .write_packet(TerminalPacketType::TerminalBuffer as u8, &body)
+            .unwrap();
+    }
+    let received_inputs = interrupts_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("jump terminal did not receive binary interrupt inputs");
+    assert_eq!(received_inputs, interrupt_inputs);
+    reader_thread.join().unwrap();
+
+    // Now drain the entire binary stdout stream and assert zero bytes were lost.
+    client
+        .set_io_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut received = Vec::with_capacity(expected.len());
+    loop {
+        match client.read_packet() {
+            Ok(packet) if packet.header() == TerminalPacketType::TerminalBuffer as u8 => {
+                let decoded = TerminalBuffer::decode(packet.payload()).unwrap();
+                received.extend_from_slice(&decoded.buffer.unwrap_or_default());
+            }
+            Ok(packet) => assert_eq!(packet.header(), TerminalPacketType::KeepAlive as u8),
+            Err(_) => break,
+        }
+    }
+    writer_thread.join().unwrap();
+    assert_eq!(
+        received.len(),
+        expected.len(),
+        "binary jumphost stdout lost {} bytes across interrupt bytes",
+        expected.len().saturating_sub(received.len())
+    );
+    assert_eq!(received, expected);
+
+    drop(client);
+    server.runtime.shutdown().unwrap();
+}

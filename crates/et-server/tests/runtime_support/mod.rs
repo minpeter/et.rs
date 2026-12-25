@@ -84,6 +84,29 @@ impl TestRuntime {
         ))
     }
 
+    pub fn start_with_disconnect_timeout(disconnect_timeout_seconds: i32) -> Self {
+        let dir = TestDir::new();
+        let path = dir.socket();
+        let uid = rustix::process::getuid().as_raw();
+        let selected = select_router_path_for(uid, Some(&path), None, None).unwrap();
+        let runtime = Runtime::start_with_settings(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            0,
+            selected,
+            128,
+            disconnect_timeout_seconds,
+        )
+        .unwrap();
+        let handle = runtime.handle();
+        let address = runtime.tcp_addresses()[0];
+        Self {
+            dir,
+            runtime,
+            handle,
+            address,
+        }
+    }
+
     pub fn start_with_forward_resolver(
         resolver: std::sync::Arc<dyn et_net::forward::ForwardResolver>,
     ) -> Self {

@@ -671,6 +671,14 @@ pub fn attach_saved(
     #[cfg(unix)]
     crate::local_daemon::detach().map_err(|e| ClientError::Terminal(e.to_string()))?;
     let agent_forward = crate::agent_forward::AgentForward::attach(&credentials.id)?;
+    #[cfg(unix)]
+    let (forwarder, _) = et_net::forward::Forwarder::start_with_origins_deadline_inline(
+        Vec::new(),
+        deadline.expires_at(),
+        std::sync::Arc::new(et_net::forward::SystemForwardResolver),
+    )
+    .map_err(|error| ClientError::Terminal(error.to_string()))?;
+    #[cfg(not(unix))]
     let (forwarder, _) = et_net::forward::Forwarder::start_with_origins_deadline(
         Vec::new(),
         deadline.expires_at(),

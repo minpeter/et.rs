@@ -21,10 +21,38 @@ use crate::resolver::{EndpointResolver, SystemResolver};
 use crate::ssh_config::{resolve_ssh_config_on_port, validate_ssh_config_file, SshConfigQuery};
 use crate::ssh_process::{
     run_bootstrap, run_shell_probe, SshMasterTarget, SshRunner, SshSession, SystemSsh,
+    UserControlPath,
 };
 
 const RECONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const RECONNECT_RETRY_DELAY: Duration = Duration::from_secs(1);
+/// Capped exponential backoff schedule for transient reconnect retries
+/// (100 ms -> 200 ms -> 500 ms -> 1000 ms).
+const RECONNECT_BACKOFF_SCHEDULE: [Duration; 4] = [
+    Duration::from_millis(100),
+    Duration::from_millis(200),
+    Duration::from_millis(500),
+    Duration::from_millis(1000),
+];
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ReconnectBackoff {
+    step: usize,
+}
+
+impl ReconnectBackoff {
+    pub(crate) fn next_delay(&mut self) -> Duration {
+        let delay = RECONNECT_BACKOFF_SCHEDULE[self.step.min(RECONNECT_BACKOFF_SCHEDULE.len() - 1)];
+        if self.step + 1 < RECONNECT_BACKOFF_SCHEDULE.len() {
+            self.step += 1;
+        }
+        delay
+    }
+
+    #[cfg(any(unix, test))]
+    pub(crate) fn reset(&mut self) {
+        self.step = 0;
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RemoteMode {
@@ -184,6 +212,13 @@ fn run_client(
         print!("{}", resolved.dump);
         return Ok(0);
     }
+    let cli_control_path_override = args.control_path.is_some()
+        || args.control_path_explicit_none
+        || args.session_options.iter().any(|option| {
+            et_cli::client::split_ssh_option(option)
+                .0
+                .eq_ignore_ascii_case("controlpath")
+        });
     let effective = effective_ssh_args(args, &resolved)?;
     let args = &effective;
     #[cfg(unix)]
@@ -289,19 +324,22 @@ fn run_client(
     }
 
     let user = requested_user.or_else(|| resolved.user.clone());
-    let ssh_session = SshSession::start(
-        runner,
-        SshMasterTarget {
-            host_alias: &destination.host,
-            user: user.as_deref(),
-            resolved_host: &resolved.hostname,
-            resolved_port: resolved.port,
-            jumphost: args.jumphost.as_deref(),
-        },
-        &args.ssh_option,
-        ssh_config.as_deref(),
-        deadline,
-    );
+    let ssh_session = (!args.forward_ssh_agent).then(|| {
+        SshSession::start(
+            runner,
+            SshMasterTarget {
+                host_alias: &destination.host,
+                user: user.as_deref(),
+                resolved_host: &resolved.hostname,
+                resolved_port: resolved.port,
+                jumphost: args.jumphost.as_deref(),
+                user_control_path: resolved_user_control_path(&resolved, cli_control_path_override),
+            },
+            &args.ssh_option,
+            ssh_config.as_deref(),
+            deadline,
+        )
+    });
     let has_forwarding = !forward_config.local_sources.is_empty()
         || !forward_config.initial_payload.reversetunnels.is_empty()
         || x11_forward.is_some();
@@ -324,100 +362,86 @@ fn run_client(
         remote_shell: RemoteShell::Posix,
         session_shell: None,
     };
-    let detected_shell = if args.remote_shell.is_some() || args.winserver {
-        None
+    let auto_detect_shell = args.remote_shell.is_none() && !args.winserver;
+    let cached_shell = if auto_detect_shell {
+        ssh_session
+            .as_ref()
+            .and_then(SshSession::cached_remote_shell)
     } else {
-        let probe = build_shell_probe(&probe_request);
-        Some(run_shell_probe(&ssh_session, &probe, deadline)?)
+        None
     };
-    let remote_mode = resolve_remote_mode(args, detected_shell);
-    if remote_mode.terminal_shell != RemoteShellKind::Posix {
-        // Windows environment variable names are case-insensitive: re-filter
-        // with case-insensitive reserved-name checks and first-wins deduplication.
-        let reserved = reserved_environment_value_lengths(
-            std::iter::empty(),
-            initial_payload
-                .reversetunnels
-                .iter()
-                .filter_map(|request| request.environmentvariable.as_deref()),
-        );
-        let mut windows_names = std::collections::BTreeSet::new();
-        locale_environment = bounded_locale_environment(
-            resolved
-                .set_env
-                .iter()
-                .cloned()
-                .chain(crate::client_environment::ssh_send_environment(
-                    &resolved.send_env,
-                ))
-                .filter(|(name, _)| {
-                    !reserved
-                        .keys()
-                        .any(|reserved| reserved.eq_ignore_ascii_case(name))
-                        && windows_names.insert(name.to_ascii_uppercase())
-                }),
-            &reserved,
-            initial_payload.flowcontrol,
-            initial_payload.command.as_deref(),
-        )
-        .map_err(crate::forward_config::ForwardConfigError::EnvironmentPacketTooLarge)?;
-        if args.jumphost.is_some() {
-            bound_jumphost_locale_environment(&initial_payload, &mut locale_environment)
-                .map_err(crate::forward_config::ForwardConfigError::JumphostPacketTooLarge)?;
-        }
-    }
+    let mut remote_mode = resolve_remote_mode(
+        args,
+        if auto_detect_shell {
+            Some(cached_shell.unwrap_or(RemoteShell::Posix))
+        } else {
+            None
+        },
+    );
     let provisional = provisional_credentials()?;
-
-    let request = BootstrapRequest {
-        user,
-        host_alias: destination.host,
+    let make_bootstrap_request = |mode: &RemoteMode| BootstrapRequest {
+        user: user.clone(),
+        host_alias: destination.host.clone(),
         jumphost: args.jumphost.clone(),
-        terminal_path: remote_mode.terminal_path.clone(),
+        terminal_path: mode.terminal_path.clone(),
         server_fifo: args.serverfifo.clone(),
         kill_other_sessions: args.kill_other_sessions,
         verbose: args.verbose,
         ssh_options: args.ssh_option.clone(),
         ssh_config: ssh_config.clone(),
-        term,
-        remote_shell: remote_mode.bootstrap_shell,
-        session_shell: (remote_mode.terminal_shell == RemoteShellKind::Powershell)
+        term: term.clone(),
+        remote_shell: mode.bootstrap_shell,
+        session_shell: (mode.terminal_shell == RemoteShellKind::Powershell)
             .then(|| "powershell.exe".to_owned()),
     };
-    if remote_mode.bootstrap_shell == RemoteShell::Cmd {
-        // cmd.exe cannot quote the credential line, so anything unusual in
-        // TERM or the paths must be rejected before it reaches the remote.
-        for value in [
-            request.term.as_str(),
-            provisional.id.as_str(),
-            provisional.passkey.as_str(),
-        ] {
-            if !cmd_safe(value) {
-                return Err(ClientError::Unsupported(
-                    "Windows bootstrap requires alphanumeric TERM and credentials",
-                ));
+    let mut request = make_bootstrap_request(&remote_mode);
+    let (mut credentials, mut session_binds) = match run_destination_bootstrap(
+        args,
+        runner,
+        ssh_session.as_ref(),
+        &resolved.dump,
+        &request,
+        &provisional,
+        deadline,
+    ) {
+        Ok(result) => result,
+        Err(initial_error) if auto_detect_shell && is_shell_mismatch_candidate(&initial_error) => {
+            if cached_shell.is_some() {
+                if let Some(session) = ssh_session.as_ref() {
+                    session.clear_cached_remote_shell();
+                }
+            }
+            let probe = build_shell_probe(&probe_request);
+            let probe_runner: &dyn SshRunner = match ssh_session.as_ref() {
+                Some(session) => session,
+                None => runner,
+            };
+            match run_shell_probe(probe_runner, &probe, deadline) {
+                Ok(probed_shell) if probed_shell != remote_mode.bootstrap_shell => {
+                    if let Some(session) = ssh_session.as_ref() {
+                        session.cache_remote_shell(probed_shell);
+                    }
+                    remote_mode = resolve_remote_mode(args, Some(probed_shell));
+                    request = make_bootstrap_request(&remote_mode);
+                    run_destination_bootstrap(
+                        args,
+                        runner,
+                        ssh_session.as_ref(),
+                        &resolved.dump,
+                        &request,
+                        &provisional,
+                        deadline,
+                    )?
+                }
+                _ => return Err(initial_error),
             }
         }
-    }
-    let invocation = build_invocation(&request, &provisional);
-    et_cli::logging::verbose(1, bootstrap_log_message(&request));
-    // #879: the ssh that opens the connection must see the recorder. Bypass
-    // the private control master for that invocation so it authenticates
-    // through IdentityAgent instead of an already-open master.
-    let (mut credentials, mut session_binds) = if args.forward_ssh_agent {
-        let (credentials, bind) = crate::ssh_agent_bootstrap::run_capturing(
-            runner,
-            &invocation,
-            &resolved.dump,
-            "destination",
-            deadline,
-        )?;
-        (credentials, bind.into_iter().collect::<Vec<_>>())
-    } else {
-        (
-            run_bootstrap(&ssh_session, &invocation, deadline)?,
-            Vec::new(),
-        )
+        Err(initial_error) => return Err(initial_error),
     };
+    if remote_mode.terminal_shell != RemoteShellKind::Posix {
+        locale_environment =
+            build_windows_locale_environment(&resolved, &initial_payload, args.jumphost.is_some())?;
+    }
     et_cli::logging::info("etserver started");
     // Without a jumphost the ET connection goes straight to the destination.
     // With one, upstream starts a second `etterminal --jump` on the jumphost
@@ -463,19 +487,6 @@ fn run_client(
         let jump_effective_user = jump_user
             .map(str::to_owned)
             .or_else(|| jump_resolved.user.clone());
-        let jump_session = SshSession::start(
-            runner,
-            SshMasterTarget {
-                host_alias: &jump_host,
-                user: jump_effective_user.as_deref(),
-                resolved_host: &jump_resolved.hostname,
-                resolved_port: jump_resolved.port,
-                jumphost: None,
-            },
-            &[],
-            ssh_config.as_deref(),
-            deadline,
-        );
         let jump_request = JumpBootstrapRequest {
             jumphost: jumphost.to_owned(),
             destination_host: endpoint.host.clone(),
@@ -504,6 +515,20 @@ fn run_client(
                 session_binds.insert(0, bind);
             }
         } else {
+            let jump_session = SshSession::start(
+                runner,
+                SshMasterTarget {
+                    host_alias: &jump_host,
+                    user: jump_effective_user.as_deref(),
+                    resolved_host: &jump_resolved.hostname,
+                    resolved_port: jump_resolved.port,
+                    jumphost: None,
+                    user_control_path: resolved_user_control_path(&jump_resolved, false),
+                },
+                &[],
+                ssh_config.as_deref(),
+                deadline,
+            );
             credentials = run_bootstrap(&jump_session, &jump_invocation, deadline)?;
         }
         endpoint = Endpoint {
@@ -579,6 +604,14 @@ fn run_client(
         crate::local_daemon::ready().map_err(|e| ClientError::Terminal(e.to_string()))?;
         return Ok(0);
     }
+    #[cfg(unix)]
+    let (forwarder, skipped) = et_net::forward::Forwarder::start_with_origins_deadline_inline(
+        local_sources,
+        deadline.expires_at(),
+        std::sync::Arc::new(et_net::forward::SystemForwardResolver),
+    )
+    .map_err(|error| ClientError::Terminal(error.to_string()))?;
+    #[cfg(not(unix))]
     let (forwarder, skipped) = et_net::forward::Forwarder::start_with_origins_deadline(
         local_sources,
         deadline.expires_at(),
@@ -708,6 +741,7 @@ fn reconnect_with_retry(
     resolver: &dyn EndpointResolver,
     input: &crate::client_terminal::ReconnectInput,
 ) -> Result<ReconnectOutcome, ClientError> {
+    let mut backoff = ReconnectBackoff::default();
     retry_transient(
         || {
             reconnect(
@@ -720,7 +754,7 @@ fn reconnect_with_retry(
         },
         |error| {
             et_cli::logging::info(format!("reconnect attempt failed, retrying: {error}"));
-            reconnect_wait_aborted(RECONNECT_RETRY_DELAY, input)
+            reconnect_wait_aborted(backoff.next_delay(), input)
         },
     )
 }
@@ -1058,6 +1092,111 @@ fn effective_ssh_args(
         }
     }
     Ok(args)
+}
+
+fn resolved_user_control_path(
+    resolved: &crate::ssh_config::ResolvedSshConfig,
+    cli_control_path_override: bool,
+) -> UserControlPath<'_> {
+    if cli_control_path_override {
+        return UserControlPath::Unknown;
+    }
+    match resolved.raw_control_path.as_deref() {
+        Some(path) if path.eq_ignore_ascii_case("none") => UserControlPath::None,
+        Some(path) => UserControlPath::Configured(path),
+        None if resolved.saw_control_directive => UserControlPath::None,
+        None => UserControlPath::Unknown,
+    }
+}
+
+fn is_shell_mismatch_candidate(error: &ClientError) -> bool {
+    matches!(error, ClientError::SshNonZero(Some(code)) if *code != 255)
+        || matches!(error, ClientError::MissingIdPasskeyMarker)
+}
+
+fn build_windows_locale_environment(
+    resolved: &crate::ssh_config::ResolvedSshConfig,
+    initial_payload: &et_core::proto::InitialPayload,
+    has_jumphost: bool,
+) -> Result<Vec<(String, String)>, ClientError> {
+    // Windows environment variable names are case-insensitive: re-filter
+    // with case-insensitive reserved-name checks and first-wins deduplication.
+    let reserved = reserved_environment_value_lengths(
+        std::iter::empty(),
+        initial_payload
+            .reversetunnels
+            .iter()
+            .filter_map(|request| request.environmentvariable.as_deref()),
+    );
+    let mut windows_names = std::collections::BTreeSet::new();
+    let mut locale_environment = bounded_locale_environment(
+        resolved
+            .set_env
+            .iter()
+            .cloned()
+            .chain(crate::client_environment::ssh_send_environment(
+                &resolved.send_env,
+            ))
+            .filter(|(name, _)| {
+                !reserved
+                    .keys()
+                    .any(|reserved| reserved.eq_ignore_ascii_case(name))
+                    && windows_names.insert(name.to_ascii_uppercase())
+            }),
+        &reserved,
+        initial_payload.flowcontrol,
+        initial_payload.command.as_deref(),
+    )
+    .map_err(crate::forward_config::ForwardConfigError::EnvironmentPacketTooLarge)?;
+    if has_jumphost {
+        bound_jumphost_locale_environment(initial_payload, &mut locale_environment)
+            .map_err(crate::forward_config::ForwardConfigError::JumphostPacketTooLarge)?;
+    }
+    Ok(locale_environment)
+}
+
+fn run_destination_bootstrap(
+    args: &ClientArgs,
+    runner: &dyn SshRunner,
+    ssh_session: Option<&SshSession<'_>>,
+    resolved_dump: &str,
+    request: &BootstrapRequest,
+    provisional: &Credentials,
+    deadline: Deadline,
+) -> Result<(Credentials, Vec<Vec<u8>>), ClientError> {
+    if request.remote_shell == RemoteShell::Cmd {
+        // cmd.exe cannot quote the credential line, so anything unusual in
+        // TERM or the paths must be rejected before it reaches the remote.
+        for value in [
+            request.term.as_str(),
+            provisional.id.as_str(),
+            provisional.passkey.as_str(),
+        ] {
+            if !cmd_safe(value) {
+                return Err(ClientError::Unsupported(
+                    "Windows bootstrap requires alphanumeric TERM and credentials",
+                ));
+            }
+        }
+    }
+    let invocation = build_invocation(request, provisional);
+    et_cli::logging::verbose(1, bootstrap_log_message(request));
+    // #879: the ssh that opens the connection must see the recorder. Bypass
+    // the private control master for that invocation so it authenticates
+    // through IdentityAgent instead of an already-open master.
+    if args.forward_ssh_agent {
+        let (credentials, bind) = crate::ssh_agent_bootstrap::run_capturing(
+            runner,
+            &invocation,
+            resolved_dump,
+            "destination",
+            deadline,
+        )?;
+        Ok((credentials, bind.into_iter().collect()))
+    } else {
+        let session = ssh_session.expect("ssh session started when agent forwarding is disabled");
+        Ok((run_bootstrap(session, &invocation, deadline)?, Vec::new()))
+    }
 }
 
 /// Session `-o` scalars use the last value, while OpenSSH uses the first.
@@ -1494,6 +1633,19 @@ mod tests {
         }
         .is_transient_reconnect());
         assert!(!ClientError::InvalidPasskey.is_transient_reconnect());
+    }
+
+    #[test]
+    fn reconnect_backoff_escalates_caps_and_resets() {
+        let mut backoff = ReconnectBackoff::default();
+        assert_eq!(backoff.next_delay(), Duration::from_millis(100));
+        assert_eq!(backoff.next_delay(), Duration::from_millis(200));
+        assert_eq!(backoff.next_delay(), Duration::from_millis(500));
+        assert_eq!(backoff.next_delay(), Duration::from_millis(1000));
+        assert_eq!(backoff.next_delay(), Duration::from_millis(1000));
+        backoff.reset();
+        assert_eq!(backoff.next_delay(), Duration::from_millis(100));
+        assert_eq!(backoff.next_delay(), Duration::from_millis(200));
     }
 
     #[test]

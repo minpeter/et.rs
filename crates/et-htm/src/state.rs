@@ -53,9 +53,19 @@ pub struct MultiplexerState {
     next_window: u32,
     next_session: u32,
     initial_attach_sent: bool,
+    #[cfg(unix)]
+    wakeup: Option<crate::terminal_handler::PaneWakeup>,
 }
 impl MultiplexerState {
     pub fn new() -> Result<Self> {
+        Self::new_with_wakeup(
+            #[cfg(unix)]
+            None,
+        )
+    }
+    pub(crate) fn new_with_wakeup(
+        #[cfg(unix)] wakeup: Option<crate::terminal_handler::PaneWakeup>,
+    ) -> Result<Self> {
         let mut s = Self {
             panes: BTreeMap::new(),
             windows: BTreeMap::new(),
@@ -70,6 +80,8 @@ impl MultiplexerState {
             next_window: 0,
             next_session: 1,
             initial_attach_sent: false,
+            #[cfg(unix)]
+            wakeup,
         };
         s.new_session("htm".into())?;
         s.notifications.clear();
@@ -190,8 +202,14 @@ impl MultiplexerState {
         }
         let (cols, rows) = self.client_size;
         let screen = crate::screen::PaneScreen::new(cols, rows)?;
-        let terminal =
-            TerminalHandler::start_in_size(cwd, cols, rows).map_err(|e| e.to_string())?;
+        let terminal = TerminalHandler::start_in_size_with_wakeup(
+            cwd,
+            cols,
+            rows,
+            #[cfg(unix)]
+            self.wakeup.clone(),
+        )
+        .map_err(|e| e.to_string())?;
         let id = self.next_pane;
         self.next_pane += 1;
         self.panes.insert(
@@ -534,14 +552,26 @@ impl MultiplexerState {
         }
     }
     pub fn poll(&mut self, no_output: bool, extended: bool, pause: bool) -> Vec<u8> {
+        self.poll_with_more(no_output, extended, pause).0
+    }
+    pub(crate) fn poll_with_more(
+        &mut self,
+        no_output: bool,
+        extended: bool,
+        pause: bool,
+    ) -> (Vec<u8>, bool) {
         let mut output = Vec::new();
         let mut exited = Vec::new();
+        let mut has_more = false;
         for (&id, pane) in &mut self.panes {
             if pane.screen.is_poisoned() {
                 exited.push(id);
                 continue;
             }
             let bytes = pane.terminal.poll_user_terminal();
+            if bytes.len() >= crate::terminal_handler::READ_BUFFER {
+                has_more = true;
+            }
             if !bytes.is_empty() {
                 if bytes
                     .chunks(65536)
@@ -589,7 +619,14 @@ impl MultiplexerState {
         for id in exited {
             let _ = self.close(id);
         }
-        output
+        (output, has_more)
+    }
+    #[cfg(unix)]
+    pub(crate) fn next_exit_deadline(&self) -> Option<std::time::Instant> {
+        self.panes
+            .values()
+            .filter_map(|pane| pane.terminal.exit_deadline())
+            .min()
     }
     pub fn stop_all(&mut self) {
         self.panes.clear();

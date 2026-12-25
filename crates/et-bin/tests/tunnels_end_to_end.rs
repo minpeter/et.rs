@@ -176,8 +176,8 @@ gatewayports no
             .lines()
             .filter(|line| line.contains("WARNING"))
             .count(),
-        2,
-        "the fake SSH rejects the private master before the imported bind warning: {output}"
+        1,
+        "only the imported bind failure should warn: {output}"
     );
     drop(occupied);
     echo.join().unwrap();
@@ -340,8 +340,8 @@ fn native_jumphost_relays_imported_local_and_remote_rows() {
             .lines()
             .filter(|line| line.contains("WARNING"))
             .count(),
-        2,
-        "the fake SSH rejects one private master for each SSH target: {output}"
+        0,
+        "no warnings expected during native jumphost forwarding: {output}"
     );
     echo.join().unwrap();
     remote_echo.join().unwrap();
@@ -511,8 +511,8 @@ fn cumulative_local_forwards_deduplicate_exact_rows_but_preserve_distinct_destin
             .lines()
             .filter(|line| line.contains("WARNING"))
             .count(),
-        2,
-        "the fake SSH's rejected private master and only the distinct same-source row should warn: {output}"
+        1,
+        "only the distinct same-source row should warn: {output}"
     );
     echo.join().unwrap();
     stack.shutdown();

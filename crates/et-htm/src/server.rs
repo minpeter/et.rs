@@ -71,21 +71,35 @@ pub struct HtmServer {
     flags: ClientFlags,
     sequence: u64,
     running: bool,
+    #[cfg(unix)]
+    wake_rx: std::os::unix::net::UnixStream,
+    #[cfg(unix)]
+    wake_tx: crate::terminal_handler::PaneWakeup,
 }
 
 impl HtmServer {
     pub fn bind(path: &Path) -> io::Result<Self> {
+        #[cfg(unix)]
+        let (wake_rx, wake_tx) = crate::terminal_handler::PaneWakeup::pair()?;
         Ok(Self {
             listener: Listener::bind(path)?,
             diagnostic: Listener::bind(&diagnostic_path(path))?,
             diagnostic_reply: None,
             endpoint: None,
-            state: MultiplexerState::new().map_err(io::Error::other)?,
+            state: MultiplexerState::new_with_wakeup(
+                #[cfg(unix)]
+                Some(wake_tx.clone()),
+            )
+            .map_err(io::Error::other)?,
             input: Lines::default(),
             pending: VecDeque::new(),
             flags: ClientFlags::default(),
             sequence: 0,
             running: true,
+            #[cfg(unix)]
+            wake_rx,
+            #[cfg(unix)]
+            wake_tx,
         })
     }
     pub fn run(&mut self) -> io::Result<()> {
@@ -109,11 +123,17 @@ impl HtmServer {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                 Err(e) => eprintln!("htmd: accepting client: {e}"),
             }
-            if self.read_commands().is_err() {
-                self.close_endpoint();
-            }
+            let more_commands = match self.read_commands() {
+                Ok(more) => more,
+                Err(_) => {
+                    self.close_endpoint();
+                    false
+                }
+            };
+            #[cfg(unix)]
+            self.wake_tx.reset(&self.wake_rx);
             // Always drain panes while detached; capture state remains current.
-            let output = self.state.poll(
+            let (output, more_pane_output) = self.state.poll_with_more(
                 self.endpoint.is_none() || self.flags.no_output,
                 self.flags.pause.is_some(),
                 self.flags.pause == Some(0),
@@ -127,7 +147,18 @@ impl HtmServer {
             if self.state.panes.is_empty() {
                 self.running = false;
             }
-            std::thread::sleep(Duration::from_millis(5));
+            if !self.running {
+                break;
+            }
+            #[cfg(unix)]
+            if !more_commands && !more_pane_output {
+                self.wait_for_events()?;
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = (more_commands, more_pane_output);
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
         self.state.stop_all();
         // Retire before EOF: htm -x treats EOF as the shutdown acknowledgement.
@@ -136,6 +167,54 @@ impl HtmServer {
         self.diagnostic_reply = None;
         self.close_endpoint();
         Ok(())
+    }
+    #[cfg(unix)]
+    fn wait_for_events(&self) -> io::Result<()> {
+        use rustix::event::{poll, PollFd, PollFlags, Timespec};
+        // Bounded wake while panes exist so automatic window rename and child
+        // reaping still progress without a 5 ms busy-sleep loop.
+        let now = Instant::now();
+        let mut deadline = now + Duration::from_millis(100);
+        if let Some(exit) = self.state.next_exit_deadline() {
+            deadline = deadline.min(exit);
+        }
+        if let Some((_, _, diag_deadline)) = &self.diagnostic_reply {
+            deadline = deadline.min(*diag_deadline);
+        }
+        let mut fds = [
+            PollFd::new(&self.wake_rx, PollFlags::IN),
+            PollFd::new(&self.listener, PollFlags::IN),
+            PollFd::new(&self.wake_rx, PollFlags::empty()),
+            PollFd::new(&self.wake_rx, PollFlags::empty()),
+            PollFd::new(&self.wake_rx, PollFlags::empty()),
+        ];
+        let mut count = 2usize;
+        if self.diagnostic_reply.is_none() {
+            fds[count] = PollFd::new(&self.diagnostic, PollFlags::IN);
+            count += 1;
+        }
+        if let Some(stream) = &self.endpoint {
+            let mut flags = PollFlags::IN | PollFlags::HUP | PollFlags::ERR;
+            if !self.pending.is_empty() {
+                flags |= PollFlags::OUT;
+            }
+            fds[count] = PollFd::new(stream, flags);
+            count += 1;
+        }
+        if let Some((stream, _, _)) = &self.diagnostic_reply {
+            fds[count] = PollFd::new(stream, PollFlags::OUT | PollFlags::HUP | PollFlags::ERR);
+            count += 1;
+        }
+        let wait = deadline.saturating_duration_since(Instant::now());
+        let timeout = Timespec::try_from(wait).unwrap_or(Timespec {
+            tv_sec: 0,
+            tv_nsec: 100_000_000,
+        });
+        match poll(&mut fds[..count], Some(&timeout)) {
+            Ok(_) => Ok(()),
+            Err(rustix::io::Errno::INTR) => Ok(()),
+            Err(errno) => Err(io::Error::from(errno)),
+        }
     }
     fn poll_diagnostic(&mut self) -> io::Result<()> {
         // At most one bounded snapshot is retained. A slow consumer cannot
@@ -203,15 +282,15 @@ impl HtmServer {
         }
         Ok(())
     }
-    fn read_commands(&mut self) -> io::Result<()> {
+    fn read_commands(&mut self) -> io::Result<bool> {
         let Some(stream) = self.endpoint.as_mut() else {
-            return Ok(());
+            return Ok(false);
         };
         let mut buffer = [0; 4096];
         let n = match stream.read(&mut buffer) {
             Ok(0) => {
                 self.close_endpoint();
-                return Ok(());
+                return Ok(false);
             }
             Ok(n) => n,
             Err(e)
@@ -220,10 +299,11 @@ impl HtmServer {
                     io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
                 ) =>
             {
-                return Ok(())
+                return Ok(false);
             }
             Err(e) => return Err(e),
         };
+        let more = n == buffer.len();
         for line in self.input.feed(&buffer[..n])? {
             let commands = match framing::parse(&line) {
                 Ok(commands) => commands,
@@ -241,11 +321,11 @@ impl HtmServer {
                 match words.first().map(String::as_str).unwrap_or_default() {
                     "" | "detach-client" | "detach" | "exit" => {
                         self.close_endpoint();
-                        return Ok(());
+                        return Ok(false);
                     }
                     "kill-server" => {
                         self.running = false;
-                        return Ok(());
+                        return Ok(false);
                     }
                     _ => {}
                 }
@@ -270,7 +350,7 @@ impl HtmServer {
                 break;
             }
         }
-        Ok(())
+        Ok(more && self.endpoint.is_some())
     }
     fn close_endpoint(&mut self) {
         if self.endpoint.is_some() {
@@ -430,6 +510,33 @@ mod tests {
             assert!(server.running);
             assert_eq!(server.state.panes.len(), 1);
         }
+        drop(server);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn event_loop_wakes_immediately_on_pane_wakeup() {
+        use std::os::unix::fs::DirBuilderExt;
+        let path = std::env::temp_dir().join(format!("htm-wake-{}", std::process::id()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .unwrap();
+        let server = HtmServer::bind(&path.join("ipc")).unwrap();
+        server.wake_tx.reset(&server.wake_rx);
+        let wake = server.wake_tx.clone();
+        let notifier = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            wake.notify();
+        });
+        let started = Instant::now();
+        server.wait_for_events().unwrap();
+        let elapsed = started.elapsed();
+        notifier.join().unwrap();
+        assert!(
+            elapsed < Duration::from_millis(80),
+            "expected prompt wakeup, waited {elapsed:?}"
+        );
         drop(server);
         std::fs::remove_dir_all(path).unwrap();
     }

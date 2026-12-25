@@ -541,22 +541,30 @@ impl ConsoleOutput {
             .load(std::sync::atomic::Ordering::Acquire))
     }
 
-    /// Appends the descriptors whose readiness lets console output progress:
-    /// the worker's capacity and status wakes, in that order, or the direct
-    /// console's stdout for `POLLOUT` while output is queued for it.
-    #[cfg(unix)]
+    #[cfg(all(unix, test))]
     pub(crate) fn poll_descriptors<'a>(
         &'a self,
         descriptors: &mut Vec<PollFd<'a>>,
     ) -> io::Result<()> {
+        self.poll_descriptors_with(|fd| descriptors.push(fd))
+    }
+
+    /// Appends the descriptors whose readiness lets console output progress:
+    /// the worker's capacity and status wakes, in that order, or the direct
+    /// console's stdout for `POLLOUT` while output is queued for it.
+    #[cfg(unix)]
+    pub(crate) fn poll_descriptors_with<'a>(
+        &'a self,
+        mut push: impl FnMut(PollFd<'a>),
+    ) -> io::Result<()> {
         if let Some(wakes) = &self.wakes {
-            descriptors.push(PollFd::new(&wakes.capacity, PollFlags::IN | PollFlags::HUP));
-            descriptors.push(PollFd::new(&wakes.status, PollFlags::IN | PollFlags::HUP));
+            push(PollFd::new(&wakes.capacity, PollFlags::IN | PollFlags::HUP));
+            push(PollFd::new(&wakes.status, PollFlags::IN | PollFlags::HUP));
         }
         #[cfg(target_os = "linux")]
         if let Some(direct) = &self.direct {
             if self.has_pending_data()? {
-                descriptors.push(PollFd::new(direct, PollFlags::OUT));
+                push(PollFd::new(direct, PollFlags::OUT));
             }
         }
         Ok(())

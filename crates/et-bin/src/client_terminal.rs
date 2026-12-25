@@ -146,11 +146,16 @@ impl RemoteExit {
     }
 }
 
+#[cfg(windows)]
 pub(crate) fn note_exit_status(remote_exit: &RemoteExit, packet: &et_core::packet::Packet) {
-    if packet.header() != TerminalPacketType::TerminalExitStatus as u8 {
+    note_exit_status_payload(remote_exit, packet.header(), packet.payload());
+}
+
+pub(crate) fn note_exit_status_payload(remote_exit: &RemoteExit, header: u8, payload: &[u8]) {
+    if header != TerminalPacketType::TerminalExitStatus as u8 {
         return;
     }
-    let Ok(message) = TerminalExitStatus::decode(packet.payload()) else {
+    let Ok(message) = TerminalExitStatus::decode(payload) else {
         return;
     };
     remote_exit.mark_ended();
@@ -432,26 +437,23 @@ impl RetainedCompletion {
     }
 }
 
-pub(crate) fn display_packet_with<F>(
-    packet: et_core::packet::Packet,
+pub(crate) fn display_slice_with<F>(
+    header: u8,
+    payload: &[u8],
     mut output: F,
-) -> Result<DisplayOutcome, ClientError>
+) -> Result<Option<bool>, ClientError>
 where
     F: FnMut(&[u8], bool) -> Result<bool, ClientError>,
 {
-    match packet.header() {
+    match header {
         value if value == TerminalPacketType::TerminalBuffer as u8 => {
-            if let Some((bytes, is_stderr)) =
-                et_core::packet::decode_terminal_buffer(packet.payload())
-            {
+            if let Some((bytes, is_stderr)) = et_core::packet::decode_terminal_buffer(payload) {
                 if !output(bytes, is_stderr)? {
-                    return Ok(DisplayOutcome::Pending(packet));
+                    return Ok(None);
                 }
-                return Ok(DisplayOutcome::Displayed {
-                    cursor_report: !is_stderr && contains_cursor_report_request(bytes),
-                });
+                return Ok(Some(!is_stderr && contains_cursor_report_request(bytes)));
             }
-            let message = match TerminalBuffer::decode(packet.payload()) {
+            let message = match TerminalBuffer::decode(payload) {
                 Ok(message) => message,
                 Err(error) => {
                     return Err(ClientError::MalformedServerPacket(format!(
@@ -464,23 +466,29 @@ where
                 .ok_or_else(|| terminal_text("terminal output is missing bytes"))?;
             let is_stderr = message.is_stderr.unwrap_or(false);
             if !output(&bytes, is_stderr)? {
-                return Ok(DisplayOutcome::Pending(packet));
+                return Ok(None);
             }
-            Ok(DisplayOutcome::Displayed {
-                cursor_report: !is_stderr && contains_cursor_report_request(&bytes),
-            })
+            Ok(Some(!is_stderr && contains_cursor_report_request(&bytes)))
         }
-        value if value == TerminalPacketType::KeepAlive as u8 => Ok(DisplayOutcome::Displayed {
-            cursor_report: false,
-        }),
-        value if value == TerminalPacketType::TerminalExitStatus as u8 => {
-            Ok(DisplayOutcome::Displayed {
-                cursor_report: false,
-            })
-        }
+        value if value == TerminalPacketType::KeepAlive as u8 => Ok(Some(false)),
+        value if value == TerminalPacketType::TerminalExitStatus as u8 => Ok(Some(false)),
         header => Err(ClientError::MalformedServerPacket(format!(
             "unsupported server packet type {header}"
         ))),
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn display_packet_with<F>(
+    packet: et_core::packet::Packet,
+    output: F,
+) -> Result<DisplayOutcome, ClientError>
+where
+    F: FnMut(&[u8], bool) -> Result<bool, ClientError>,
+{
+    match display_slice_with(packet.header(), packet.payload(), output)? {
+        Some(cursor_report) => Ok(DisplayOutcome::Displayed { cursor_report }),
+        None => Ok(DisplayOutcome::Pending(packet)),
     }
 }
 

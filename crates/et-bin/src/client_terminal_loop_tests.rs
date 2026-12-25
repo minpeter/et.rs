@@ -26,7 +26,11 @@ pub(super) fn note_poll_return() {
 }
 
 pub(super) fn note_forward_write(packet: &et_core::packet::Packet) {
-    if packet.payload().len() < 16 * 1024 {
+    note_forward_payload_len(packet.payload().len());
+}
+
+pub(super) fn note_forward_payload_len(len: usize) {
+    if len < 16 * 1024 {
         return;
     }
     FORWARD_WRITE_STARTED.with(|observer| {

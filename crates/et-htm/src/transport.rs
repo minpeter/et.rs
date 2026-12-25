@@ -154,6 +154,13 @@ impl Listener {
 }
 
 #[cfg(unix)]
+impl std::os::fd::AsFd for Listener {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.listener.as_fd()
+    }
+}
+
+#[cfg(unix)]
 impl Drop for Listener {
     fn drop(&mut self) {
         if let Err(error) = self.retire() {

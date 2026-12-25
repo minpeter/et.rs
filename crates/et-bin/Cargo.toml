@@ -34,8 +34,10 @@ memchr = "2"
 # ConPTY on Windows, forkpty on Unix.
 portable-pty = "0.9.0"
 prost = "0.13"
-sysinfo = { version = "0.37.2", default-features = false, features = ["system"] }
 wait-timeout = "0.2.1"
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+sysinfo = { version = "0.37.2", default-features = false, features = ["system"] }
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.31.3", default-features = false, features = ["signal", "socket", "user"] }
@@ -70,5 +72,6 @@ socket2 = "0.6.1"
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 nix = { version = "0.31.3", default-features = false, features = ["fs", "poll"] }
 rustix = { version = "1.1.4", features = ["process"] }
+sysinfo = { version = "0.37.2", default-features = false, features = ["system"] }
 # Reads the thread cache state the idle terminal loops release.
 tikv-jemalloc-ctl = "0.7.0"

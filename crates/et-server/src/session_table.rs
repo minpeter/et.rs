@@ -69,6 +69,12 @@ pub(crate) struct RemovedRegistration {
     pub(crate) connection: Option<SessionConnection>,
 }
 
+pub(crate) enum DisconnectRegistration {
+    Missing,
+    DeferredStarting,
+    Removed(RemovedRegistration),
+}
+
 pub(crate) enum SessionClaim {
     New {
         start: SessionStart,
@@ -132,6 +138,7 @@ impl SessionTable {
                         Slot::Starting {
                             registration: stored.clone(),
                             socket,
+                            terminal_disconnected: false,
                         },
                     );
                     self.inner.changed.notify_all();
@@ -166,6 +173,39 @@ impl SessionTable {
             Some(Slot::Active { session, .. }) => Some(session.clone()),
             _ => None,
         })
+    }
+
+    pub(crate) fn disconnect_registration(
+        &self,
+        identity: &RegistrationIdentity,
+        defer_starting: bool,
+    ) -> Result<DisconnectRegistration, SessionTableError> {
+        let mut state = self.lock()?;
+        let Some(slot) = state.slots.get_mut(identity.id()) else {
+            return Ok(DisconnectRegistration::Missing);
+        };
+        if !identity.matches(slot.registration()) {
+            return Ok(DisconnectRegistration::Missing);
+        }
+        if defer_starting {
+            if let Slot::Starting {
+                terminal_disconnected,
+                ..
+            } = slot
+            {
+                *terminal_disconnected = true;
+                self.inner.changed.notify_all();
+                return Ok(DisconnectRegistration::DeferredStarting);
+            }
+        }
+        let connection = state
+            .slots
+            .remove(identity.id())
+            .and_then(Slot::into_connection);
+        self.inner.changed.notify_all();
+        Ok(DisconnectRegistration::Removed(RemovedRegistration {
+            connection,
+        }))
     }
 
     pub(crate) fn remove_registration_with<F>(

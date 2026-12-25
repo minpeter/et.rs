@@ -7,9 +7,11 @@ use std::thread;
 use std::time::Duration;
 
 use et_core::keys::passkey_to_key;
-use et_core::proto::{ConnectStatus, TerminalPacketType};
+use et_core::packet::Packet;
+use et_core::proto::{ConnectStatus, TerminalBuffer, TerminalPacketType};
 use et_net::local_packet::{read_local_packet, status_packet, write_local_packet, STARTUP_STATUS};
 use et_server::SessionState;
+use prost::Message;
 use runtime_support::{
     default_payload, initialize, TestRuntime, ID_A, ID_B, KEY_A, KEY_B, TIMEOUT,
 };
@@ -213,5 +215,94 @@ fn two_active_ids_are_isolated_through_the_server_handle() {
         (packet_b.header(), packet_b.payload()),
         (22, b"only-b".as_slice())
     );
+    server.runtime.shutdown().unwrap();
+}
+
+#[test]
+fn fast_exiting_terminal_after_startup_ack_still_delivers_output() {
+    let mut server = TestRuntime::start();
+    let mut terminal = server.register_with_capability(ID_A, KEY_A, true);
+    terminal.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let (stream, response) = server.handshake(ID_A);
+    assert_eq!(response.status, Some(ConnectStatus::NewClient as i32));
+    let key = passkey_to_key(KEY_A).unwrap();
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let mut payload = default_payload();
+        payload.no_pty = Some(true);
+        payload.command = Some("echo S6-OK".to_owned());
+        let (mut client, initial) = initialize(stream, &key, payload);
+        let mut received = Vec::new();
+        if initial.error.is_none() {
+            while let Ok(packet) = client.read_packet() {
+                if packet.header() == TerminalPacketType::TerminalBuffer as u8 {
+                    let buffer = TerminalBuffer::decode(packet.payload()).unwrap();
+                    received.extend_from_slice(&buffer.buffer.unwrap_or_default());
+                    if received == b"S6-OK\n" {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = done_tx.send((initial, received));
+    });
+
+    let init = read_local_packet(&mut terminal).unwrap();
+    assert_eq!(init.header(), TerminalPacketType::TerminalInit as u8);
+    // Emit STARTUP_STATUS(Ok) + output and close immediately so router_loop
+    // observes POLLIN|POLLHUP in the same wakeup.
+    write_local_packet(&mut terminal, &status_packet(STARTUP_STATUS, Ok(()))).unwrap();
+    write_local_packet(
+        &mut terminal,
+        &Packet::new(
+            TerminalPacketType::TerminalBuffer as u8,
+            TerminalBuffer {
+                buffer: Some(b"S6-OK\n".to_vec()),
+                is_stderr: None,
+            }
+            .encode_to_vec(),
+        ),
+    )
+    .unwrap();
+    drop(terminal);
+
+    let (initial, received) = done_rx.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(initial.error, None);
+    assert_eq!(received, b"S6-OK\n");
+    server.handle.wait_disconnected(ID_A, TIMEOUT).unwrap();
+    assert_eq!(server.handle.session_state(ID_A).unwrap(), None);
+    server.runtime.shutdown().unwrap();
+}
+
+#[test]
+fn terminal_startup_failure_preserved_when_terminal_closes_immediately() {
+    let mut server = TestRuntime::start();
+    let mut terminal = server.register_with_capability(ID_A, KEY_A, true);
+    let (stream, _) = server.handshake(ID_A);
+    let key = passkey_to_key(KEY_A).unwrap();
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let _ = done_tx.send(initialize(stream, &key, default_payload()).1);
+    });
+
+    let _init = read_local_packet(&mut terminal).unwrap();
+    write_local_packet(
+        &mut terminal,
+        &status_packet(STARTUP_STATUS, Err("could not spawn fast command")),
+    )
+    .unwrap();
+    drop(terminal);
+
+    let response = done_rx.recv_timeout(TIMEOUT).unwrap();
+    assert!(
+        response
+            .error
+            .as_deref()
+            .is_some_and(|msg| msg.contains("could not spawn fast command")),
+        "expected startup failure message, got {:?}",
+        response.error
+    );
+    server.handle.wait_disconnected(ID_A, TIMEOUT).unwrap();
+    assert_eq!(server.handle.session_state(ID_A).unwrap(), None);
     server.runtime.shutdown().unwrap();
 }

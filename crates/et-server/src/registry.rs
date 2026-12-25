@@ -82,6 +82,12 @@ enum StartupState {
     Complete(Result<(), String>),
 }
 
+struct CompletedStartup {
+    identity: Arc<()>,
+    result: Result<(), String>,
+    completed_at: Instant,
+}
+
 #[derive(Default)]
 struct RegistryState {
     registrations: HashMap<String, StoredRegistration>,
@@ -89,6 +95,11 @@ struct RegistryState {
     /// the post-start grace window must not be told to retry a session that
     /// already ended.
     removed: HashMap<String, Instant>,
+    /// Startup acknowledgements retained briefly by registration identity so a
+    /// fast-exiting terminal (sending `STARTUP_STATUS` + output + HUP in the
+    /// same wakeup) still lets `wait_for_startup` observe the real outcome and
+    /// lets lifecycle defer teardown until the bridge drains buffered bytes.
+    completed_startups: HashMap<usize, CompletedStartup>,
 }
 
 #[derive(Default)]
@@ -232,9 +243,39 @@ impl Registry {
         if !matches!(stored.startup, StartupState::Pending) {
             return Err(RegistrationError::Invalid);
         }
-        stored.startup = StartupState::Complete(result);
+        stored.startup = StartupState::Complete(result.clone());
+        let now = Instant::now();
+        prune_completed_startups(&mut state.completed_startups, now);
+        state.completed_startups.insert(
+            Arc::as_ptr(&identity.identity) as usize,
+            CompletedStartup {
+                identity: identity.identity.clone(),
+                result,
+                completed_at: now,
+            },
+        );
         self.inner.changed.notify_all();
         Ok(())
+    }
+
+    pub(crate) fn startup_completed(&self, identity: &RegistrationIdentity) -> bool {
+        let Ok(state) = self.lock() else {
+            return false;
+        };
+        if let Some(stored) = state
+            .registrations
+            .get(identity.id())
+            .filter(|stored| identity.matches(&stored.info))
+        {
+            if matches!(stored.startup, StartupState::Complete(_)) {
+                return true;
+            }
+        }
+        let key = Arc::as_ptr(&identity.identity) as usize;
+        state
+            .completed_startups
+            .get(&key)
+            .is_some_and(|completed| Arc::ptr_eq(&completed.identity, &identity.identity))
     }
 
     pub(crate) fn wait_for_startup(
@@ -244,17 +285,31 @@ impl Registry {
     ) -> Result<(), RegistrationError> {
         let mut state = self.lock()?;
         loop {
-            let stored = state
+            if let Some(stored) = state
                 .registrations
                 .get(&registration.id)
                 .filter(|stored| stored.info.same_generation(registration))
-                .ok_or(RegistrationError::Unavailable)?;
-            match &stored.startup {
-                StartupState::Legacy | StartupState::Complete(Ok(())) => return Ok(()),
-                StartupState::Complete(Err(message)) => {
-                    return Err(RegistrationError::Io(io::Error::other(message.clone())))
+            {
+                match &stored.startup {
+                    StartupState::Legacy | StartupState::Complete(Ok(())) => return Ok(()),
+                    StartupState::Complete(Err(message)) => {
+                        return Err(RegistrationError::Io(io::Error::other(message.clone())))
+                    }
+                    StartupState::Pending => {}
                 }
-                StartupState::Pending => {}
+            } else {
+                let key = Arc::as_ptr(&registration.identity) as usize;
+                if let Some(completed) = state.completed_startups.get(&key) {
+                    if Arc::ptr_eq(&completed.identity, &registration.identity) {
+                        return match &completed.result {
+                            Ok(()) => Ok(()),
+                            Err(message) => {
+                                Err(RegistrationError::Io(io::Error::other(message.clone())))
+                            }
+                        };
+                    }
+                }
+                return Err(RegistrationError::Unavailable);
             }
             let remaining = deadline
                 .checked_duration_since(Instant::now())
@@ -425,6 +480,12 @@ impl Registry {
 fn prune_removed(removed: &mut HashMap<String, Instant>, now: Instant) {
     removed.retain(|_, removed_at| {
         now.saturating_duration_since(*removed_at) <= et_core::RECOVERY_GRACE
+    });
+}
+
+fn prune_completed_startups(completed: &mut HashMap<usize, CompletedStartup>, now: Instant) {
+    completed.retain(|_, entry| {
+        now.saturating_duration_since(entry.completed_at) <= et_core::RECOVERY_GRACE
     });
 }
 

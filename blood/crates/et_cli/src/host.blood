@@ -1,0 +1,145 @@
+/// Host-string parsers mirroring upstream EternalTerminal & `et.rs` exactly.
+///
+/// - `parse_host_string`: the jumphost grammar from `HostParsing.hpp`:
+///   `[user@]host[:port]` with bracket IPv6 notation (`[::1]:22`). Never fails;
+///   malformed input is returned literally.
+/// - `parse_positional_host`: the `et` client positional grammar from
+///   `TerminalClientMain.cpp`: supports `user@host:port`, bracketed IPv6
+///   (`[::1]`, `[::1]:2222`), and bare IPv6 disambiguated by colon count (0,
+///   `::`, or 7 colons -> no port; 1 or 8 colons -> trailing `:port`).
+namespace et_cli.host
+
+@derive(std.Eq)
+pub struct ParsedHostString {
+    pub user: str,
+    pub host: str,
+    pub port_suffix: str,
+}
+
+/// Parse the jumphost `[user@]host[:port]` grammar (bracket IPv6 notation).
+/// Never fails — malformed input is returned literally.
+pub fn parse_host_string(input: str) -> ParsedHostString {
+    let user: str = ""
+    let host: str = ""
+    let port_suffix: str = ""
+    let start: u64 = 0u64
+    let n: u64 = input.len()
+
+    if et_cli.find_byte(input, 64u8) is .Some(at) {
+        user = input[0u64..at].clone()
+        start = at + 1u64
+    }
+
+    let rem: str = input[start..n].clone()
+    let rem_len: u64 = rem.len()
+    if rem_len > 0u64 && rem.byte(0u64) == 91u8 {
+        if et_cli.find_byte(rem, 93u8) is .Some(close) {
+            host = rem[0u64..close + 1u64].clone()
+            let after_start: u64 = close + 1u64
+            if after_start < rem_len && rem.byte(after_start) == 58u8 {
+                port_suffix = rem[after_start..rem_len].clone()
+            }
+        } else {
+            host = rem
+        }
+    } else if et_cli.find_byte(rem, 58u8) is .Some(colon) {
+        host = rem[0u64..colon].clone()
+        port_suffix = rem[colon..rem_len].clone()
+    } else {
+        host = rem
+    }
+
+    ParsedHostString { user, host, port_suffix }
+}
+
+@derive(std.Eq)
+pub enum HostError {
+    InvalidColonCount { pub input: str },
+    BadPort { pub port: str },
+}
+
+pub fn HostError.message(e: HostError) -> str {
+    match e {
+        .InvalidColonCount { input } => "invalid host (bad colon count): $input",
+        .BadPort { port } => "invalid port: $port",
+    }
+}
+
+@derive(std.Eq)
+pub struct Destination {
+    pub user: Option<str>,
+    pub host: str,
+    pub port: u16,
+}
+
+/// Parse the `et` client positional `[user@]host[:port]` destination.
+///
+/// Supports:
+/// - `host`, `user@host`, `host:port`, `user@host:port`
+/// - Bracketed IPv6: `[::1]`, `[::1]:2222`, `user@[2001:db8::1]:2222`
+/// - Bare IPv6: `::1`, `2001:db8::1`, full 7-colon IPv6 (no port), full 8-colon IPv6 (with trailing `:port`)
+pub fn parse_positional_host(input: str, default_port: u16) -> Destination fails { HostError } {
+    let n: u64 = input.len()
+    let user: Option<str> = .None
+    let host_arg: str = ""
+    if et_cli.find_byte(input, 64u8) is .Some(at) {
+        user = .Some(input[0u64..at].clone())
+        host_arg = input[at + 1u64..n].clone()
+    } else {
+        host_arg = input.clone()
+    }
+
+    let hlen: u64 = host_arg.len()
+    // Bracketed IPv6: `[addr]` or `[addr]:port`
+    if hlen > 0u64 && host_arg.byte(0u64) == 91u8 {
+        let .Some(close) = et_cli.find_byte(host_arg, 93u8) else {
+            fail HostError.InvalidColonCount { input: input.clone() }
+        }
+        let inner: str = host_arg[1u64..close].clone()
+        if inner.len() == 0u64 {
+            fail HostError.InvalidColonCount { input: input.clone() }
+        }
+        let after_idx: u64 = close + 1u64
+        if after_idx == hlen {
+            return Destination { user, host: inner, port: default_port }
+        }
+        if host_arg.byte(after_idx) != 58u8 {
+            fail HostError.InvalidColonCount { input: input.clone() }
+        }
+        let port_str: str = host_arg[after_idx + 1u64..hlen].clone()
+        let .Some(port) = et_cli.parse_u16_exact(port_str) else {
+            fail HostError.BadPort { port: port_str }
+        }
+        return Destination { user, host: inner, port }
+    }
+
+    let colon_count: u64 = 0u64
+    let has_double_colon: bool = false
+    for i: u64 in 0u64..hlen {
+        if host_arg.byte(i) == 58u8 {
+            colon_count += 1u64
+            if i + 1u64 < hlen && host_arg.byte(i + 1u64) == 58u8 {
+                has_double_colon = true
+            }
+        }
+    }
+
+    let no_port_ipv6: bool = colon_count == 0u64 || has_double_colon || colon_count == 7u64
+    if no_port_ipv6 {
+        return Destination { user, host: host_arg, port: default_port }
+    }
+
+    if colon_count == 1u64 || colon_count == 8u64 {
+        let .Some(pos) = et_cli.rfind_byte(host_arg, 58u8) else {
+            fail HostError.InvalidColonCount { input: input.clone() }
+        }
+        let port_str: str = host_arg[pos + 1u64..hlen].clone()
+        let .Some(port) = et_cli.parse_u16_exact(port_str) else {
+            fail HostError.BadPort { port: port_str }
+        }
+        let host_only: str = host_arg[0u64..pos].clone()
+        return Destination { user, host: host_only, port }
+    }
+
+    fail HostError.InvalidColonCount { input: input.clone() }
+}

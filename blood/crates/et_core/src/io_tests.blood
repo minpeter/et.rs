@@ -1,0 +1,758 @@
+/// Unit tests for `et_core`: `output_interrupt` (incl. #899/#900/#930), `flow_control`,
+/// and `output_window` (including deterministic BBR-style `Link` simulations).
+namespace et_core.io_tests
+
+priv const TEST_LIMIT: u64 = 64u64
+priv const WIN_PACKET: u64 = 16u64 * 1024u64
+priv const ACK_INT: u64 = et_core.keepalive.ACK_INTERVAL_BYTES
+
+priv fn term_pkt(bytes: [u8]) -> et_core.packet.Packet {
+    let v: Vec<u8> = Vec.with_capacity<u8>(bytes.len)
+    v.push_bytes(bytes)
+    let enc: Vec<u8> = (et_core.proto.TerminalBuffer {
+        buffer: .Some(move v),
+    }).encode()
+    et_core.packet.Packet.new(et_core.proto.TerminalPacketType.TerminalBuffer.to_u8(), move enc)
+}
+
+priv fn stderr_pkt(bytes: [u8]) -> et_core.packet.Packet {
+    let v: Vec<u8> = Vec.with_capacity<u8>(bytes.len)
+    v.push_bytes(bytes)
+    let enc: Vec<u8> = (et_core.proto.TerminalBuffer {
+        buffer: .Some(move v),
+        is_stderr: .Some(true),
+    }).encode()
+    et_core.packet.Packet.new(et_core.proto.TerminalPacketType.TerminalBuffer.to_u8(), move enc)
+}
+
+priv fn ctrl_pkt(bytes: [u8]) -> et_core.packet.Packet {
+    et_core.packet.Packet.from_slice(et_core.proto.TerminalPacketType.KeepAlive.to_u8(), bytes)
+}
+
+priv fn fwd_pkt(bytes: [u8]) -> et_core.packet.Packet {
+    et_core.packet.Packet.from_slice(et_core.proto.TerminalPacketType.PortForwardData.to_u8(), bytes)
+}
+
+priv fn drain_term_bytes(mut q: et_core.flow_control.OutputQueue) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    while q.pop() is .Some(pkt) {
+        let .Ok(msg) = try et_core.proto.TerminalBuffer.decode(pkt.payload()) else {
+            assert false
+            return out
+        }
+        if msg.buffer is .Some(b) {
+            out.push_bytes(b)
+        }
+    }
+    out
+}
+
+priv fn concat_bytes(a: [u8], b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(a.len + b.len)
+    out.push_bytes(a)
+    out.push_bytes(b)
+    out
+}
+
+priv fn assert_push_err(
+    mut q: et_core.flow_control.OutputQueue,
+    move pkt: et_core.packet.Packet,
+    expected: et_core.flow_control.QueuePushError,
+) {
+    match try q.push(move pkt) {
+        .Err(e) => assert e == expected,
+        .Ok(_) => assert false,
+    }
+}
+
+priv fn make_big_queue() -> et_core.flow_control.OutputQueue {
+    et_core.flow_control.OutputQueue.new(.Backpressure, 1024u64 * 1024u64)
+}
+
+// ── FlowControl tests ────────────────────────────────────────────────────────
+
+test "flow_control: backpressure, discard, control reserve, truncation, fairness, coalescing" {
+    // Backpressure refuses overflow
+    let q1: et_core.flow_control.OutputQueue = et_core.flow_control.OutputQueue.new(.Backpressure, TEST_LIMIT)
+    let first: et_core.packet.Packet = term_pkt(Vec.filled<u8>(40u64, 1u8))
+    let second: et_core.packet.Packet = term_pkt(Vec.filled<u8>(40u64, 2u8))
+    assert (try q1.push(first.clone())).is_ok()
+    assert_push_err(
+        mut q1,
+        second.clone(),
+        et_core.flow_control.QueuePushError.Full { packet: second.clone() },
+    )
+    assert q1.pop() == .Some(first.clone())
+    assert q1.pop().is_none()
+
+    // Discard drops oldest terminal and keeps newest
+    let q2: et_core.flow_control.OutputQueue = et_core.flow_control.OutputQueue.new(.Discard, TEST_LIMIT)
+    assert (try q2.push(first.clone())).is_ok()
+    assert (try q2.push(second.clone())).is_ok()
+    assert q2.pop() == .Some(second.clone())
+    assert q2.pop().is_none()
+
+    // Control has reserved capacity & doesn't evict terminal
+    let q3: et_core.flow_control.OutputQueue = et_core.flow_control.OutputQueue.new(.Discard, TEST_LIMIT)
+    let ka40: et_core.packet.Packet = ctrl_pkt(Vec.filled<u8>(40u64, 9u8))
+    assert (try q3.push(first.clone())).is_ok()
+    assert (try q3.push(ka40.clone())).is_ok()
+    assert q3.pop() == .Some(first.clone())
+    assert q3.pop() == .Some(ka40.clone())
+
+    // Oversized terminal truncates decoded tail and re-encodes
+    let q4: et_core.flow_control.OutputQueue = et_core.flow_control.OutputQueue.new(.Discard, TEST_LIMIT)
+    let seq100: Vec<u8> = Vec.with_capacity<u8>(100u64)
+    let si: u64 = 0u64
+    while si < 100u64 {
+        seq100.push(si.to_u8())
+        si += 1u64
+    }
+    assert (try q4.push(term_pkt(seq100))).is_ok()
+    let .Some(trunc_pkt) = q4.pop() else { assert false; return }
+    let .Ok(dec_trunc) = try et_core.proto.TerminalBuffer.decode(trunc_pkt.payload()) else { assert false; return }
+    let .Some(retained) = move dec_trunc.buffer else { assert false; return }
+    let want_ret: Vec<u8> = Vec.with_capacity<u8>(56u64)
+    let ri: u64 = 44u64
+    while ri < 100u64 {
+        want_ret.push(ri.to_u8())
+        ri += 1u64
+    }
+    assert retained == want_ret
+    assert q4.bytes() <= TEST_LIMIT
+
+    // Oversized control & framing bytes included in capacity
+    let big_ctrl: et_core.packet.Packet = ctrl_pkt(Vec.filled<u8>(TEST_LIMIT, 0u8))
+    let q5: et_core.flow_control.OutputQueue = et_core.flow_control.OutputQueue.new(.Backpressure, TEST_LIMIT)
+    assert_push_err(
+        mut q5,
+        big_ctrl.clone(),
+        et_core.flow_control.QueuePushError.Oversized { packet: big_ctrl },
+    )
+    let edge_ctrl: et_core.packet.Packet = ctrl_pkt(Vec.filled<u8>(TEST_LIMIT - et_core.packet.HEADER_LEN, 0u8))
+    assert_push_err(
+        mut q5,
+        edge_ctrl.clone(),
+        et_core.flow_control.QueuePushError.Oversized { packet: edge_ctrl },
+    )
+
+    // Header-only packet never looks empty
+    let empty_ctrl: et_core.packet.Packet = ctrl_pkt(Vec.new<u8>())
+    assert (try q5.push(empty_ctrl.clone())).is_ok()
+    assert !q5.is_empty()
+    assert q5.pop() == .Some(empty_ctrl.clone())
+    assert q5.is_empty()
+
+    // Full control lane doesn't block discard terminal progress
+    let q6: et_core.flow_control.OutputQueue = et_core.flow_control.OutputQueue.new(.Discard, 64u64)
+    let held: et_core.packet.Packet = ctrl_pkt(Vec.filled<u8>(58u64, 1u8))
+    assert (try q6.push(held.clone())).is_ok()
+    assert_push_err(
+        mut q6,
+        empty_ctrl.clone(),
+        et_core.flow_control.QueuePushError.Full { packet: empty_ctrl.clone() },
+    )
+    assert (try q6.push(second.clone())).is_ok()
+    assert q6.pop() == .Some(second.clone())
+    assert q6.pop() == .Some(held.clone())
+
+    // Fairness & terminal coalescing
+    let q7: et_core.flow_control.OutputQueue = et_core.flow_control.OutputQueue.new(.Backpressure, 1024u64)
+    assert (try q7.push(fwd_pkt([0u8]))).is_ok()
+    assert (try q7.push(fwd_pkt([1u8]))).is_ok()
+    assert (try q7.push(ctrl_pkt(std.bytes.of_str("keepalive")))).is_ok()
+    assert (try q7.push(fwd_pkt([2u8]))).is_ok()
+    assert (try q7.push(term_pkt(std.bytes.of_str("shell-one")))).is_ok()
+    assert (try q7.push(term_pkt(std.bytes.of_str("shell-two")))).is_ok()
+    assert q7.pop() == .Some(term_pkt(std.bytes.of_str("shell-oneshell-two")))
+    assert q7.pop() == .Some(fwd_pkt([0u8]))
+    assert q7.pop() == .Some(fwd_pkt([1u8]))
+    assert q7.pop() == .Some(ctrl_pkt(std.bytes.of_str("keepalive")))
+
+    // In-flight packet count & half-slot hysteresis on can_resume
+    let pkt_limit: u64 = (et_core.flow_control.MAX_PACKETS_PER_LANE + 1u64) * 8u64
+    let q8: et_core.flow_control.OutputQueue = et_core.flow_control.OutputQueue.new(.Backpressure, pkt_limit)
+    let ci: u64 = 0u64
+    while ci < et_core.flow_control.MAX_PACKETS_PER_LANE {
+        assert (try q8.push(empty_ctrl.clone())).is_ok()
+        ci += 1u64
+    }
+    let .Some(in_flight) = q8.take() else { assert false; return }
+    assert (try q8.push(empty_ctrl.clone())).is_err()
+    q8.complete(in_flight)
+    assert (try q8.push(empty_ctrl.clone())).is_ok()
+
+    let pop_i: u64 = 0u64
+    while pop_i < et_core.flow_control.MAX_PACKETS_PER_LANE / 2u64 - 1u64 {
+        assert q8.pop().is_some()
+        assert !q8.can_resume(.Control, 0u64)
+        pop_i += 1u64
+    }
+    assert q8.pop().is_some()
+    assert q8.can_resume(.Control, 0u64)
+    assert q8.can_resume(.Terminal, 0u64)
+
+    // restore_front preserves reservation
+    let q9: et_core.flow_control.OutputQueue = et_core.flow_control.OutputQueue.new(.Backpressure, TEST_LIMIT)
+    assert (try q9.push(first.clone())).is_ok()
+    let .Some(t_inf) = q9.take() else { assert false; return }
+    assert (try q9.push(second.clone())).is_err()
+    q9.restore_front(move t_inf)
+    assert q9.bytes() <= TEST_LIMIT
+    assert q9.pop() == .Some(first.clone())
+
+    // 16 KiB coalescing & stdout/stderr separation
+    let q10: et_core.flow_control.OutputQueue = et_core.flow_control.OutputQueue.new(.Backpressure, 1024u64 * 1024u64)
+    let line66: Vec<u8> = Vec.filled<u8>(66u64, 46u8)
+    let lines: u64 = 2u64 * et_core.flow_control.COALESCED_TERMINAL_BYTES / 66u64 + 3u64
+    let li: u64 = 0u64
+    while li < lines {
+        assert (try q10.push(term_pkt(line66))).is_ok()
+        li += 1u64
+    }
+    let taken_count: u64 = 0u64
+    let total_merged: u64 = 0u64
+    while q10.pop() is .Some(mp) {
+        taken_count += 1u64
+        let .Ok(dm) = try et_core.proto.TerminalBuffer.decode(mp.payload()) else { assert false; return }
+        let .Some(db) = move dm.buffer else { assert false; return }
+        assert db.len() <= et_core.flow_control.COALESCED_TERMINAL_BYTES
+        total_merged += db.len()
+    }
+    assert taken_count == 3u64
+    assert total_merged == lines * 66u64
+    assert q10.bytes() == 0u64
+
+    let q11: et_core.flow_control.OutputQueue = et_core.flow_control.OutputQueue.new(.Backpressure, 1024u64 * 1024u64)
+    assert (try q11.push(term_pkt(std.bytes.of_str("out-1")))).is_ok()
+    let .Some(inf_o) = q11.take() else { assert false; return }
+    assert (try q11.push(term_pkt(std.bytes.of_str("out-2")))).is_ok()
+    assert (try q11.push(stderr_pkt(std.bytes.of_str("err-1")))).is_ok()
+    assert (try q11.push(stderr_pkt(std.bytes.of_str("err-2")))).is_ok()
+    assert (try q11.push(term_pkt(std.bytes.of_str("out-3")))).is_ok()
+    assert inf_o == term_pkt(std.bytes.of_str("out-1"))
+    q11.complete(inf_o)
+    assert q11.pop() == .Some(term_pkt(std.bytes.of_str("out-2")))
+    assert q11.pop() == .Some(stderr_pkt(std.bytes.of_str("err-1err-2")))
+    assert q11.pop() == .Some(term_pkt(std.bytes.of_str("out-3")))
+    assert q11.bytes() == 0u64
+}
+
+// ── OutputInterrupt tests (including #899, #900, and #930) ───────────────────
+
+test "output_interrupt: flush threshold, exit status, interrupts, tmux control, #899, #900, #930" {
+    // Large flood flushed; exit status survives
+    let q_es: et_core.flow_control.OutputQueue = make_big_queue()
+    let st_enc: Vec<u8> = (et_core.proto.TerminalExitStatus { exitcode: .Some(143i32) }).encode()
+    let st_pkt: et_core.packet.Packet =
+        et_core.packet.Packet.new(et_core.proto.TerminalPacketType.TerminalExitStatus.to_u8(), move st_enc)
+    assert (try q_es.push(move st_pkt)).is_ok()
+    assert (try q_es.push(term_pkt(Vec.filled<u8>(80u64 * 1024u64, 120u8)))).is_ok()
+    assert q_es.flush_terminal_on_interrupt() > 0u64
+    let saw_es: bool = false
+    while q_es.pop() is .Some(pkt) {
+        if pkt.header() == et_core.proto.TerminalPacketType.TerminalExitStatus.to_u8() {
+            let .Ok(dec) = try et_core.proto.TerminalExitStatus.decode(pkt.payload()) else { assert false; return }
+            assert dec.exitcode == .Some(143i32)
+            saw_es = true
+        }
+    }
+    assert saw_es
+
+    // Large unsent flood flushed -> prompt is next; small output (<64K) preserved
+    let q_fl: et_core.flow_control.OutputQueue = make_big_queue()
+    assert (try q_fl.push(term_pkt(Vec.filled<u8>(200u64 * 1024u64, 120u8)))).is_ok()
+    assert q_fl.flush_terminal_on_interrupt() == 200u64 * 1024u64
+    assert (try q_fl.push(term_pkt(std.bytes.of_str("ET_CTRL_C_OK")))).is_ok()
+    assert drain_term_bytes(mut q_fl) == std.bytes.of_str("ET_CTRL_C_OK")
+    assert q_fl.bytes() == 0u64
+
+    let q_sm: et_core.flow_control.OutputQueue = make_big_queue()
+    let sm_bytes: Vec<u8> = Vec.filled<u8>(64u64 * 1024u64 - 1u64, 120u8)
+    assert (try q_sm.push(term_pkt(sm_bytes))).is_ok()
+    assert q_sm.flush_terminal_on_interrupt() == 0u64
+    assert drain_term_bytes(mut q_sm) == sm_bytes
+
+    // In-flight and control packets survive interrupt flush
+    let q_if: et_core.flow_control.OutputQueue = make_big_queue()
+    assert (try q_if.push(term_pkt(std.bytes.of_str("already replay owned\n")))).is_ok()
+    let .Some(in_fl) = q_if.take() else { assert false; return }
+    let ka_p: et_core.packet.Packet = ctrl_pkt(std.bytes.of_str("ack"))
+    let fw_p: et_core.packet.Packet = fwd_pkt(std.bytes.of_str("data"))
+    assert (try q_if.push(ka_p.clone())).is_ok()
+    assert (try q_if.push(term_pkt(Vec.filled<u8>(64u64 * 1024u64, 120u8)))).is_ok()
+    assert (try q_if.push(fw_p.clone())).is_ok()
+    assert q_if.flush_terminal_on_interrupt() == 64u64 * 1024u64
+    q_if.complete(in_fl)
+    assert q_if.pop() == .Some(ka_p)
+    assert q_if.pop() == .Some(fw_p)
+    assert q_if.bytes() == 0u64
+
+    // Tmux control & response blocks survive pane flood flush
+    let q_tm: et_core.flow_control.OutputQueue = make_big_queue()
+    assert (try q_tm.push(term_pkt(std.bytes.of_str("%out")))).is_ok()
+    let p_mid: Vec<u8> = concat_bytes(std.bytes.of_str("put %0 "), Vec.filled<u8>(70u64 * 1024u64, 120u8))
+    p_mid.push_bytes(std.bytes.of_str("\n%begin 1 2\n"))
+    assert (try q_tm.push(term_pkt(p_mid))).is_ok()
+    assert (try q_tm.push(term_pkt(std.bytes.of_str("%output is response text\nplain response\n%end 1 2\n%layout-change @1 layout\n")))).is_ok()
+    assert q_tm.flush_terminal_on_interrupt() >= 70u64 * 1024u64
+    assert drain_term_bytes(mut q_tm)
+        == std.bytes.of_str("%begin 1 2\n%output is response text\nplain response\n%end 1 2\n%layout-change @1 layout\n")
+
+    // Partial tmux line finished when prefix already taken
+    let q_pt: et_core.flow_control.OutputQueue = make_big_queue()
+    assert (try q_pt.push(term_pkt(std.bytes.of_str("%extended-output %0 0 : ")))).is_ok()
+    let .Some(sent_pt) = q_pt.take() else { assert false; return }
+    let pt_rest: Vec<u8> = Vec.filled<u8>(1024u64, 121u8)
+    pt_rest.push_bytes(std.bytes.of_str("\n%output %0 "))
+    pt_rest.push_bytes(Vec.filled<u8>(70u64 * 1024u64, 122u8))
+    pt_rest.push_bytes(std.bytes.of_str("\n%window-add @1\n"))
+    assert (try q_pt.push(term_pkt(pt_rest))).is_ok()
+    assert q_pt.flush_terminal_on_interrupt() >= 70u64 * 1024u64
+    q_pt.complete(sent_pt)
+    let want_pt: Vec<u8> = Vec.filled<u8>(1024u64, 121u8)
+    want_pt.push_bytes(std.bytes.of_str("\n%window-add @1\n"))
+    assert drain_term_bytes(mut q_pt) == want_pt
+
+    // Incomplete dropped tmux line skipped until newline
+    let q_sk: et_core.flow_control.OutputQueue = make_big_queue()
+    let sk_in: Vec<u8> = concat_bytes(std.bytes.of_str("%output %0 "), Vec.filled<u8>(70u64 * 1024u64, 122u8))
+    assert (try q_sk.push(term_pkt(sk_in))).is_ok()
+    assert q_sk.flush_terminal_on_interrupt() > 0u64
+    assert (try q_sk.push(term_pkt(std.bytes.of_str("continuation")))).is_ok()
+    assert (try q_sk.push(term_pkt(std.bytes.of_str("\n%window-add @2\n")))).is_ok()
+    assert drain_term_bytes(mut q_sk) == std.bytes.of_str("%window-add @2\n")
+
+    // InterruptInput recognition (raw + split tmux send-keys, negative cases)
+    let raw_int_tests: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    raw_int_tests.push([0x03u8])
+    raw_int_tests.push([0x1au8])
+    raw_int_tests.push([0x1cu8])
+    raw_int_tests.push(std.bytes.of_str("send-keys C-c\n"))
+    raw_int_tests.push(std.bytes.of_str("send -Ht %0 03\n"))
+    raw_int_tests.push(std.bytes.of_str("send -t %0 0x1a\r"))
+    raw_int_tests.push(std.bytes.of_str("send-keys ^C\n"))
+    raw_int_tests.push(std.bytes.of_str("send-keys C-\\\n"))
+    let ii: u64 = 0u64
+    while ii < raw_int_tests.len() {
+        let inp: et_core.output_interrupt.InterruptInput = et_core.output_interrupt.InterruptInput.new()
+        assert inp.feed(raw_int_tests[ii])
+        ii += 1u64
+    }
+    let split_inp: et_core.output_interrupt.InterruptInput = et_core.output_interrupt.InterruptInput.new()
+    assert !split_inp.feed(std.bytes.of_str("send-keys -t %0 -H "))
+    assert split_inp.feed(std.bytes.of_str("03\n"))
+
+    let non_int_tests: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    non_int_tests.push(std.bytes.of_str("hello"))
+    non_int_tests.push(std.bytes.of_str("send-keys -l C-c\n"))
+    non_int_tests.push(std.bytes.of_str("send-keys 3\n"))
+    non_int_tests.push(std.bytes.of_str("send-keys -t C-c hello\n"))
+    non_int_tests.push(std.bytes.of_str("%output %0 send-keys -H 3\n"))
+    non_int_tests.push(std.bytes.of_str("send-keys -H 41\n"))
+    let ni: u64 = 0u64
+    while ni < non_int_tests.len() {
+        let inp: et_core.output_interrupt.InterruptInput = et_core.output_interrupt.InterruptInput.new()
+        assert !inp.feed(non_int_tests[ni])
+        ni += 1u64
+    }
+
+    // Tmux responses precede queued pane flood without dropping bytes
+    let q_pr: et_core.flow_control.OutputQueue = make_big_queue()
+    let pane_flood: Vec<u8> = concat_bytes(std.bytes.of_str("%output %0 "), Vec.filled<u8>(70u64 * 1024u64, 120u8))
+    pane_flood.push(10u8)
+    let resp_blk: Vec<u8> = std.bytes.of_str("%begin 1 2\nresponse\n%end 1 2\n")
+    assert (try q_pr.push(term_pkt(pane_flood))).is_ok()
+    assert (try q_pr.push(term_pkt(resp_blk))).is_ok()
+    assert drain_term_bytes(mut q_pr) == concat_bytes(resp_blk, pane_flood)
+    assert q_pr.bytes() == 0u64
+
+    // Incomplete tmux records remain ordering barriers during promotion
+    let q_bar: et_core.flow_control.OutputQueue = make_big_queue()
+    assert (try q_bar.push(term_pkt(pane_flood))).is_ok()
+    assert (try q_bar.push(term_pkt(std.bytes.of_str("%window-add @")))).is_ok()
+    let actual_bar: Vec<u8> = drain_term_bytes(mut q_bar)
+    assert (try q_bar.push(term_pkt(std.bytes.of_str("2\n")))).is_ok()
+    actual_bar.push_bytes(drain_term_bytes(mut q_bar))
+    let want_bar: Vec<u8> = concat_bytes(pane_flood, std.bytes.of_str("%window-add @2\n"))
+    assert actual_bar == want_bar
+
+    // Mid-line non-recursive backlog (200k lines)
+    let mid_s: et_core.output_interrupt.TerminalStream = et_core.output_interrupt.TerminalStream.new()
+    mid_s.observe(std.bytes.of_str("%output %0 partial"))
+    let backlog: Vec<u8> = Vec.with_capacity<u8>(1u64 + 200_000u64 * 2u64)
+    backlog.push(120u8)
+    let bi: u64 = 0u64
+    while bi < 200_000u64 {
+        backlog.push(121u8)
+        backlog.push(10u8)
+        bi += 1u64
+    }
+    let f_mid: et_core.output_interrupt.FilteredOutput = mid_s.filter(backlog)
+    assert f_mid.kept.len() == backlog.len()
+    assert f_mid.dropped == 0u64
+
+    // #899: plain `%` lines do not enter tmux control mode or reorder output
+    let q_899: et_core.flow_control.OutputQueue = make_big_queue()
+    assert (try q_899.push(term_pkt(std.bytes.of_str("%Cpu(s): 3.0 us\n% echo prompt\n")))).is_ok()
+    assert q_899.pop().is_some()
+    let flood899: Vec<u8> = concat_bytes(
+        std.bytes.of_str("PID USER\n%Cpu(s):  3.0 us\n% echo prompt\n"),
+        Vec.filled<u8>(70u64 * 1024u64, 120u8),
+    )
+    flood899.push_bytes(std.bytes.of_str("\n%MEM 41.2\nnext line\n"))
+    assert (try q_899.push(term_pkt(flood899))).is_ok()
+    assert drain_term_bytes(mut q_899) == flood899
+    assert (try q_899.push(term_pkt(flood899))).is_ok()
+    assert q_899.flush_terminal_on_interrupt() == flood899.len()
+    assert drain_term_bytes(mut q_899).is_empty()
+
+    // DCS introducer and ESC \ exit transition cleanly
+    let q_dcs: et_core.flow_control.OutputQueue = make_big_queue()
+    assert (try q_dcs.push(term_pkt(std.bytes.of_str("\x1bP1000p%begin 1 2\nresponse body\n%end 1 2\n%pane-mode-changed %0\n")))).is_ok()
+    assert q_dcs.pop().is_some()
+    let exit_flood: Vec<u8> = concat_bytes(std.bytes.of_str("%output %0 "), Vec.filled<u8>(70u64 * 1024u64, 122u8))
+    exit_flood.push_bytes(std.bytes.of_str("\n%exit\n\x1b\\\n"))
+    assert (try q_dcs.push(term_pkt(exit_flood))).is_ok()
+    assert q_dcs.flush_terminal_on_interrupt() >= 70u64 * 1024u64
+    assert drain_term_bytes(mut q_dcs) == std.bytes.of_str("%exit\n\x1b\\\n")
+    let plain_after: Vec<u8> = concat_bytes(std.bytes.of_str("first line\n"), Vec.filled<u8>(70u64 * 1024u64, 112u8))
+    plain_after.push_bytes(std.bytes.of_str("\n%Cpu(s): 1.0 us\nlast line\n"))
+    assert (try q_dcs.push(term_pkt(plain_after))).is_ok()
+    assert drain_term_bytes(mut q_dcs) == plain_after
+
+    // #900: plain `%exit` line outside control mode does not enter tmux control mode
+    let q_900: et_core.flow_control.OutputQueue = make_big_queue()
+    assert (try q_900.push(term_pkt(std.bytes.of_str("$ printf '%%exit\\n'\n%exit\n")))).is_ok()
+    assert q_900.pop().is_some()
+    let flood900: Vec<u8> = concat_bytes(Vec.filled<u8>(70u64 * 1024u64, 120u8), std.bytes.of_str("\n%Cpu(s): 1.0 us\n"))
+    assert (try q_900.push(term_pkt(flood900))).is_ok()
+    assert q_900.flush_terminal_on_interrupt() == flood900.len()
+    assert drain_term_bytes(mut q_900).is_empty()
+
+    // #930: stale tmux -CC latch guard — `%end` arms latch, then plain test log with blank lines
+    // and `%done` lines MUST NOT be reordered!
+    let q_930: et_core.flow_control.OutputQueue = make_big_queue()
+    assert (try q_930.push(term_pkt(std.bytes.of_str("%end 1 1 0\n")))).is_ok()
+    assert q_930.pop().is_some()
+    let test_log: Vec<u8> = concat_bytes(
+        std.bytes.of_str("running 100 tests\n\n"),
+        Vec.filled<u8>(70u64 * 1024u64, 97u8),
+    )
+    test_log.push_bytes(std.bytes.of_str("\nplain output line\n%done\ntest result: ok.\n"))
+    assert !et_core.output_interrupt.tmux_cc_lines_are_control(test_log)
+    assert (try q_930.push(term_pkt(test_log))).is_ok()
+    assert drain_term_bytes(mut q_930) == test_log
+}
+
+// ── OutputWindow tests & Link simulations ────────────────────────────────────
+
+priv fn unacked_bytes(seq: i64, acked: i64) -> u64 {
+    (seq - acked).to_u64() * WIN_PACKET
+}
+
+priv fn write_win(
+    mut win: et_core.output_window.OutputWindow,
+    mut seq: i64,
+    count: u64,
+    terminal: bool,
+    now_ns: u64,
+) {
+    let i: u64 = 0u64
+    while i < count {
+        seq += 1i64
+        win.on_write(et_core.output_window.WriteEvent {
+            sequence: seq,
+            payload_len: WIN_PACKET,
+            terminal,
+            carries_ack: false,
+            now_ns,
+        })
+        i += 1u64
+    }
+}
+
+priv fn armed_win(now_ns: u64) -> (et_core.output_window.OutputWindow, i64) {
+    let win: et_core.output_window.OutputWindow = et_core.output_window.OutputWindow.new()
+    win.on_write(et_core.output_window.WriteEvent {
+        sequence: 1i64,
+        payload_len: 8u64,
+        terminal: false,
+        carries_ack: true,
+        now_ns,
+    })
+    let seq: i64 = 1i64
+    let outstanding: u64 = win.window() / WIN_PACKET + 1u64
+    write_win(mut win, mut seq, outstanding + 1u64, true, now_ns)
+    win.on_ack(2i64, unacked_bytes(seq, 2i64), now_ns)
+    assert win.is_armed()
+    (move win, seq)
+}
+
+@derive(Copy)
+priv struct InFlightEntry {
+    at_ns: u64,
+    seq: i64,
+}
+
+priv struct SimLink {
+    win: et_core.output_window.OutputWindow,
+    now_ns: u64,
+    one_way_ns: u64,
+    link_rate: u64,
+    console_rate: Option<u64>,
+    receive_limit: u64,
+    sequence: i64,
+    link_free_ns: u64,
+    in_flight: std.VecDeque<InFlightEntry>,
+    received: std.VecDeque<i64>,
+    read: i64,
+    console_budget: u64,
+    since_ack: u64,
+    acks: std.VecDeque<InFlightEntry>,
+    acknowledged: i64,
+    read_bytes: u64,
+    max_unread_bounded: u64,
+}
+
+priv fn SimLink.new(
+    one_way_ns: u64,
+    link_rate: u64,
+    console_rate: Option<u64>,
+    receive_limit: u64,
+) -> SimLink {
+    let win: et_core.output_window.OutputWindow = et_core.output_window.OutputWindow.new()
+    win.seed_round_trip_ns(one_way_ns * 2u64)
+    SimLink {
+        win: move win,
+        now_ns: 0u64,
+        one_way_ns,
+        link_rate,
+        console_rate,
+        receive_limit,
+        sequence: 0i64,
+        link_free_ns: 0u64,
+        in_flight: std.VecDeque.new<InFlightEntry>(),
+        received: std.VecDeque.new<i64>(),
+        read: 0i64,
+        console_budget: 0u64,
+        since_ack: 0u64,
+        acks: std.VecDeque.new<InFlightEntry>(),
+        acknowledged: 0i64,
+        read_bytes: 0u64,
+        max_unread_bounded: 0u64,
+    }
+}
+
+priv fn SimLink.run(mut s: SimLink, step_ns: u64, until_ns: u64) {
+    let unsent_limit_ns: u64 = 32u64 * 1024u64 * 1_000_000_000u64 / s.link_rate
+    let serialize_ns: u64 = WIN_PACKET * 1_000_000_000u64 / s.link_rate
+    let step_budget: u64 = match s.console_rate {
+        .Some(rate) => et_core.output_window.mul_div_u64(rate, step_ns, 1_000_000_000u64),
+        .None => std.u64.MAX,
+    }
+    let max_budget: u64 = if step_budget > std.u64.MAX - WIN_PACKET {
+        std.u64.MAX
+    } else {
+        step_budget + WIN_PACKET
+    }
+
+    while s.now_ns < until_ns {
+        s.now_ns += step_ns
+        while s.in_flight.front() is .Some(entry) {
+            if entry.at_ns > s.now_ns { break }
+            let .Some(popped) = s.in_flight.pop_front() else { break }
+            s.received.push_back(popped.seq)
+        }
+        let added_budget: u64 = if step_budget > std.u64.MAX - s.console_budget {
+            std.u64.MAX
+        } else {
+            s.console_budget + step_budget
+        }
+        s.console_budget = std.num.min<u64>(added_budget, max_budget)
+        while s.console_budget >= WIN_PACKET {
+            let .Some(seq) = s.received.pop_front() else {
+                s.console_budget = std.num.min<u64>(s.console_budget, WIN_PACKET)
+                break
+            }
+            s.console_budget -= WIN_PACKET
+            s.read = seq
+            s.read_bytes += WIN_PACKET
+            s.since_ack += WIN_PACKET
+            if s.since_ack >= ACK_INT {
+                s.since_ack = 0u64
+                s.acks.push_back(InFlightEntry { at_ns: s.now_ns + s.one_way_ns, seq: s.read })
+            }
+        }
+        while s.acks.front() is .Some(ae) {
+            if ae.at_ns > s.now_ns { break }
+            let .Some(popped) = s.acks.pop_front() else { break }
+            s.acknowledged = popped.seq
+            s.win.on_ack(popped.seq, unacked_bytes(s.sequence, popped.seq), s.now_ns)
+        }
+        while true {
+            let link_rem: u64 = if s.link_free_ns > s.now_ns { s.link_free_ns - s.now_ns } else { 0u64 }
+            if link_rem >= unsent_limit_ns { break }
+            if unacked_bytes(s.sequence, s.read) >= s.receive_limit { break }
+            if s.win.blocked(s.acknowledged, unacked_bytes(s.sequence, s.acknowledged), s.now_ns).is_some() {
+                break
+            }
+            s.sequence += 1i64
+            s.win.on_write(et_core.output_window.WriteEvent {
+                sequence: s.sequence,
+                payload_len: WIN_PACKET,
+                terminal: true,
+                carries_ack: s.sequence == 1i64,
+                now_ns: s.now_ns,
+            })
+            let base: u64 = std.num.max<u64>(s.link_free_ns, s.now_ns)
+            s.link_free_ns = base + serialize_ns
+            s.in_flight.push_back(InFlightEntry { at_ns: s.link_free_ns + s.one_way_ns, seq: s.sequence })
+        }
+        if s.win.is_armed() {
+            let unread: u64 = unacked_bytes(s.sequence, s.read) - s.in_flight.len() * WIN_PACKET
+            if unread > s.max_unread_bounded {
+                s.max_unread_bounded = unread
+            }
+        }
+    }
+}
+
+test "output_window: arming, forwarding isolation, patience, new transport, and payload" {
+    let t0: u64 = 1_000_000_000u64
+
+    // Never-acking peer is never bounded
+    let w_na: et_core.output_window.OutputWindow = et_core.output_window.OutputWindow.new()
+    let s_na: i64 = 0i64
+    write_win(mut w_na, mut s_na, 4096u64, true, t0)
+    assert w_na.blocked(0i64, unacked_bytes(s_na, 0i64), t0).is_none()
+
+    // Pre-ack before client read ours doesn't arm
+    let w_pre: et_core.output_window.OutputWindow = et_core.output_window.OutputWindow.new()
+    let s_pre: i64 = 0i64
+    write_win(mut w_pre, mut s_pre, 256u64, true, t0)
+    w_pre.on_ack(1i64, unacked_bytes(s_pre, 1i64), t0)
+    s_pre += 1i64
+    w_pre.on_write(et_core.output_window.WriteEvent {
+        sequence: s_pre,
+        payload_len: 8u64,
+        terminal: false,
+        carries_ack: true,
+        now_ns: t0,
+    })
+    write_win(mut w_pre, mut s_pre, 256u64, true, t0)
+    w_pre.on_ack(2i64, unacked_bytes(s_pre, 2i64), t0)
+    assert !w_pre.is_armed()
+    assert w_pre.blocked(2i64, unacked_bytes(s_pre, 2i64), t0).is_none()
+
+    // Armed window bounds at ACK_INTERVAL + MIN_PIPE_BYTES
+    let (w_arm, seq_arm) = armed_win(t0)
+    let lim: u64 = w_arm.window()
+    assert lim == ACK_INT + et_core.output_window.MIN_PIPE_BYTES
+    assert w_arm.blocked(2i64, lim, t0) == .Some(t0 + et_core.output_window.PATIENCE_NS)
+    w_arm.on_ack(seq_arm - 1i64, WIN_PACKET, t0)
+    assert w_arm.blocked(seq_arm - 1i64, WIN_PACKET, t0).is_none()
+    assert w_arm.blocked(seq_arm - 1i64, lim - 1u64, t0).is_none()
+
+    // Drained-only client stays unbounded
+    let w_dr: et_core.output_window.OutputWindow = et_core.output_window.OutputWindow.new()
+    w_dr.on_write(et_core.output_window.WriteEvent { sequence: 1i64, payload_len: 8u64, carries_ack: true, now_ns: t0 })
+    let s_dr: i64 = 1i64
+    let r_i: u64 = 0u64
+    while r_i < 8u64 {
+        write_win(mut w_dr, mut s_dr, 128u64, true, t0)
+        w_dr.on_ack(s_dr - 2i64, unacked_bytes(s_dr, s_dr - 2i64), t0)
+        r_i += 1u64
+    }
+    assert w_dr.peer_reads_acks()
+    assert !w_dr.is_armed()
+
+    // Forwarded data does not hold terminal output
+    let (w_fw, s_fw) = armed_win(t0)
+    write_win(mut w_fw, mut s_fw, 1u64, true, t0)
+    w_fw.on_ack(s_fw, 0u64, t0)
+    let acked_fw: i64 = s_fw
+    write_win(mut w_fw, mut s_fw, 256u64, false, t0)
+    assert w_fw.blocked(acked_fw, unacked_bytes(s_fw, acked_fw), t0).is_none()
+    let fill: u64 = w_fw.window() / WIN_PACKET
+    write_win(mut w_fw, mut s_fw, fill, true, t0)
+    assert w_fw.blocked(acked_fw, unacked_bytes(s_fw, acked_fw), t0).is_some()
+
+    // Stalled ack releases after PATIENCE_NS and re-arms on advance
+    let (w_st, s_st) = armed_win(t0)
+    let held: u64 = unacked_bytes(s_st, 2i64)
+    assert w_st.blocked(2i64, held, t0) == .Some(t0 + et_core.output_window.PATIENCE_NS)
+    assert w_st.blocked(2i64, held, t0 + et_core.output_window.PATIENCE_NS / 2u64) == .Some(t0 + et_core.output_window.PATIENCE_NS)
+    let exp: u64 = t0 + et_core.output_window.PATIENCE_NS
+    assert w_st.blocked(2i64, held, exp).is_none()
+    assert w_st.blocked(2i64, held * 4u64, exp).is_none()
+    w_st.on_ack(3i64, held * 4u64, exp)
+    assert w_st.blocked(3i64, held * 4u64, exp) == .Some(exp + et_core.output_window.PATIENCE_NS)
+
+    // New transport is unbounded until its first ack
+    let (w_nt, s_nt) = armed_win(t0)
+    let rec_nt: et_core.output_window.OutputWindow = w_nt.for_new_transport()
+    let held_nt: u64 = unacked_bytes(s_nt, 2i64)
+    assert rec_nt.blocked(2i64, held_nt, t0).is_none()
+    rec_nt.on_ack(3i64, held_nt, t0)
+    assert rec_nt.blocked(3i64, held_nt, t0).is_some()
+
+    // unacknowledged_payload excludes 18B framing per packet
+    let wire_10: i64 = 10i64 * (100i64 + 18i64)
+    assert et_core.output_window.unacknowledged_payload(5i64, wire_10, 15i64) == 1000u64
+    assert et_core.output_window.unacknowledged_payload(5i64, 0i64, 15i64) == 0u64
+
+    // Seeded RTT prevents queued client from bloating window
+    let w_sd: et_core.output_window.OutputWindow = et_core.output_window.OutputWindow.new()
+    w_sd.seed_round_trip_ns(100_000u64) // 100 us
+    let s_sd: i64 = 0i64
+    let rnd: u64 = 0u64
+    while rnd < 64u64 {
+        let now: u64 = t0 + 5_000_000u64 * rnd
+        write_win(mut w_sd, mut s_sd, 32u64, true, now)
+        let acked: i64 = s_sd - 32i64
+        if acked > 0i64 {
+            w_sd.on_ack(acked, unacked_bytes(s_sd, acked), now + 50_000_000u64)
+        }
+        rnd += 1u64
+    }
+    assert w_sd.window() == ACK_INT + et_core.output_window.MIN_PIPE_BYTES
+}
+
+test "output_window: Link simulations (console-bound, long fat 1Gbps, slow console)" {
+    // 1. Console-bound client (100 MB/s on 25us link)
+    let console1: u64 = 100_000_000u64
+    let link1: SimLink = SimLink.new(25_000u64, 10_000_000_000u64, .Some(console1), 8u64 * 1024u64 * 1024u64)
+    link1.run(10_000u64, 100_000_000u64)
+    assert link1.win.is_armed()
+    link1.max_unread_bounded = 0u64
+    let read1_before: u64 = link1.read_bytes
+    link1.run(10_000u64, 400_000_000u64)
+    assert link1.win.window() == ACK_INT + et_core.output_window.MIN_PIPE_BYTES
+    assert link1.max_unread_bounded <= link1.win.window() + WIN_PACKET
+    let rate1: u64 = (link1.read_bytes - read1_before) * 1000u64 / 300u64
+    assert rate1 >= console1 * 95u64 / 100u64
+
+    // 2. Long fat path (1 Gbit/s at 100ms RTT -> 12.5 MB BDP)
+    let rate2: u64 = 125_000_000u64
+    let link2: SimLink = SimLink.new(50_000_000u64, rate2, .None, 64u64 * 1024u64 * 1024u64)
+    link2.run(100_000u64, 2_000_000_000u64)
+    assert link2.win.is_armed()
+    let read2_before: u64 = link2.read_bytes
+    link2.run(100_000u64, 3_000_000_000u64)
+    assert link2.win.window() >= 12_500_000u64
+    let delivered2: u64 = link2.read_bytes - read2_before
+    assert delivered2 >= rate2 * 95u64 / 100u64
+
+    // 3. Slow console (2 MB/s) on 50ms path carrying 14 MB/s
+    let console3: u64 = 2_000_000u64
+    let link3: SimLink = SimLink.new(25_000_000u64, 14_000_000u64, .Some(console3), 16u64 * 1024u64 * 1024u64)
+    link3.run(100_000u64, 6_000_000_000u64)
+    assert link3.win.is_armed()
+    link3.max_unread_bounded = 0u64
+    let read3_before: u64 = link3.read_bytes
+    link3.run(100_000u64, 10_000_000_000u64)
+    assert link3.max_unread_bounded <= ACK_INT + et_core.output_window.MIN_PIPE_BYTES + WIN_PACKET
+    let rate3: u64 = (link3.read_bytes - read3_before) / 4u64
+    assert rate3 >= console3 * 95u64 / 100u64
+}

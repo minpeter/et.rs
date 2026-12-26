@@ -1,0 +1,1891 @@
+/// Session table, active session state, dual-lane flow control, single-flight recovery,
+/// and non-blocking `TerminalBridge` (direct PTY/pipe sessions, jumphost relay, port
+/// forwarding, X11, `#930` stale tmux `-CC` latch guard, `#934` `TERMINAL_SOCKET_CONNECT`,
+/// `#942` replacement shutdown, and `#944` binary-safe `-T` pipe mode).
+namespace et_server.session
+
+pub const DEFAULT_CONNECTED_QUEUE_LIMIT: u64 = 1_048_576u64
+pub const DEFAULT_DISCONNECTED_QUEUE_LIMIT: u64 = 67_108_864u64
+pub const FLOW_CONTROL_QUEUE_LIMIT: u64 = 65_536u64
+pub const CLIENT_CLOSE_GRACE_NS: u64 = 1_000_000_000u64
+pub const CLIENT_CLOSE_MAX_DRAIN_NS: u64 = 15_000_000_000u64
+
+priv const WAKE_TOKEN: u64 = 1u64
+priv const CLIENT_TOKEN: u64 = 2u64
+priv const TERMINAL_TOKEN: u64 = 3u64
+priv const FIRST_SOCKCONN_TOKEN: u64 = 100u64
+priv const IDLE_POLL_NS: u64 = 250_000_000u64
+priv const FORWARD_ACTIVE_POLL_NS: u64 = 2_000_000u64
+
+@derive(std.Eq, std.Show, Copy)
+pub enum SessionState {
+    Registered,
+    Starting,
+    Active,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum BridgeMode {
+    Terminal { framing: et_net.local_ipc.RouterFraming, socket_connect: bool },
+    Jumphost,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum PeerProof {
+    Handshake,
+    Required,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum SessionError {
+    Shutdown,
+    RecoverBusy,
+    ObsoleteRegistration,
+    NotActive,
+    Unavailable,
+    Conn { err: et_net.connection.ConnError },
+    Local { err: et_net.local_ipc.LocalPacketError },
+    Io { kind: std.sys.IoKind },
+}
+
+// ── Flow Control & Interrupt State ───────────────────────────────────────────
+
+pub struct FlowControlState {
+    pub queue: et_core.flow_control.OutputQueue,
+    pub explicit_flow_control: bool,
+    pub connected_limit: u64,
+    pub disconnected_limit: u64,
+    pub pipe_mode: bool,
+    priv interrupt_input: et_core.output_interrupt.InterruptInput,
+}
+
+pub fn FlowControlState.new(
+    flowcontrol: Option<i32>,
+    pipe_mode: bool,
+) -> FlowControlState {
+    let mode_opt: Option<et_core.proto.FlowControlMode> = match flowcontrol {
+        .Some(raw) => et_core.proto.FlowControlMode.from_i32(raw),
+        .None => .None,
+    }
+    let explicit: bool = match mode_opt {
+        .Some(.Backpressure) => true,
+        .Some(.Discard) => true,
+        _ => false,
+    }
+    let queue_mode: et_core.flow_control.QueueMode = match mode_opt {
+        .Some(.Discard) => et_core.flow_control.QueueMode.Discard,
+        _ => et_core.flow_control.QueueMode.Backpressure,
+    }
+    let connected_limit: u64 = if explicit {
+        FLOW_CONTROL_QUEUE_LIMIT
+    } else {
+        DEFAULT_CONNECTED_QUEUE_LIMIT
+    }
+    let disconnected_limit: u64 = if explicit {
+        FLOW_CONTROL_QUEUE_LIMIT
+    } else {
+        DEFAULT_DISCONNECTED_QUEUE_LIMIT
+    }
+    FlowControlState {
+        queue: et_core.flow_control.OutputQueue.new(queue_mode, connected_limit),
+        explicit_flow_control: explicit,
+        connected_limit,
+        disconnected_limit,
+        pipe_mode,
+        interrupt_input: et_core.output_interrupt.InterruptInput.new(),
+    }
+}
+
+pub fn FlowControlState.set_connected(mut f: FlowControlState, connected: bool) {
+    let limit: u64 = if connected { f.connected_limit } else { f.disconnected_limit }
+    f.queue.set_limit(limit)
+}
+
+pub fn FlowControlState.can_read_terminal(f: FlowControlState) -> bool {
+    f.queue.can_accept_terminal(et_core.flow_control.COALESCED_TERMINAL_BYTES + 64u64)
+}
+
+/// Inspect client `TerminalBuffer` input bytes for an interrupt (`Ctrl-C`/`Ctrl-Z`/`Ctrl-\`
+/// or tmux control-mode `send-keys C-c`).
+///
+/// Enforces EternalTerminal `#944`: in pipe mode (`no_pty == true`, e.g. `et -T` or jumphost
+/// `-T`), binary stdin bytes MUST NEVER trigger output queue flushing.
+/// Enforces EternalTerminal `#930`: delegates to `OutputQueue.flush_terminal_on_interrupt`
+/// which preserves the stale tmux `-CC` latch guard.
+pub fn FlowControlState.note_client_terminal_input(
+    mut f: FlowControlState,
+    payload: [u8],
+) -> u64 {
+    if f.pipe_mode {
+        return 0u64
+    }
+    match et_core.packet.decode_terminal_buffer(payload) {
+        .Some(span) => {
+            if f.interrupt_input.feed(payload[span.start..span.end])
+                && f.queue.terminal_bytes() >= et_core.output_interrupt.FLUSH_THRESHOLD
+            {
+                return f.queue.flush_terminal_on_interrupt()
+            }
+            0u64
+        }
+        .None => {
+            let msg: et_core.proto.TerminalBuffer =
+                match try et_core.proto.TerminalBuffer.decode(payload) {
+                    .Ok(m) => move m,
+                    .Err(_) => return 0u64,
+                }
+            let .Some(b) = msg.buffer else { return 0u64 }
+            if f.interrupt_input.feed(b)
+                && f.queue.terminal_bytes() >= et_core.output_interrupt.FLUSH_THRESHOLD
+            {
+                return f.queue.flush_terminal_on_interrupt()
+            }
+            0u64
+        }
+    }
+}
+
+// ── ActiveSession & Single-Flight Recovery ───────────────────────────────────
+
+priv struct ActiveSessionInner {
+    conn: et_net.connection.Connection,
+    flow: FlowControlState,
+    recovering: bool,
+    recover_hold: Vec<et_core.packet.Packet>,
+    disconnected_since_ns: Option<u64>,
+    disconnect_timeout_ns: Option<u64>,
+    supports_exit_status: bool,
+    kill_requested: bool,
+    shutdown: bool,
+    transport_generation: u64,
+    reconnected_pending: bool,
+    wake_r: i32,
+    wake_w: i32,
+    closed: bool,
+}
+
+/// Thread-safe handle to a live ET session (`linear`: call `ActiveSessionHandle.release(move h)`).
+pub linear struct ActiveSessionHandle {
+    priv inner: std.sync.Shared<std.sync.Mutex<ActiveSessionInner>>,
+    priv wake_w: i32,
+}
+
+/// Single-flight recovery permit returned by `ActiveSessionHandle.try_begin_recover`.
+/// Must be consumed with `complete` or `abort`.
+pub linear struct RecoveryPermit {
+    priv session: ActiveSessionHandle,
+    priv candidate: et_net.connection.Connection,
+}
+
+priv fn signal_wake_fd(wake_w: i32) needs { std.os.Libc } {
+    if wake_w >= 0i32 {
+        let byte: [u8; 1] = [1u8]
+        let _w: Result<u64, std.os.Errno> = try et_net.send_raw(wake_w, byte)
+    }
+}
+
+priv fn drain_wake_fd(wake_r: i32) needs { std.os.Libc } {
+    let buf: [u8; 64] = [0u8; 64]
+    while true {
+        let res: Result<u64, std.os.Errno> = try et_net.recv_raw(wake_r, mut buf)
+        match res {
+            .Ok(0u64) => break,
+            .Ok(_) => continue,
+            .Err(_) => break,
+        }
+    }
+}
+
+priv fn drop_active_inner(
+    move inner: ActiveSessionInner,
+) needs { std.os.Libc, et_sys.posix.EtSys } {
+    inner.conn.close()
+    if inner.wake_r >= 0i32 {
+        et_sys.posix.close_quiet(inner.wake_r)
+    }
+    if inner.wake_w >= 0i32 {
+        et_sys.posix.close_quiet(inner.wake_w)
+    }
+}
+
+priv fn wake_pair_raw() -> (i32, i32) needs { std.sys.Unix } fails { std.sys.IoError } {
+    let (r_fd, w_fd): (std.os.Fd, std.os.Fd) = et_net.local_ipc.wake_pair()?
+    (std.os.into_raw(move r_fd), std.os.into_raw(move w_fd))
+}
+
+/// Create a new `ActiveSessionHandle` taking ownership of `conn`.
+pub fn ActiveSessionHandle.new(
+    move conn: et_net.connection.Connection,
+    flowcontrol: Option<i32>,
+    pipe_mode: bool,
+) -> ActiveSessionHandle needs { std.sys.Unix, std.os.Libc, et_sys.posix.EtSys } fails { SessionError } {
+    let pair_res: Result<(i32, i32), std.sys.IoError> = try wake_pair_raw()
+    let (wake_r, wake_w): (i32, i32) = match pair_res {
+        .Ok(p) => p,
+        .Err(e) => {
+            conn.close()
+            fail SessionError.Io { kind: e.kind }
+        }
+    }
+
+    let flow: FlowControlState = FlowControlState.new(flowcontrol, pipe_mode)
+    if flow.explicit_flow_control {
+        let _mob: Result<(), et_net.connection.ConnError> = try conn.minimize_output_buffering()
+        conn.bound_unacknowledged_output()
+    }
+    let inner: ActiveSessionInner = ActiveSessionInner {
+        conn: move conn,
+        flow: move flow,
+        recovering: false,
+        recover_hold: Vec.new<et_core.packet.Packet>(),
+        disconnected_since_ns: .None,
+        disconnect_timeout_ns: .None,
+        supports_exit_status: false,
+        kill_requested: false,
+        shutdown: false,
+        transport_generation: 1u64,
+        reconnected_pending: false,
+        wake_r,
+        wake_w,
+        closed: false,
+    }
+    ActiveSessionHandle {
+        inner: std.sync.Shared.new_mutex(move inner),
+        wake_w,
+    }
+}
+
+pub fn ActiveSessionHandle.share(h: ActiveSessionHandle) -> ActiveSessionHandle {
+    ActiveSessionHandle {
+        inner: h.inner.share(),
+        wake_w: h.wake_w,
+    }
+}
+
+pub fn ActiveSessionHandle.release(
+    move h: ActiveSessionHandle,
+) needs { std.os.Libc, et_sys.posix.EtSys } {
+    let ActiveSessionHandle { inner, wake_w: _ } = move h
+    std.sync.Shared.release_mutex_with(move inner, { move s =>
+        drop_active_inner(move s)
+    })
+}
+
+pub fn ActiveSessionHandle.set_supports_exit_status(h: ActiveSessionHandle, on: bool) {
+    std.sync.Shared.with_mutex(h.inner, { mut s =>
+        s.supports_exit_status = on
+    })
+}
+
+pub fn ActiveSessionHandle.set_disconnect_timeout_seconds(
+    h: ActiveSessionHandle,
+    seconds: i32,
+) {
+    std.sync.Shared.with_mutex(h.inner, { mut s =>
+        if seconds > 0i32 {
+            s.disconnect_timeout_ns = .Some(seconds.to_u64() * et_net.NS_PER_SEC)
+        } else {
+            s.disconnect_timeout_ns = .None
+        }
+    })
+}
+
+pub fn ActiveSessionHandle.seed_output_round_trip_ns(
+    h: ActiveSessionHandle,
+    rtt_ns: u64,
+) {
+    std.sync.Shared.with_mutex(h.inner, { mut s =>
+        s.conn.seed_output_round_trip_ns(rtt_ns)
+    })
+}
+
+pub fn ActiveSessionHandle.transport_generation(h: ActiveSessionHandle) -> u64 {
+    std.sync.Shared.with_mutex(h.inner, { mut s =>
+        s.transport_generation
+    })
+}
+
+pub fn ActiveSessionHandle.is_shutdown(h: ActiveSessionHandle) -> bool {
+    std.sync.Shared.with_mutex(h.inner, { mut s =>
+        s.shutdown
+    })
+}
+
+pub fn ActiveSessionHandle.request_kill(h: ActiveSessionHandle) {
+    std.sync.Shared.with_mutex(h.inner, { mut s =>
+        s.kill_requested = true
+    })
+}
+
+pub fn ActiveSessionHandle.kill_requested(h: ActiveSessionHandle) -> bool {
+    std.sync.Shared.with_mutex(h.inner, { mut s =>
+        s.kill_requested
+    })
+}
+
+/// Queue a packet for delivery to the client and wake the session bridge.
+pub fn ActiveSessionHandle.send_packet(
+    h: ActiveSessionHandle,
+    header: u8,
+    payload: [u8],
+) needs { std.os.Libc } fails { SessionError } {
+    let copy: Vec<u8> = Vec.with_capacity<u8>(payload.len)
+    copy.push_bytes(payload)
+    let pkt: et_core.packet.Packet = et_core.packet.Packet.new(header, move copy)
+    let res: Result<(), SessionError> = std.sync.Shared.with_mutex(h.inner, { mut s =>
+        if s.shutdown {
+            .Err(SessionError.Shutdown)
+        } else if s.recovering {
+            s.recover_hold.push(move pkt)
+            .Ok({})
+        } else {
+            let push_res: Result<(), et_core.flow_control.QueuePushError> =
+                try s.flow.queue.push(move pkt)
+            match push_res {
+                .Ok(_) => .Ok({}),
+                .Err(_) => .Err(SessionError.Unavailable),
+            }
+        }
+    })
+    match res {
+        .Ok(_) => signal_wake_fd(h.wake_w),
+        .Err(e) => fail e,
+    }
+}
+
+/// Request immediate teardown of this active session and wake its bridge loop.
+pub fn ActiveSessionHandle.shutdown(
+    h: ActiveSessionHandle,
+) needs { std.os.Libc } {
+    std.sync.Shared.with_mutex(h.inner, { mut s =>
+        s.shutdown = true
+        let _sd: Result<(), et_net.connection.ConnError> = try s.conn.shutdown()
+    })
+    signal_wake_fd(h.wake_w)
+}
+
+/// Reserve the single-flight recovery slot and snapshot a candidate connection onto `new_fd`
+/// under lock so the network recovery handshake can run completely off-lock.
+/// On failure, `new_fd` is NOT closed (caller retains ownership).
+pub fn ActiveSessionHandle.try_begin_recover(
+    h: ActiveSessionHandle,
+    new_fd: i32,
+) -> RecoveryPermit needs { std.os.Libc, et_sys.posix.EtSys } fails { SessionError } {
+    let cand_res: Result<et_net.connection.Connection, SessionError> =
+        std.sync.Shared.with_mutex(h.inner, { mut s =>
+            if s.shutdown {
+                .Err(SessionError.Shutdown)
+            } else if s.recovering {
+                .Err(SessionError.RecoverBusy)
+            } else {
+                s.recovering = true
+                .Ok(s.conn.prepare_recovery_candidate_raw(new_fd))
+            }
+        })
+    let candidate: et_net.connection.Connection = match move cand_res {
+        .Ok(c) => move c,
+        .Err(e) => fail e,
+    }
+    RecoveryPermit {
+        session: h.share(),
+        candidate: move candidate,
+    }
+}
+
+/// Complete the single-flight recovery off-lock (sequence/catchup exchange, optional legacy
+/// peer auth, initial live KeepAlive ACK), then swap the recovered transport into the live
+/// session and wake its `TerminalBridge`.
+pub fn RecoveryPermit.complete(
+    move permit: RecoveryPermit,
+    timeout_ns: u64,
+    exchange: et_net.connection.RecoveryExchange,
+    proof: PeerProof,
+) needs { std.os.Libc, et_sys.posix.EtSys, et_sys.sodium.Sodium } fails { SessionError } {
+    let RecoveryPermit { session, candidate } = move permit
+
+    let hs_res: Result<u64, et_net.connection.ConnError> =
+        try candidate.run_recovery_handshake_with(timeout_ns, exchange)
+    if hs_res is .Err(err) {
+        candidate.close()
+        std.sync.Shared.with_mutex(session.inner, { mut s => s.recovering = false })
+        signal_wake_fd(session.wake_w)
+        session.release()
+        fail SessionError.Conn { err }
+    }
+
+    if proof == PeerProof.Required {
+        let auth_res: Result<(), et_net.connection.ConnError> =
+            try candidate.authenticate_peer(timeout_ns)
+        if auth_res is .Err(err) {
+            candidate.close()
+            std.sync.Shared.with_mutex(session.inner, { mut s => s.recovering = false })
+            signal_wake_fd(session.wake_w)
+            session.release()
+            fail SessionError.Conn { err }
+        }
+    }
+
+    // Send an immediate live KeepAlive ACK carrying responder reader sequence.
+    let ack_bytes: [u8; 8] = candidate.keepalive_ack()
+    let ack_dl: u64 = et_net.deadline_after(std.perf.now_ns(), timeout_ns)
+    let ack_res: Result<(), et_net.connection.ConnError> = try candidate.write_packet_live_until(
+        et_core.proto.TerminalPacketType.KeepAlive.to_u8(),
+        ack_bytes,
+        ack_dl,
+    )
+    if ack_res is .Err(err) {
+        candidate.close()
+        std.sync.Shared.with_mutex(session.inner, { mut s => s.recovering = false })
+        signal_wake_fd(session.wake_w)
+        session.release()
+        fail SessionError.Conn { err }
+    }
+
+    let installed: bool = std.sync.Shared.with_mutex(session.inner, { mut s =>
+        s.recovering = false
+        if s.shutdown {
+            candidate.close()
+            false
+        } else {
+            s.conn.install_recovered(move candidate)
+            s.disconnected_since_ns = .None
+            s.transport_generation += 1u64
+            s.reconnected_pending = true
+            s.flow.set_connected(true)
+            let held: Vec<et_core.packet.Packet> =
+                std.mem.take<Vec<et_core.packet.Packet>>(mut s.recover_hold)
+            let i: u64 = 0u64
+            while i < held.len() {
+                let pkt: et_core.packet.Packet = held[i].clone()
+                let _p: Result<(), et_core.flow_control.QueuePushError> =
+                    try s.flow.queue.push(move pkt)
+                i += 1u64
+            }
+            true
+        }
+    })
+    signal_wake_fd(session.wake_w)
+    session.release()
+    if !installed {
+        fail SessionError.Shutdown
+    }
+}
+
+/// Abort a reserved recovery permit without modifying the live session.
+pub fn RecoveryPermit.abort(
+    move permit: RecoveryPermit,
+) needs { std.os.Libc, et_sys.posix.EtSys } {
+    let RecoveryPermit { session, candidate } = move permit
+    candidate.close()
+    std.sync.Shared.with_mutex(session.inner, { mut s =>
+        s.recovering = false
+    })
+    signal_wake_fd(session.wake_w)
+    session.release()
+}
+
+// ── SessionTable (HashDoS-safe SecureMap + Linear Active Slot Table) ─────────
+
+priv struct SessionSlotMeta {
+    identity: et_server.registry.RegistrationIdentity,
+    state: SessionState,
+    starting_fd: i32,
+    active_slot_id: Option<u64>,
+    terminal_disconnected: bool,
+}
+
+priv linear struct ActiveSlotEntry {
+    slot_id: u64,
+    handle: ActiveSessionHandle,
+}
+
+/// Claim outcome for an authenticated client connection.
+pub enum SessionClaim {
+    New {
+        identity: et_server.registry.RegistrationIdentity,
+        replaced: Option<ActiveSessionHandle>,
+    },
+    Returning {
+        session: ActiveSessionHandle,
+    },
+}
+
+/// HashDoS-safe session state table backed by `std.SecureMap` + linear active handle storage.
+pub linear struct SessionTable {
+    priv slots: std.SecureMap<str, SessionSlotMeta>,
+    priv active: Vec<ActiveSlotEntry>,
+    priv next_slot_id: u64,
+}
+
+pub fn SessionTable.new() -> SessionTable needs { std.sys.Random } fails { SessionError } {
+    let slots: std.SecureMap<str, SessionSlotMeta> = try {
+        std.SecureMap.new<str, SessionSlotMeta>()?
+    } catch {
+        e => fail SessionError.Io { kind: e.kind }
+    }
+    SessionTable {
+        slots: move slots,
+        active: Vec.new_linear<ActiveSlotEntry>(),
+        next_slot_id: 1u64,
+    }
+}
+
+priv fn find_active_index(v: Vec<ActiveSlotEntry>, slot_id: u64) -> Option<u64> {
+    let view: [ActiveSlotEntry] = std.Vec.view_linear<ActiveSlotEntry>(v)
+    let i: u64 = 0u64
+    while i < view.len {
+        if view[i].slot_id == slot_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn remove_active_slot(
+    mut t: SessionTable,
+    slot_id: u64,
+) -> Option<ActiveSessionHandle> {
+    let .Some(idx) = find_active_index(t.active, slot_id) else {
+        return .None
+    }
+    let rem_res: Result<ActiveSlotEntry, std.NotFound> =
+        try std.Vec.swap_remove<ActiveSlotEntry>(mut t.active, idx)
+    match move rem_res {
+        .Ok(entry) => {
+            let ActiveSlotEntry { slot_id: _, handle } = move entry
+            .Some(move handle)
+        }
+        .Err(_) => .None,
+    }
+}
+
+pub fn SessionTable.state(t: SessionTable, id: str) -> Option<SessionState> {
+    match t.slots.get_view_str(id) {
+        .Some(meta) => .Some(meta.state),
+        .None => .None,
+    }
+}
+
+pub fn SessionTable.active(t: SessionTable, id: str) -> Option<ActiveSessionHandle> {
+    let slot_id: u64 = match t.slots.get_view_str(id) {
+        .Some(meta) => match meta.active_slot_id {
+            .Some(sid) => sid,
+            .None => return .None,
+        },
+        .None => return .None,
+    }
+    let view: [ActiveSlotEntry] = std.Vec.view_linear<ActiveSlotEntry>(t.active)
+    let i: u64 = 0u64
+    while i < view.len {
+        if view[i].slot_id == slot_id {
+            return .Some(view[i].handle.share())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Record a freshly registered terminal in `SessionState.Registered`.
+/// If an older generation occupied the slot (`#942`), returns its handle to shut down.
+pub fn SessionTable.note_registered(
+    mut t: SessionTable,
+    identity: et_server.registry.RegistrationIdentity,
+) -> Option<ActiveSessionHandle> needs { std.os.Libc } {
+    let replaced: Option<ActiveSessionHandle> = match t.slots.remove(identity.id.clone()) {
+        .Some(old) => {
+            if old.identity.generation == identity.generation {
+                t.slots.insert(identity.id.clone(), move old)
+                return .None
+            }
+            if old.starting_fd >= 0i32 {
+                let _sd: Result<(), std.os.Errno> = try et_net.shutdown_both_raw(old.starting_fd)
+            }
+            match old.active_slot_id {
+                .Some(sid) => remove_active_slot(mut t, sid),
+                .None => .None,
+            }
+        }
+        .None => .None,
+    }
+    t.slots.insert(
+        identity.id.clone(),
+        SessionSlotMeta {
+            identity: identity.clone(),
+            state: SessionState.Registered,
+            starting_fd: -1i32,
+            active_slot_id: .None,
+            terminal_disconnected: false,
+        },
+    )
+    move replaced
+}
+
+/// Claim `identity` for either a new startup (`SessionState.Starting`) or a returning
+/// reconnect (`SessionClaim.Returning`).
+pub fn SessionTable.claim(
+    mut t: SessionTable,
+    identity: et_server.registry.RegistrationIdentity,
+    starting_fd: i32,
+    registry_still_live: bool,
+) -> SessionClaim needs { std.os.Libc } fails { SessionError } {
+    if !registry_still_live {
+        fail SessionError.ObsoleteRegistration
+    }
+    if t.slots.get_view_str(identity.id) is .Some(existing) {
+        if existing.identity.generation == identity.generation
+            && existing.state == SessionState.Active
+        {
+            if existing.active_slot_id is .Some(sid) {
+                let view: [ActiveSlotEntry] = std.Vec.view_linear<ActiveSlotEntry>(t.active)
+                let i: u64 = 0u64
+                while i < view.len {
+                    if view[i].slot_id == sid {
+                        return SessionClaim.Returning {
+                            session: view[i].handle.share(),
+                        }
+                    }
+                    i += 1u64
+                }
+            }
+        }
+    }
+
+    let replaced: Option<ActiveSessionHandle> = match t.slots.remove(identity.id.clone()) {
+        .Some(old) => {
+            if old.starting_fd >= 0i32 && old.starting_fd != starting_fd {
+                let _sd: Result<(), std.os.Errno> = try et_net.shutdown_both_raw(old.starting_fd)
+            }
+            match old.active_slot_id {
+                .Some(sid) => remove_active_slot(mut t, sid),
+                .None => .None,
+            }
+        }
+        .None => .None,
+    }
+    t.slots.insert(
+        identity.id.clone(),
+        SessionSlotMeta {
+            identity: identity.clone(),
+            state: SessionState.Starting,
+            starting_fd,
+            active_slot_id: .None,
+            terminal_disconnected: false,
+        },
+    )
+    SessionClaim.New {
+        identity: identity.clone(),
+        replaced: move replaced,
+    }
+}
+
+/// Transition a `Starting` slot owned by `identity` to `Active` with `handle`.
+///
+/// Commit `1802f33` parity: if the fast-exiting terminal already closed its router socket
+/// AFTER `STARTUP_STATUS` (`terminal_disconnected == true`), release the extra handle,
+/// keep the slot removed (detached from reconnects), and return `Ok(true)` so the caller
+/// still drains buffered terminal output and `TerminalExitStatus` to the client.
+/// Returns `Ok(false)` when installed normally as `SessionState.Active`.
+pub fn SessionTable.activate(
+    mut t: SessionTable,
+    identity: et_server.registry.RegistrationIdentity,
+    move handle: ActiveSessionHandle,
+) -> bool needs { std.os.Libc, et_sys.posix.EtSys } fails { SessionError } {
+    let .Some(meta) = t.slots.remove(identity.id.clone()) else {
+        handle.release()
+        fail SessionError.ObsoleteRegistration
+    }
+    if meta.identity.generation != identity.generation || meta.state != SessionState.Starting {
+        t.slots.insert(identity.id.clone(), move meta)
+        handle.release()
+        fail SessionError.ObsoleteRegistration
+    }
+    if meta.terminal_disconnected {
+        handle.release()
+        return true
+    }
+    let slot_id: u64 = t.next_slot_id
+    t.next_slot_id += 1u64
+    std.Vec.push_linear<ActiveSlotEntry>(
+        mut t.active,
+        move ActiveSlotEntry {
+            slot_id,
+            handle: move handle,
+        },
+    )
+    t.slots.insert(
+        identity.id.clone(),
+        SessionSlotMeta {
+            identity: identity.clone(),
+            state: SessionState.Active,
+            starting_fd: -1i32,
+            active_slot_id: .Some(slot_id),
+            terminal_disconnected: false,
+        },
+    )
+    false
+}
+
+/// Handle a router `Disconnected` event for `identity`.
+/// When `defer_starting` is `true` and the slot is currently `Starting` (commit `1802f33`:
+/// terminal already sent `STARTUP_STATUS` before closing), mark `terminal_disconnected`
+/// without shutting down `starting_fd` so `handle_new` can finish sending `InitialResponse`
+/// and drain buffered output + `TerminalExitStatus` through the bridge.
+pub fn SessionTable.disconnect_registration(
+    mut t: SessionTable,
+    identity: et_server.registry.RegistrationIdentity,
+    defer_starting: bool,
+) -> Option<ActiveSessionHandle> needs { std.os.Libc } {
+    let matched: bool = match t.slots.get_view_str(identity.id) {
+        .Some(meta) => meta.identity.generation == identity.generation,
+        .None => false,
+    }
+    if !matched {
+        return .None
+    }
+    let .Some(meta) = t.slots.remove(identity.id.clone()) else {
+        return .None
+    }
+    if defer_starting && meta.state == SessionState.Starting {
+        meta.terminal_disconnected = true
+        t.slots.insert(identity.id.clone(), move meta)
+        return .None
+    }
+    if meta.starting_fd >= 0i32 {
+        let _sd: Result<(), std.os.Errno> = try et_net.shutdown_both_raw(meta.starting_fd)
+    }
+    match meta.active_slot_id {
+        .Some(sid) => remove_active_slot(mut t, sid),
+        .None => .None,
+    }
+}
+
+/// Remove the session slot matching `identity` (if still current), returning any active
+/// handle so the caller can shut it down and release it outside the table lock.
+pub fn SessionTable.remove_identity(
+    mut t: SessionTable,
+    identity: et_server.registry.RegistrationIdentity,
+) -> Option<ActiveSessionHandle> needs { std.os.Libc } {
+    let matched: bool = match t.slots.get_view_str(identity.id) {
+        .Some(meta) => meta.identity.generation == identity.generation,
+        .None => false,
+    }
+    if !matched {
+        return .None
+    }
+    let .Some(meta) = t.slots.remove(identity.id.clone()) else {
+        return .None
+    }
+    if meta.starting_fd >= 0i32 {
+        let _sd: Result<(), std.os.Errno> = try et_net.shutdown_both_raw(meta.starting_fd)
+    }
+    match meta.active_slot_id {
+        .Some(sid) => remove_active_slot(mut t, sid),
+        .None => .None,
+    }
+}
+
+/// Shut down every starting and active session in `t` without destroying the table,
+/// waking all running `TerminalBridge` loops during server shutdown.
+pub fn SessionTable.shutdown_all(
+    mut t: SessionTable,
+) needs { std.os.Libc } {
+    let keys: Vec<str> = t.slots.keys()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if t.slots.get_view_str(keys[i]) is .Some(meta) {
+            if meta.starting_fd >= 0i32 {
+                let _sd: Result<(), std.os.Errno> = try et_net.shutdown_both_raw(meta.starting_fd)
+            }
+        }
+        i += 1u64
+    }
+    let view: [ActiveSlotEntry] = std.Vec.view_linear<ActiveSlotEntry>(t.active)
+    let j: u64 = 0u64
+    while j < view.len {
+        view[j].handle.shutdown()
+        j += 1u64
+    }
+}
+
+/// Shut down and release every active session in `t`.
+pub fn SessionTable.close_all(
+    move t: SessionTable,
+) needs { std.os.Libc, et_sys.posix.EtSys } {
+    let SessionTable { slots, active, next_slot_id: _ } = move t
+    let keys: Vec<str> = slots.keys()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if slots.remove(keys[i].clone()) is .Some(meta) {
+            if meta.starting_fd >= 0i32 {
+                let _sd: Result<(), std.os.Errno> = try et_net.shutdown_both_raw(meta.starting_fd)
+            }
+        }
+        i += 1u64
+    }
+    std.Vec.drain_with<ActiveSlotEntry>(move active, { move entry =>
+        let ActiveSlotEntry { slot_id: _, handle } = move entry
+        handle.shutdown()
+        handle.release()
+    })
+}
+
+// ── Non-Blocking TerminalBridge Loop ─────────────────────────────────────────
+
+priv struct PendingLocalFrame {
+    bytes: Vec<u8>,
+    offset: u64,
+}
+
+@derive(Copy)
+priv struct PendingSocketConnectWait {
+    reply_fd: i32,
+    token: u64,
+    client_fd: i32,
+    peer_window: Option<et_net.forward.FlowWindow>,
+    deadline_ns: u64,
+}
+
+priv struct BridgeLoopState {
+    poller: std.sys.Poller,
+    client_fd: i32,
+    client_watched_read: bool,
+    client_watched_write: bool,
+    terminal_fd: i32,
+    terminal_watched_read: bool,
+    terminal_watched_write: bool,
+    terminal_eof: bool,
+    terminal_eof_at_ns: Option<u64>,
+    in_flight_client_pkt: Option<et_core.packet.Packet>,
+    pending_terminal_pkt: Option<et_core.packet.Packet>,
+    pending_exit_status: Option<et_core.packet.Packet>,
+    term_write_queue: std.VecDeque<PendingLocalFrame>,
+    pending_sock_sends: std.VecDeque<i32>,
+    pending_sock_waits: Map<u64, PendingSocketConnectWait>,
+    next_sock_token: u64,
+    local_decoder: et_net.local_ipc.BufferedLocalDecoder,
+    events: Vec<std.sys.PollEvent>,
+}
+
+priv fn bridge_interest(read: bool, write: bool) -> Option<std.sys.Interest> {
+    if read && write {
+        .Some(std.sys.Interest.of(.Readable).with(.Writable))
+    } else if read {
+        .Some(std.sys.Interest.of(.Readable))
+    } else if write {
+        .Some(std.sys.Interest.of(.Writable))
+    } else {
+        .None
+    }
+}
+
+priv fn sync_client_watch(
+    mut b: BridgeLoopState,
+    want_read: bool,
+    want_write: bool,
+) needs { std.sys.Poll } {
+    if b.client_fd < 0i32 {
+        b.client_watched_read = false
+        b.client_watched_write = false
+        return
+    }
+    if want_read == b.client_watched_read && want_write == b.client_watched_write {
+        return
+    }
+    let was_reg: bool = b.client_watched_read || b.client_watched_write
+    match bridge_interest(want_read, want_write) {
+        .Some(interest) => {
+            let tok: std.sys.Token = std.sys.Token { raw: CLIENT_TOKEN }
+            if was_reg {
+                let _m: Result<(), std.sys.IoError> =
+                    try std.sys.Poll.modify(mut b.poller, b.client_fd, tok, interest)
+            } else {
+                let _r: Result<(), std.sys.IoError> =
+                    try std.sys.Poll.register(mut b.poller, b.client_fd, tok, interest)
+            }
+        }
+        .None => {
+            if was_reg {
+                let _d: Result<(), std.sys.IoError> =
+                    try std.sys.Poll.deregister(mut b.poller, b.client_fd)
+            }
+        }
+    }
+    b.client_watched_read = want_read
+    b.client_watched_write = want_write
+}
+
+priv fn sync_terminal_watch(
+    mut b: BridgeLoopState,
+    want_read: bool,
+    want_write: bool,
+) needs { std.sys.Poll } {
+    if b.terminal_fd < 0i32 {
+        b.terminal_watched_read = false
+        b.terminal_watched_write = false
+        return
+    }
+    if want_read == b.terminal_watched_read && want_write == b.terminal_watched_write {
+        return
+    }
+    let was_reg: bool = b.terminal_watched_read || b.terminal_watched_write
+    match bridge_interest(want_read, want_write) {
+        .Some(interest) => {
+            let tok: std.sys.Token = std.sys.Token { raw: TERMINAL_TOKEN }
+            if was_reg {
+                let _m: Result<(), std.sys.IoError> =
+                    try std.sys.Poll.modify(mut b.poller, b.terminal_fd, tok, interest)
+            } else {
+                let _r: Result<(), std.sys.IoError> =
+                    try std.sys.Poll.register(mut b.poller, b.terminal_fd, tok, interest)
+            }
+        }
+        .None => {
+            if was_reg {
+                let _d: Result<(), std.sys.IoError> =
+                    try std.sys.Poll.deregister(mut b.poller, b.terminal_fd)
+            }
+        }
+    }
+    b.terminal_watched_read = want_read
+    b.terminal_watched_write = want_write
+}
+
+priv fn encode_terminal_outbound(
+    pkt: et_core.packet.Packet,
+    mode: BridgeMode,
+) -> Option<Vec<u8>> {
+    match mode {
+        .Jumphost => {
+            match try et_net.local_ipc.encode_local_packet(pkt) {
+                .Ok(frame) => .Some(move frame),
+                .Err(_) => .None,
+            }
+        }
+        .Terminal { framing, socket_connect: _ } => {
+            let payload: [u8] = pkt.payload()
+            let head_res: Result<et_net.local_ipc.RouterHead, et_net.local_ipc.LocalPacketError> =
+                try et_net.local_ipc.RouterHead.new(pkt.header(), payload.len, framing)
+            let head: et_net.local_ipc.RouterHead = match head_res {
+                .Ok(h) => h,
+                .Err(_) => return .None,
+            }
+            let head_vec: Vec<u8> = head.to_vec()
+            let frame: Vec<u8> = Vec.with_capacity<u8>(head_vec.len() + payload.len)
+            frame.push_bytes(head_vec)
+            frame.push_bytes(payload)
+            .Some(move frame)
+        }
+    }
+}
+
+priv fn enqueue_terminal_frame(
+    mut b: BridgeLoopState,
+    pkt: et_core.packet.Packet,
+    mode: BridgeMode,
+) {
+    if b.terminal_eof {
+        return
+    }
+    if encode_terminal_outbound(pkt, mode) is .Some(frame) {
+        b.term_write_queue.push_back(PendingLocalFrame {
+            bytes: move frame,
+            offset: 0u64,
+        })
+    }
+}
+
+/// Flush pending `TERMINAL_SOCKET_CONNECT` (#934) requests at message boundaries and
+/// drain queued frames to `b.terminal_fd` non-blockingly.
+priv fn flush_terminal_writes(
+    mut b: BridgeLoopState,
+) -> bool needs { std.os.Libc, et_sys.posix.EtSys } {
+    if b.terminal_eof || b.terminal_fd < 0i32 {
+        return false
+    }
+    while true {
+        // Send pending SCM_RIGHTS socket-connect requests only at message boundaries.
+        let at_boundary: bool = match b.term_write_queue.front() {
+            .Some(front) => front.offset == 0u64,
+            .None => true,
+        }
+        if at_boundary && !b.pending_sock_sends.is_empty() {
+            let .Some(req_fd) = b.pending_sock_sends.pop_front() else { break }
+            let send_res: Result<(), et_net.local_ipc.LocalPacketError> =
+                try et_net.local_ipc.send_socket_connect_request(b.terminal_fd, req_fd)
+            match send_res {
+                .Ok(_) => {
+                    et_sys.posix.close_quiet(req_fd)
+                    continue
+                }
+                .Err(.Sys { err }) => {
+                    if err.is_wouldblock() {
+                        b.pending_sock_sends.push_front(req_fd)
+                        return true
+                    }
+                    et_sys.posix.close_quiet(req_fd)
+                    return false
+                }
+                .Err(_) => {
+                    et_sys.posix.close_quiet(req_fd)
+                    return false
+                }
+            }
+        }
+        let .Some(front) = b.term_write_queue.pop_front() else { break }
+        let flen: u64 = front.bytes.len()
+        if front.offset >= flen {
+            continue
+        }
+        let wr: Result<u64, std.os.Errno> =
+            try et_net.send_raw(b.terminal_fd, front.bytes.view_range(front.offset, flen))
+        match wr {
+            .Ok(0u64) => {
+                b.term_write_queue.push_front(move front)
+                return false
+            }
+            .Ok(n) => {
+                front.offset += n
+                if front.offset < flen {
+                    b.term_write_queue.push_front(move front)
+                    return true
+                }
+            }
+            .Err(err) => {
+                if et_net.errno_is_wouldblock(err) {
+                    b.term_write_queue.push_front(move front)
+                    return true
+                }
+                if et_net.errno_is_interrupted(err) {
+                    b.term_write_queue.push_front(move front)
+                    continue
+                }
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Intercept a `PortForwardDestinationRequest` targeting a Unix socket when
+/// `TERMINAL_SOCKET_CONNECT` (#934) is negotiated, opening the Unix socket via the
+/// logged-in `etterminal` process instead of directly from `etserver`.
+/// Returns `true` if intercepted, `false` to let `ForwardEngine.handle_packet` handle it.
+priv fn try_intercept_unix_socket_connect(
+    mut b: BridgeLoopState,
+    mut forwarder: et_net.forward.ForwardEngine,
+    pkt: et_core.packet.Packet,
+) -> bool needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.os.Libc, et_sys.posix.EtSys } {
+    if pkt.header() != et_core.proto.TerminalPacketType.PortForwardDestinationRequest.to_u8() {
+        return false
+    }
+    let req: et_core.proto.PortForwardDestinationRequest =
+        match try et_core.proto.PortForwardDestinationRequest.decode(pkt.payload()) {
+            .Ok(r) => move r,
+            .Err(_) => return false,
+        }
+    let .Some(client_fd) = req.fd else { return false }
+    let .Some(dest) = req.destination else { return false }
+    if dest.port.is_some() {
+        return false
+    }
+    let .Some(path) = dest.name else { return false }
+    if path.is_empty() || et_net.x11.is_valid_x11_destination(path) {
+        return false
+    }
+    if b.pending_sock_waits.len() >= et_net.local_ipc.MAX_PENDING_REQUESTS {
+        forwarder.reject_destination_request(client_fd, "Too many pending Unix socket connects")
+        return true
+    }
+    let peer_window: Option<et_net.forward.FlowWindow> =
+        et_net.forward.decode_window(req.window)
+    let pair_res: Result<(i32, i32), et_net.local_ipc.LocalPacketError> =
+        try et_net.local_ipc.create_socket_connect_pair(path)
+    let (reply_fd, req_fd): (i32, i32) = match pair_res {
+        .Ok(p) => p,
+        .Err(_) => {
+            forwarder.reject_destination_request(client_fd, "Invalid Unix socket destination")
+            return true
+        }
+    }
+    let nb_res: Result<(), std.sys.IoError> = try et_net.set_nonblocking_raw(reply_fd, true)
+    if nb_res is .Err(_) {
+        et_sys.posix.close_quiet(reply_fd)
+        et_sys.posix.close_quiet(req_fd)
+        forwarder.reject_destination_request(client_fd, "Failed to configure Unix socket request")
+        return true
+    }
+    let token: u64 = b.next_sock_token
+    b.next_sock_token += 1u64
+    let reg_res: Result<(), std.sys.IoError> = try std.sys.Poll.register(
+        mut b.poller,
+        reply_fd,
+        std.sys.Token { raw: token },
+        std.sys.Interest.of(.Readable),
+    )
+    if reg_res is .Err(_) {
+        et_sys.posix.close_quiet(reply_fd)
+        et_sys.posix.close_quiet(req_fd)
+        forwarder.reject_destination_request(client_fd, "Failed to watch Unix socket request")
+        return true
+    }
+    b.pending_sock_waits.insert(
+        token,
+        PendingSocketConnectWait {
+            reply_fd,
+            token,
+            client_fd,
+            peer_window,
+            deadline_ns: et_net.deadline_after(
+                std.perf.now_ns(),
+                et_net.local_ipc.SOCKET_CONNECT_TIMEOUT_NS,
+            ),
+        },
+    )
+    b.pending_sock_sends.push_back(req_fd)
+    true
+}
+
+priv fn handle_sock_connect_reply(
+    mut b: BridgeLoopState,
+    mut forwarder: et_net.forward.ForwardEngine,
+    token: u64,
+) needs { std.sys.Net, std.sys.Poll, std.os.Libc, et_sys.posix.EtSys } {
+    let .Some(wait) = b.pending_sock_waits.remove(token) else { return }
+    let _d: Result<(), std.sys.IoError> =
+        try std.sys.Poll.deregister(mut b.poller, wait.reply_fd)
+    let recv_res: Result<i32, et_net.local_ipc.LocalPacketError> =
+        try et_net.local_ipc.recv_opened_unix_socket(wait.reply_fd, 1_000_000u64)
+    et_sys.posix.close_quiet(wait.reply_fd)
+    match recv_res {
+        .Ok(opened_fd) => {
+            let fd_obj: std.os.Fd = std.os.from_raw(opened_fd)
+            let _sid: Result<i32, et_net.forward.ForwardError> = try forwarder.attach_destination_fd(
+                wait.client_fd,
+                move fd_obj,
+                wait.peer_window,
+            )
+        }
+        .Err(_) => {
+            forwarder.reject_destination_request(
+                wait.client_fd,
+                "Failed to connect to Unix destination",
+            )
+        }
+    }
+}
+
+priv fn expire_sock_connect_waits(
+    mut b: BridgeLoopState,
+    mut forwarder: et_net.forward.ForwardEngine,
+    now_ns: u64,
+) needs { std.sys.Poll, et_sys.posix.EtSys } {
+    if b.pending_sock_waits.is_empty() {
+        return
+    }
+    let toks: Vec<u64> = b.pending_sock_waits.keys()
+    let i: u64 = 0u64
+    while i < toks.len() {
+        let tok: u64 = toks[i]
+        if b.pending_sock_waits.remove(tok) is .Some(wait) {
+            if now_ns >= wait.deadline_ns {
+                let _d: Result<(), std.sys.IoError> =
+                    try std.sys.Poll.deregister(mut b.poller, wait.reply_fd)
+                et_sys.posix.close_quiet(wait.reply_fd)
+                forwarder.reject_destination_request(
+                    wait.client_fd,
+                    "Unix socket connect timed out",
+                )
+            } else {
+                b.pending_sock_waits.insert(tok, move wait)
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn mark_client_disconnected(
+    mut b: BridgeLoopState,
+    mut s: ActiveSessionInner,
+    mut forwarder: et_net.forward.ForwardEngine,
+    now_ns: u64,
+) needs { std.sys.Poll, std.os.Libc } {
+    // `in_flight_client_pkt` is only populated after `start_write_packet_owned_unprobed`
+    // admitted the packet into `BackedWriter`'s replay history; calling `restore_front`
+    // here would duplicate it on reconnect (`FlowWriteResult::ReplayOwned`).
+    let taken_pkt: Option<et_core.packet.Packet> =
+        std.mem.take<Option<et_core.packet.Packet>>(mut b.in_flight_client_pkt)
+    if move taken_pkt is .Some(pkt) {
+        s.flow.queue.complete(pkt)
+    }
+    if b.client_fd >= 0i32 && (b.client_watched_read || b.client_watched_write) {
+        let _d: Result<(), std.sys.IoError> =
+            try std.sys.Poll.deregister(mut b.poller, b.client_fd)
+        b.client_watched_read = false
+        b.client_watched_write = false
+    }
+    b.client_fd = -1i32
+    s.conn.disconnect()
+    s.flow.set_connected(false)
+    if s.disconnected_since_ns.is_none() {
+        s.disconnected_since_ns = .Some(now_ns)
+    }
+    forwarder.set_peer_connected(false)
+}
+
+priv fn note_kill_command(mut s: ActiveSessionInner, pkt: et_core.packet.Packet) {
+    if pkt.header() != et_core.proto.TerminalPacketType.TerminalInfo.to_u8() {
+        return
+    }
+    let info: et_core.proto.TerminalInfo =
+        match try et_core.proto.TerminalInfo.decode(pkt.payload()) {
+            .Ok(v) => move v,
+            .Err(_) => return,
+        }
+    if info.command == .Some(et_core.proto.TerminalCommand.KillSession.to_i32())
+        && info.commandversion == .Some(et_core.SESSION_KILL_COMMAND_VERSION)
+    {
+        s.kill_requested = true
+    }
+}
+
+priv fn handle_client_packet(
+    mut b: BridgeLoopState,
+    mut s: ActiveSessionInner,
+    mut forwarder: et_net.forward.ForwardEngine,
+    move pkt: et_core.packet.Packet,
+    mode: BridgeMode,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.os.Libc, et_sys.posix.EtSys } {
+    let hdr: u8 = pkt.header()
+    if hdr == et_core.proto.TerminalPacketType.KeepAlive.to_u8() {
+        if et_core.keepalive.decode_ack(pkt.payload()) is .Some(ack_seq) {
+            s.conn.acknowledge_delivery(ack_seq)
+        }
+        return
+    }
+    if hdr == et_core.proto.EtPacketType.Heartbeat.to_u8() {
+        return
+    }
+    match mode {
+        .Jumphost => {
+            if hdr == et_core.proto.TerminalPacketType.TerminalBuffer.to_u8() {
+                let _flushed: u64 = s.flow.note_client_terminal_input(pkt.payload())
+            }
+            note_kill_command(mut s, pkt)
+            enqueue_terminal_frame(mut b, pkt, mode)
+        }
+        .Terminal { framing: _, socket_connect } => {
+            if hdr == et_core.proto.TerminalPacketType.TerminalBuffer.to_u8() {
+                let _flushed: u64 = s.flow.note_client_terminal_input(pkt.payload())
+                enqueue_terminal_frame(mut b, pkt, mode)
+                return
+            }
+            if hdr == et_core.proto.TerminalPacketType.TerminalInfo.to_u8() {
+                note_kill_command(mut s, pkt)
+                enqueue_terminal_frame(mut b, pkt, mode)
+                return
+            }
+            if hdr == et_core.proto.TerminalPacketType.TerminalClose.to_u8() {
+                enqueue_terminal_frame(mut b, pkt, mode)
+                return
+            }
+            if socket_connect
+                && hdr == et_core.proto.TerminalPacketType.PortForwardDestinationRequest.to_u8()
+            {
+                if try_intercept_unix_socket_connect(mut b, mut forwarder, pkt) {
+                    return
+                }
+            }
+            let _handled: Result<bool, et_net.forward.ForwardError> =
+                try forwarder.handle_packet(pkt)
+        }
+    }
+}
+
+priv fn pump_client_reads(
+    mut b: BridgeLoopState,
+    mut s: ActiveSessionInner,
+    mut forwarder: et_net.forward.ForwardEngine,
+    mode: BridgeMode,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.os.Libc, et_sys.posix.EtSys, et_sys.sodium.Sodium } {
+    let reads: u64 = 0u64
+    while reads < 64u64 && s.conn.connected() {
+        let res: Result<Option<et_core.packet.Packet>, et_net.connection.ConnError> =
+            try s.conn.try_read_packet()
+        match move res {
+            .Ok(.Some(pkt)) => {
+                reads += 1u64
+                handle_client_packet(mut b, mut s, mut forwarder, move pkt, mode, now_ns)
+            }
+            .Ok(.None) => break,
+            .Err(_) => {
+                mark_client_disconnected(mut b, mut s, mut forwarder, now_ns)
+                break
+            }
+        }
+    }
+}
+
+priv fn flush_pending_terminal_pkt(
+    mut b: BridgeLoopState,
+    mut s: ActiveSessionInner,
+) -> bool {
+    let pend: Option<et_core.packet.Packet> =
+        std.mem.take<Option<et_core.packet.Packet>>(mut b.pending_terminal_pkt)
+    if move pend is .Some(pkt) {
+        match try s.flow.queue.push(move pkt) {
+            .Ok(_) => return true,
+            .Err(.Full { packet }) => {
+                b.pending_terminal_pkt = .Some(move packet)
+                return false
+            }
+            .Err(.Oversized { packet: _ }) => return true,
+        }
+    }
+    true
+}
+
+priv fn pump_terminal_reads(
+    mut b: BridgeLoopState,
+    mut s: ActiveSessionInner,
+    mode: BridgeMode,
+    now_ns: u64,
+) needs { std.os.Libc } {
+    if !flush_pending_terminal_pkt(mut b, mut s) {
+        return
+    }
+    if b.terminal_eof || b.terminal_fd < 0i32 {
+        return
+    }
+    let reads: u64 = 0u64
+    while reads < 64u64 && b.pending_terminal_pkt.is_none() && s.flow.can_read_terminal() {
+        let res: Result<Option<et_core.packet.Packet>, et_net.local_ipc.LocalPacketError> =
+            try b.local_decoder.read_from_fd(b.terminal_fd)
+        match move res {
+            .Ok(.Some(pkt)) => {
+                reads += 1u64
+                let hdr: u8 = pkt.header()
+                if hdr == et_core.proto.TerminalPacketType.TerminalExitStatus.to_u8() {
+                    if !s.supports_exit_status {
+                        continue
+                    }
+                }
+                if hdr == et_net.local_ipc.STARTUP_STATUS {
+                    continue
+                }
+                if hdr == et_core.proto.TerminalPacketType.TerminalClose.to_u8() {
+                    b.terminal_eof = true
+                    if b.terminal_eof_at_ns.is_none() {
+                        b.terminal_eof_at_ns = .Some(now_ns)
+                    }
+                    break
+                }
+                if mode is .Terminal { .. }
+                    && hdr == et_core.proto.TerminalPacketType.KeepAlive.to_u8()
+                {
+                    continue
+                }
+                // `dfba95f`: Hold `TerminalExitStatus` behind any buffered terminal output or
+                // in-flight frame so the fair control lane can never overtake preceding output.
+                if hdr == et_core.proto.TerminalPacketType.TerminalExitStatus.to_u8()
+                    && (b.pending_terminal_pkt.is_some()
+                        || b.in_flight_client_pkt.is_some()
+                        || !s.flow.queue.is_empty()
+                        || s.conn.write_pending())
+                {
+                    b.pending_exit_status = .Some(move pkt)
+                    continue
+                }
+                match try s.flow.queue.push(move pkt) {
+                    .Ok(_) => {}
+                    .Err(.Full { packet }) => {
+                        b.pending_terminal_pkt = .Some(move packet)
+                        break
+                    }
+                    .Err(.Oversized { packet: _ }) => {}
+                }
+            }
+            .Ok(.None) => break,
+            .Err(_) => {
+                b.terminal_eof = true
+                if b.terminal_eof_at_ns.is_none() {
+                    b.terminal_eof_at_ns = .Some(now_ns)
+                }
+                break
+            }
+        }
+    }
+}
+
+priv fn pump_client_writes(
+    mut b: BridgeLoopState,
+    mut s: ActiveSessionInner,
+    mut forwarder: et_net.forward.ForwardEngine,
+    now_ns: u64,
+) needs { std.sys.Poll, std.os.Libc, et_sys.posix.EtSys, et_sys.sodium.Sodium } {
+    if !s.conn.connected() || s.recovering {
+        return
+    }
+    // 1. Advance any already-started partial encrypted frame.
+    if s.conn.write_pending() {
+        let adv_res: Result<bool, et_net.connection.WritePacketError> = try s.conn.advance_write()
+        match adv_res {
+            .Ok(true) => {
+                if b.in_flight_client_pkt is .Some(done_pkt) {
+                    s.flow.queue.complete(done_pkt)
+                    b.in_flight_client_pkt = .None
+                }
+            }
+            .Ok(false) => {
+                if s.conn.pending_write_deadline() is .Some(dl) {
+                    if now_ns >= dl {
+                        mark_client_disconnected(mut b, mut s, mut forwarder, now_ns)
+                    }
+                }
+                return
+            }
+            .Err(_) => {
+                mark_client_disconnected(mut b, mut s, mut forwarder, now_ns)
+                return
+            }
+        }
+    }
+
+    // 2. Speculative non-blocking TX without per-frame poll(POLLOUT, 0).
+    let writes: u64 = 0u64
+    while writes < 64u64 && !s.conn.write_pending() && s.conn.connected() {
+        let next_pkt: Option<et_core.packet.Packet> =
+            if s.conn.output_window_blocked(now_ns).is_some() {
+                s.flow.queue.take_control()
+            } else {
+                s.flow.queue.take()
+            }
+        let .Some(pkt) = move next_pkt else { break }
+        let start_res: Result<bool, et_net.connection.WritePacketError> =
+            try s.conn.start_write_packet_owned_unprobed(pkt.header(), pkt.payload())
+        match start_res {
+            .Ok(true) => {
+                s.flow.queue.complete(pkt)
+                writes += 1u64
+            }
+            .Ok(false) => {
+                b.in_flight_client_pkt = .Some(move pkt)
+                break
+            }
+            .Err(.BeforeReplay { err: _ }) => {
+                s.flow.queue.restore_front(move pkt)
+                mark_client_disconnected(mut b, mut s, mut forwarder, now_ns)
+                break
+            }
+            .Err(.ReplayOwned { err: _ }) => {
+                s.flow.queue.complete(pkt)
+                mark_client_disconnected(mut b, mut s, mut forwarder, now_ns)
+                break
+            }
+        }
+    }
+}
+
+priv fn forwarder_is_active(forwarder: et_net.forward.ForwardEngine) -> bool {
+    let st: et_net.forward.ForwardStats = forwarder.stats()
+    st.listeners > 0u64
+        || st.pending_socks > 0u64
+        || st.pending_connects > 0u64
+        || st.pending_sources > 0u64
+        || st.active_sources > 0u64
+        || st.active_destinations > 0u64
+        || forwarder.has_outbound()
+}
+
+/// Run the non-blocking `TerminalBridge` event loop for an active session until the
+/// terminal closes (after draining output and half-closing within `CLIENT_CLOSE_GRACE_NS`),
+/// the disconnect timeout expires, or `ActiveSessionHandle.shutdown` is called.
+///
+/// Always closes `terminal_fd` and `forwarder` before returning.
+pub fn run_terminal_bridge(
+    session: ActiveSessionHandle,
+    terminal_fd: i32,
+    mut forwarder: et_net.forward.ForwardEngine,
+    mode: BridgeMode,
+    move local_decoder: et_net.local_ipc.BufferedLocalDecoder,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.os.Libc, et_sys.posix.EtSys, et_sys.sodium.Sodium } {
+    let _nb: Result<(), std.sys.IoError> = try et_net.set_nonblocking_raw(terminal_fd, true)
+
+    let poller_res: Result<std.sys.Poller, std.sys.IoError> = try std.sys.Poll.open()
+    let poller: std.sys.Poller = match move poller_res {
+        .Ok(p) => move p,
+        .Err(_) => {
+            forwarder.close()
+            et_sys.posix.close_quiet(terminal_fd)
+            return
+        }
+    }
+
+    let (wake_r, initial_client_fd): (i32, i32) =
+        std.sync.Shared.with_mutex(session.inner, { mut s =>
+            (s.wake_r, s.conn.raw_fd())
+        })
+    let _rw: Result<(), std.sys.IoError> = try std.sys.Poll.register(
+        mut poller,
+        wake_r,
+        std.sys.Token { raw: WAKE_TOKEN },
+        std.sys.Interest.of(.Readable),
+    )
+
+    let b: BridgeLoopState = BridgeLoopState {
+        poller: move poller,
+        client_fd: initial_client_fd,
+        client_watched_read: false,
+        client_watched_write: false,
+        terminal_fd,
+        terminal_watched_read: false,
+        terminal_watched_write: false,
+        terminal_eof: false,
+        terminal_eof_at_ns: .None,
+        in_flight_client_pkt: .None,
+        pending_terminal_pkt: .None,
+        pending_exit_status: .None,
+        term_write_queue: std.VecDeque.new<PendingLocalFrame>(),
+        pending_sock_sends: std.VecDeque.new<i32>(),
+        pending_sock_waits: Map.new<u64, PendingSocketConnectWait>(),
+        next_sock_token: FIRST_SOCKCONN_TOKEN,
+        local_decoder: move local_decoder,
+        events: Vec.with_capacity<std.sys.PollEvent>(64u64),
+    }
+
+    let kill_ack_sent: bool = false
+    let client_half_closed: bool = false
+    let client_half_closed_at_ns: Option<u64> = .None
+    let client_half_closed_started_ns: Option<u64> = .None
+    let last_drain_acked: i64 = -1i64
+    let running: bool = true
+
+    while running {
+        let now_ns: u64 = std.perf.now_ns()
+
+        // Tick forwarding engine non-blockingly and transfer outbound packets to session queue.
+        let _pf: Result<u64, et_net.forward.ForwardError> = try forwarder.poll_once(.Some(0u64))
+
+        let (should_stop, wait_ns): (bool, u64) =
+            std.sync.Shared.with_mutex(session.inner, { mut s =>
+                let stop: bool = false
+                let budget: u64 = IDLE_POLL_NS
+
+                if s.shutdown {
+                    stop = true
+                } else {
+                    // Pick up a newly installed recovery transport.
+                    if s.reconnected_pending {
+                        s.reconnected_pending = false
+                        if b.client_fd >= 0i32 && (b.client_watched_read || b.client_watched_write) {
+                            let _d: Result<(), std.sys.IoError> =
+                                try std.sys.Poll.deregister(mut b.poller, b.client_fd)
+                            b.client_watched_read = false
+                            b.client_watched_write = false
+                        }
+                        let prev_inflight: Option<et_core.packet.Packet> =
+                            std.mem.take<Option<et_core.packet.Packet>>(mut b.in_flight_client_pkt)
+                        if move prev_inflight is .Some(pkt) {
+                            s.flow.queue.complete(pkt)
+                        }
+                        b.client_fd = s.conn.raw_fd()
+                        client_half_closed = false
+                        client_half_closed_at_ns = .None
+                        client_half_closed_started_ns = .None
+                        last_drain_acked = -1i64
+                        forwarder.set_peer_connected(s.conn.connected())
+                    }
+
+                    // Drain any pipelined terminal packets already buffered in `local_decoder`.
+                    if !b.terminal_eof && b.local_decoder.buffered_len() > 0u64 {
+                        pump_terminal_reads(mut b, mut s, mode, now_ns)
+                    }
+
+                    // Drain ForwardEngine outbound packets into session output queue.
+                    while forwarder.pop_outbound() is .Some(fpkt) {
+                        let _ep: Result<(), et_core.flow_control.QueuePushError> =
+                            try s.flow.queue.push(move fpkt)
+                    }
+
+                    // Check disconnect timeout while client is disconnected.
+                    if !s.conn.connected() {
+                        if s.disconnect_timeout_ns is .Some(limit_ns) {
+                            if s.disconnected_since_ns is .Some(since) {
+                                if now_ns >= since && (now_ns - since) >= limit_ns {
+                                    stop = true
+                                }
+                            }
+                        }
+                    }
+
+                    // Schedule periodic KeepAlive delivery ACKs when connected.
+                    if !stop && s.conn.connected() && !s.recovering {
+                        if s.conn.next_keepalive_ack(et_core.keepalive.AckSide.Responder, false)
+                            is .Some(ack_arr)
+                        {
+                            let ack_vec: Vec<u8> = Vec.with_capacity<u8>(8u64)
+                            ack_vec.push_bytes(ack_arr)
+                            let _ak: Result<(), et_core.flow_control.QueuePushError> =
+                                try s.flow.queue.push(et_core.packet.Packet.new(
+                                    et_core.proto.TerminalPacketType.KeepAlive.to_u8(),
+                                    move ack_vec,
+                                ))
+                        }
+                    }
+
+                    // Process any buffered decrypted client packets and outbound writes.
+                    if !stop && s.conn.connected() && !s.recovering {
+                        if s.conn.has_buffered_read() && b.term_write_queue.len() < 256u64 {
+                            pump_client_reads(mut b, mut s, mut forwarder, mode, now_ns)
+                        }
+                        let _fp1: bool = flush_pending_terminal_pkt(mut b, mut s)
+                        pump_client_writes(mut b, mut s, mut forwarder, now_ns)
+                        if b.pending_terminal_pkt.is_some()
+                            && flush_pending_terminal_pkt(mut b, mut s)
+                        {
+                            pump_client_writes(mut b, mut s, mut forwarder, now_ns)
+                        }
+                        // Release held `TerminalExitStatus` once all preceding frames have drained (`dfba95f`).
+                        if b.pending_exit_status.is_some()
+                            && b.pending_terminal_pkt.is_none()
+                            && b.in_flight_client_pkt.is_none()
+                            && s.flow.queue.is_empty()
+                            && !s.conn.write_pending()
+                        {
+                            let ex_opt: Option<et_core.packet.Packet> =
+                                std.mem.take<Option<et_core.packet.Packet>>(mut b.pending_exit_status)
+                            if move ex_opt is .Some(ex_pkt) {
+                                let _ep: Result<(), et_core.flow_control.QueuePushError> =
+                                    try s.flow.queue.push(move ex_pkt)
+                                pump_client_writes(mut b, mut s, mut forwarder, now_ns)
+                            }
+                        }
+                    }
+
+                    // Emit KillSession ACK once terminal has ended.
+                    if !stop && b.terminal_eof && s.kill_requested && !kill_ack_sent {
+                        kill_ack_sent = true
+                        let ack_pkt: et_core.packet.Packet = et_core.packet.Packet.new(
+                            et_core.proto.TerminalPacketType.KeepAlive.to_u8(),
+                            std.bytes.of_str(et_core.SESSION_KILL_ACK),
+                        )
+                        let _kp: Result<(), et_core.flow_control.QueuePushError> =
+                            try s.flow.queue.push(move ack_pkt)
+                        if s.conn.connected() && !s.recovering {
+                            pump_client_writes(mut b, mut s, mut forwarder, now_ns)
+                        }
+                    }
+
+                    // After terminal EOF, flush all queued packets completely before half-closing
+                    // the client write side (`SHUT_WR`). Keep the socket open for 1 s of idle
+                    // grace (extending up to `CLIENT_CLOSE_MAX_DRAIN_NS` while KeepAlive ACKs
+                    // prove the client is actively draining the kernel TCP send queue so a slow
+                    // reader under load never triggers an RFC 1122 4.2.2.13 TCP RST).
+                    if !stop && b.terminal_eof {
+                        if !s.conn.connected() {
+                            if client_half_closed
+                                || (b.pending_terminal_pkt.is_none()
+                                    && b.pending_exit_status.is_none()
+                                    && b.in_flight_client_pkt.is_none()
+                                    && s.flow.queue.is_empty()
+                                    && !s.conn.write_pending())
+                            {
+                                stop = true
+                            } else if b.terminal_eof_at_ns is .Some(eof_at) {
+                                if now_ns >= eof_at && (now_ns - eof_at) >= CLIENT_CLOSE_MAX_DRAIN_NS {
+                                    stop = true
+                                }
+                            }
+                        } else {
+                            if !client_half_closed
+                                && b.pending_terminal_pkt.is_none()
+                                && b.pending_exit_status.is_none()
+                                && b.in_flight_client_pkt.is_none()
+                                && s.flow.queue.is_empty()
+                                && !s.conn.write_pending()
+                                && b.client_fd >= 0i32
+                            {
+                                client_half_closed = true
+                                client_half_closed_at_ns = .Some(now_ns)
+                                client_half_closed_started_ns = .Some(now_ns)
+                                last_drain_acked = match s.conn.delivery_backlog() {
+                                    .Some(db) => db.acknowledged,
+                                    .None => -1i64,
+                                }
+                                let _shw: Result<(), std.os.Errno> =
+                                    try et_net.shutdown_write_raw(b.client_fd)
+                            }
+                            if client_half_closed {
+                                let cur_acked: i64 = match s.conn.delivery_backlog() {
+                                    .Some(db) => db.acknowledged,
+                                    .None => -1i64,
+                                }
+                                if cur_acked > last_drain_acked {
+                                    last_drain_acked = cur_acked
+                                    client_half_closed_at_ns = .Some(now_ns)
+                                }
+                                if client_half_closed_at_ns is .Some(hc_at) {
+                                    if now_ns >= hc_at && (now_ns - hc_at) >= CLIENT_CLOSE_GRACE_NS {
+                                        stop = true
+                                    }
+                                }
+                                if !stop {
+                                    if client_half_closed_started_ns is .Some(hc_start) {
+                                        if now_ns >= hc_start
+                                            && (now_ns - hc_start) >= CLIENT_CLOSE_MAX_DRAIN_NS
+                                        {
+                                            stop = true
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if !stop {
+                        let has_queued_tx: bool = !s.flow.queue.is_empty()
+                            || b.pending_terminal_pkt.is_some()
+                            || b.pending_exit_status.is_some()
+                        let client_can_read: bool = b.term_write_queue.len() < 256u64
+                        let client_want_read: bool =
+                            s.conn.connected() && !s.recovering && client_can_read
+                        let client_want_write: bool =
+                            s.conn.connected()
+                                && !s.recovering
+                                && (s.conn.write_pending() || has_queued_tx)
+                        sync_client_watch(mut b, client_want_read, client_want_write)
+
+                        let term_want_read: bool = !b.terminal_eof
+                            && b.pending_terminal_pkt.is_none()
+                            && s.flow.can_read_terminal()
+                        let term_want_write: bool = !b.terminal_eof
+                            && (!b.term_write_queue.is_empty() || !b.pending_sock_sends.is_empty())
+                        sync_terminal_watch(mut b, term_want_read, term_want_write)
+
+                        budget = if (!b.terminal_eof
+                            && b.pending_terminal_pkt.is_none()
+                            && b.local_decoder.buffered_len() > 0u64
+                            && s.flow.can_read_terminal())
+                            || (s.conn.connected() && !s.recovering && client_can_read && s.conn.has_buffered_read())
+                            || (s.conn.connected() && !s.recovering && has_queued_tx && !s.conn.write_pending())
+                        {
+                            0u64
+                        } else if forwarder_is_active(forwarder) {
+                            FORWARD_ACTIVE_POLL_NS
+                        } else {
+                            IDLE_POLL_NS
+                        }
+                        if client_half_closed_at_ns is .Some(hc_at) {
+                            let dl: u64 = et_net.deadline_after(hc_at, CLIENT_CLOSE_GRACE_NS)
+                            if dl <= now_ns {
+                                stop = true
+                            } else {
+                                let rem: u64 = dl - now_ns
+                                if rem < budget {
+                                    budget = rem
+                                }
+                            }
+                        }
+                    }
+                }
+                (stop, budget)
+            })
+
+        if should_stop {
+            break
+        }
+
+        // Flush any queued terminal writes before sleeping.
+        if !b.terminal_eof
+            && (!b.term_write_queue.is_empty() || !b.pending_sock_sends.is_empty())
+        {
+            if !flush_terminal_writes(mut b) {
+                b.terminal_eof = true
+                if b.terminal_eof_at_ns.is_none() {
+                    b.terminal_eof_at_ns = .Some(std.perf.now_ns())
+                }
+                continue
+            }
+        }
+
+        // Block in std.sys.Poll.wait (lends PoolTasks carrier slot!).
+        let wait_res: Result<u64, std.sys.IoError> =
+            try std.sys.Poll.wait(mut b.poller, mut b.events, .Some(wait_ns))
+        let ev_count: u64 = match wait_res {
+            .Ok(n) => n,
+            .Err(err) => {
+                if err.is_interrupted() {
+                    continue
+                }
+                break
+            }
+        }
+
+        let ev_now: u64 = std.perf.now_ns()
+        let idx: u64 = 0u64
+        while idx < ev_count {
+            let ev: std.sys.PollEvent = b.events[idx]
+            idx += 1u64
+            let tok: u64 = ev.token.raw
+            if tok == WAKE_TOKEN {
+                drain_wake_fd(wake_r)
+            } else if tok == CLIENT_TOKEN {
+                std.sync.Shared.with_mutex(session.inner, { mut s =>
+                    if !s.shutdown && !s.recovering && s.conn.connected() {
+                        if ev.error {
+                            mark_client_disconnected(mut b, mut s, mut forwarder, ev_now)
+                        } else {
+                            if ev.readable || ev.hangup {
+                                pump_client_reads(mut b, mut s, mut forwarder, mode, ev_now)
+                            }
+                            if s.conn.connected() && (ev.writable || !s.flow.queue.is_empty()) {
+                                pump_client_writes(mut b, mut s, mut forwarder, ev_now)
+                            }
+                        }
+                    }
+                })
+            } else if tok == TERMINAL_TOKEN {
+                if ev.writable && !b.terminal_eof {
+                    if !flush_terminal_writes(mut b) {
+                        b.terminal_eof = true
+                        if b.terminal_eof_at_ns.is_none() {
+                            b.terminal_eof_at_ns = .Some(ev_now)
+                        }
+                    }
+                }
+                if (ev.readable || ev.hangup || ev.error) && !b.terminal_eof {
+                    std.sync.Shared.with_mutex(session.inner, { mut s =>
+                        pump_terminal_reads(mut b, mut s, mode, ev_now)
+                        if s.conn.connected() && !s.recovering {
+                            pump_client_writes(mut b, mut s, mut forwarder, ev_now)
+                        }
+                    })
+                }
+            } else if b.pending_sock_waits.contains(tok) {
+                handle_sock_connect_reply(mut b, mut forwarder, tok)
+            }
+        }
+
+        expire_sock_connect_waits(mut b, mut forwarder, ev_now)
+    }
+
+    // Tear down pending socket-connect descriptors, poller, forwarder, and terminal fd.
+    while b.pending_sock_sends.pop_front() is .Some(req_fd) {
+        et_sys.posix.close_quiet(req_fd)
+    }
+    let wtoks: Vec<u64> = b.pending_sock_waits.keys()
+    let wi: u64 = 0u64
+    while wi < wtoks.len() {
+        if b.pending_sock_waits.remove(wtoks[wi]) is .Some(w) {
+            let _d: Result<(), std.sys.IoError> =
+                try std.sys.Poll.deregister(mut b.poller, w.reply_fd)
+            et_sys.posix.close_quiet(w.reply_fd)
+        }
+        wi += 1u64
+    }
+    let _pc: Result<(), std.sys.IoError> = try std.sys.Poll.close(mut b.poller)
+    forwarder.close()
+    et_sys.posix.close_quiet(terminal_fd)
+}

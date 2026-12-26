@@ -1,0 +1,220 @@
+/// Pure logging configuration & UTC timestamp resolution helpers (`caps: []`),
+/// matching `et-cli/src/logging.rs` semantics (`ET_DEBUG`, `ET_LOGDIR`, `ET_VERBOSE`).
+namespace et_cli.logging
+
+/// Upstream default max log size for `etserver` (20 MiB).
+pub const DEFAULT_MAX_LOG_SIZE: u64 = 20971520u64
+
+/// Host OS family for default debug log directory resolution.
+@derive(Copy)
+pub enum HostPlatform {
+    Unix,
+    MacOs,
+    Windows,
+}
+
+/// True when an `ET_DEBUG` value enables debug overrides (`1`, `true`, `yes`, `on` case-insensitive).
+pub fn is_env_debug_enabled(value: Option<str>) -> bool {
+    let .Some(v) = value else { return false }
+    v == "1"
+        || std.text.eq_ignore_ascii_case(v, "true")
+        || std.text.eq_ignore_ascii_case(v, "yes")
+        || std.text.eq_ignore_ascii_case(v, "on")
+}
+
+/// Resolve verbosity: CLI/INI value if non-zero, else `ET_VERBOSE`, else 2 when
+/// `ET_DEBUG` is enabled, else 0.
+pub fn resolve_verbose(configured: u8, debug: bool, et_verbose: Option<str>) -> u8 {
+    if configured > 0u8 {
+        return configured
+    }
+    if et_verbose is .Some(raw) {
+        if et_cli.parse_u8_exact(raw) is .Some(level) {
+            return level
+        }
+    }
+    if debug { 2u8 } else { 0u8 }
+}
+
+/// Resolve log directory: configured path if present, else `ET_LOGDIR`, else
+/// durable debug default when `ET_DEBUG` is set, else `temp_dir`.
+pub fn resolve_log_directory(
+    configured: Option<str>,
+    debug: bool,
+    et_logdir: Option<str>,
+    debug_default: str,
+    temp_dir: str,
+) -> str {
+    if configured is .Some(dir) {
+        return dir.clone()
+    }
+    if et_logdir is .Some(dir) {
+        return dir.clone()
+    }
+    if debug {
+        debug_default.clone()
+    } else {
+        temp_dir.clone()
+    }
+}
+
+/// When `ET_DEBUG` is enabled, logging is never silent. Otherwise keep `configured`.
+pub fn resolve_silent(configured: bool, et_debug: Option<str>) -> bool {
+    if is_env_debug_enabled(et_debug) { false } else { configured }
+}
+
+priv fn is_abs_path(path: str, is_windows: bool) -> bool {
+    let n: u64 = path.len()
+    if n == 0u64 {
+        return false
+    }
+    if is_windows {
+        if n >= 3u64 && std.text.is_ascii_alpha(path.byte(0u64)) && path.byte(1u64) == 58u8 {
+            let sep: u8 = path.byte(2u64)
+            return sep == 92u8 || sep == 47u8
+        }
+        return false
+    }
+    path.byte(0u64) == 47u8
+}
+
+priv fn join_path(base: str, tail: str, is_windows: bool) -> str {
+    let sep: str = if is_windows { "\\" } else { "/" }
+    let n: u64 = base.len()
+    if n > 0u64 && (base.byte(n - 1u64) == 47u8 || (is_windows && base.byte(n - 1u64) == 92u8)) {
+        "$base$tail"
+    } else {
+        "$base$sep$tail"
+    }
+}
+
+/// Durable debug log directory under `$HOME/Library/Logs/et-blood` (macOS),
+/// `%LOCALAPPDATA%\et-blood` (Windows), or `$XDG_STATE_HOME/et-blood` /
+/// `$HOME/.local/state/et-blood` elsewhere. Falls back to `temp_dir`.
+pub fn resolve_default_debug_log_directory(
+    platform: HostPlatform,
+    home: Option<str>,
+    xdg_state_home: Option<str>,
+    local_app_data: Option<str>,
+    temp_dir: str,
+) -> str {
+    match platform {
+        .MacOs => {
+            if home is .Some(h) {
+                if is_abs_path(h, false) {
+                    return join_path(h, "Library/Logs/et-blood", false)
+                }
+            }
+            return temp_dir.clone()
+        },
+        .Windows => {
+            if local_app_data is .Some(d) {
+                if is_abs_path(d, true) {
+                    return join_path(d, "et-blood", true)
+                }
+            }
+            return temp_dir.clone()
+        },
+        .Unix => {
+            if xdg_state_home is .Some(x) {
+                if is_abs_path(x, false) {
+                    return join_path(x, "et-blood", false)
+                }
+            }
+            if home is .Some(h) {
+                if is_abs_path(h, false) {
+                    return join_path(h, ".local/state/et-blood", false)
+                }
+            }
+            return temp_dir.clone()
+        },
+    }
+}
+
+/// Days-from-civil UTC conversion (Howard Hinnant's algorithm).
+/// Returns `(year, month, day, hour, minute, second)`.
+pub fn civil_from_unix(seconds: u64) -> (i64, u32, u32, u32, u32, u32) {
+    let days: i64 = (seconds / 86400u64).to_i64()
+    let rem: u64 = seconds % 86400u64
+    let z: i64 = days + 719468i64
+    let era: i64 = if z >= 0i64 { z / 146097i64 } else { (z - 146096i64) / 146097i64 }
+    let doe: i64 = z - era * 146097i64
+    let yoe: i64 = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y: i64 = yoe + era * 400i64
+    let doy: i64 = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp: i64 = (5i64 * doy + 2i64) / 153i64
+    let day: u32 = (doy - (153i64 * mp + 2i64) / 5i64 + 1i64).to_u32()
+    let month: u32 = (if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }).to_u32()
+    let year: i64 = if month <= 2u32 { y + 1i64 } else { y }
+    let hour: u32 = (rem / 3600u64).to_u32()
+    let minute: u32 = ((rem % 3600u64) / 60u64).to_u32()
+    let second: u32 = (rem % 60u64).to_u32()
+    (year, month, day, hour, minute, second)
+}
+
+priv fn push_pad_zero(mut out: str, val: u64, width: u64) {
+    let len: u64 = std.text.decimal_len(val)
+    if len < width {
+        let pad: u64 = width - len
+        for _: u64 in 0u64..pad {
+            out.push_byte(48u8)
+        }
+    }
+    std.text.push_u64(mut out, val)
+}
+
+/// RFC3339 UTC timestamp with millisecond precision (`YYYY-MM-DDTHH:MM:SS.mmmZ`).
+pub fn format_log_timestamp(seconds: u64, subsec_millis: u32) -> str {
+    let (year, month, day, hour, minute, second): (i64, u32, u32, u32, u32, u32) =
+        civil_from_unix(seconds)
+    let out: str = ""
+    let y: u64 = if year >= 0i64 { year.to_u64() } else { 0u64 }
+    push_pad_zero(mut out, y, 4u64)
+    out.push_byte(45u8)
+    push_pad_zero(mut out, month.to_u64(), 2u64)
+    out.push_byte(45u8)
+    push_pad_zero(mut out, day.to_u64(), 2u64)
+    out.push_byte(84u8)
+    push_pad_zero(mut out, hour.to_u64(), 2u64)
+    out.push_byte(58u8)
+    push_pad_zero(mut out, minute.to_u64(), 2u64)
+    out.push_byte(58u8)
+    push_pad_zero(mut out, second.to_u64(), 2u64)
+    out.push_byte(46u8)
+    push_pad_zero(mut out, (subsec_millis % 1000u32).to_u64(), 3u64)
+    out.push_byte(90u8)
+    out
+}
+
+/// Upstream log filename pattern: `<prefix>-<YYYY-MM-DD_HH-MM-SS>.<micros>[_<pid>].log`.
+pub fn format_log_filename(
+    prefix: str,
+    seconds: u64,
+    subsec_micros: u32,
+    pid: Option<u32>,
+) -> str {
+    let (year, month, day, hour, minute, second): (i64, u32, u32, u32, u32, u32) =
+        civil_from_unix(seconds)
+    let out: str = prefix.clone()
+    out.push_byte(45u8)
+    let y: u64 = if year >= 0i64 { year.to_u64() } else { 0u64 }
+    push_pad_zero(mut out, y, 4u64)
+    out.push_byte(45u8)
+    push_pad_zero(mut out, month.to_u64(), 2u64)
+    out.push_byte(45u8)
+    push_pad_zero(mut out, day.to_u64(), 2u64)
+    out.push_byte(95u8)
+    push_pad_zero(mut out, hour.to_u64(), 2u64)
+    out.push_byte(45u8)
+    push_pad_zero(mut out, minute.to_u64(), 2u64)
+    out.push_byte(45u8)
+    push_pad_zero(mut out, second.to_u64(), 2u64)
+    out.push_byte(46u8)
+    push_pad_zero(mut out, (subsec_micros % 1000000u32).to_u64(), 6u64)
+    if pid is .Some(p) {
+        out.push_byte(95u8)
+        std.text.push_u64(mut out, p.to_u64())
+    }
+    out.push(".log")
+    out
+}

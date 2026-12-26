@@ -1,0 +1,491 @@
+/// `etserver` argument parser and `/etc/et.cfg` INI configuration resolver,
+/// matching upstream `TerminalServerMain.cpp` + `[Networking]`/`[Debug]` INI schema
+/// and `ET_*` environment variable overrides.
+namespace et_cli.server
+
+pub const DEFAULT_PORT: u16 = 2022u16
+pub const DEFAULT_CONFIG_PATH: str = "/etc/et.cfg"
+
+/// Kernel accept-queue depth (`listen(2)` backlog). Matches ET #798.
+pub const DEFAULT_LISTEN_BACKLOG: i32 = 128i32
+
+/// Upstream default max log size for `etserver` (20 MiB).
+pub const DEFAULT_LOG_SIZE: u64 = 20971520u64
+
+pub const SERVER_HELP: str = "Usage: etserver [OPTIONS]\n\nListen for ET client connections and spawn terminal sessions.\n\nOptions:\n  -p, --port <PORT>               TCP listen port [default: 2022]\n      --bindip <IP>               Bind IPv4/IPv6 address [default: 0.0.0.0]\n      --disconnect-timeout <MIN>  Minutes a disconnected terminal may remain alive (0 disables)\n      --serverfifo <PATH>         Unix router socket path\n      --daemon                    Daemonize the server\n      --cfgfile <PATH>            Configuration INI path [default: /etc/et.cfg]\n  -l, --logdir <DIR>              Directory for log files\n      --logtostdout               Mirror logs to stdout\n      --pidfile <PATH>            Location of the pid file\n  -v, --verbose <LEVEL>           Verbosity level [default: 0]\n  -V, --version                   Print version\n  -h, --help                      Print help\n"
+
+@derive(std.Eq)
+pub struct ServerArgs {
+    pub port: Option<u16>,
+    pub bindip: Option<std.sys.IpAddr>,
+    /// CLI minutes, converted to seconds by the parser.
+    pub disconnect_timeout_seconds: Option<i32>,
+    pub serverfifo: Option<str>,
+    pub daemon: bool,
+    pub daemon_child: bool,
+    pub cfgfile: str,
+    pub logdir: Option<str>,
+    pub logtostdout: bool,
+    pub pidfile: Option<str>,
+    pub verbose: u8,
+    pub telemetry: Option<bool>,
+}
+
+@derive(std.Eq)
+pub struct ServerConfig {
+    pub port: u16,
+    pub bind_ip: std.sys.IpAddr,
+    pub server_fifo: Option<str>,
+    pub verbose: u8,
+    pub log_directory: str,
+    pub silent: bool,
+    pub log_size: u64,
+    /// Parsed for upstream compatibility only; `et.blood` never sends telemetry.
+    pub telemetry: bool,
+    /// Depth of the kernel accept queue. Always positive after resolution.
+    pub listen_backlog: i32,
+    /// Default for sessions without an explicit override. Zero disables expiry.
+    pub disconnect_timeout_seconds: i32,
+}
+
+/// Pure snapshot of `ET_*` environment variables passed in from the binary host
+/// (keeps `et_cli` `caps: []` and 100% deterministic to test).
+@derive(std.Eq)
+pub struct ServerEnv {
+    pub et_debug: Option<str>,
+    pub et_verbose: Option<str>,
+    pub et_logdir: Option<str>,
+    pub default_debug_logdir: str,
+    pub temp_dir: str,
+}
+
+pub fn ServerEnv.empty() -> ServerEnv {
+    ServerEnv {
+        et_debug: .None,
+        et_verbose: .None,
+        et_logdir: .None,
+        default_debug_logdir: "/tmp",
+        temp_dir: "/tmp",
+    }
+}
+
+@derive(std.Eq)
+pub enum ConfigError {
+    InvalidPort { pub value: str },
+    InvalidBindIp { pub value: str },
+    InvalidBacklog { pub value: str },
+    InvalidDisconnectTimeout { pub value: str },
+}
+
+pub fn ConfigError.message(e: ConfigError) -> str {
+    match e {
+        .InvalidPort { value } => "invalid server port: $value",
+        .InvalidBindIp { value } => "invalid server bind IP: $value",
+        .InvalidBacklog { value } => "invalid server listen backlog: $value",
+        .InvalidDisconnectTimeout { value } => {
+            "invalid server disconnect timeout in minutes: $value"
+        }
+    }
+}
+
+priv fn parse_port_val(value: str) -> Option<u16> {
+    let .Some(p) = et_cli.parse_u16_exact(value) else { return .None }
+    if p == 0u16 {
+        return .None
+    }
+    .Some(p)
+}
+
+priv fn parse_bind_ip_val(value: str) -> Option<std.sys.IpAddr> {
+    try {
+        .Some(std.sys.IpAddr.parse(value)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn parse_disconnect_timeout_val(value: str) -> Option<i32> {
+    let .Some(minutes) = et_cli.parse_i32_exact(value) else { return .None }
+    if minutes < 0i32 {
+        return .None
+    }
+    let seconds: i32 = try {
+        minutes.checked_mul(60i32)?
+    } catch {
+        std.Overflow { .. } => return .None,
+    }
+    .Some(seconds)
+}
+
+priv fn default_server_args() -> ServerArgs {
+    ServerArgs {
+        port: .None,
+        bindip: .None,
+        disconnect_timeout_seconds: .None,
+        serverfifo: .None,
+        daemon: false,
+        daemon_child: false,
+        cfgfile: DEFAULT_CONFIG_PATH,
+        logdir: .None,
+        logtostdout: false,
+        pidfile: .None,
+        verbose: 0u8,
+        telemetry: .None,
+    }
+}
+
+/// Parse `etserver` arguments starting with `argv[0]`.
+pub fn ServerArgs.try_parse_from(values: [str]) -> ServerArgs fails { et_cli.CliError } {
+    if values.len() <= 1u64 {
+        let empty: Vec<str> = Vec.new<str>()
+        return ServerArgs.parse_args(empty)?
+    }
+    let slice: Vec<str> = Vec.with_capacity<str>(values.len() - 1u64)
+    for i: u64 in 1u64..values.len() {
+        slice.push(values[i].clone())
+    }
+    ServerArgs.parse_args(slice)?
+}
+
+/// Parse `etserver` arguments without `argv[0]`.
+pub fn ServerArgs.parse_args(args: [str]) -> ServerArgs fails { et_cli.CliError } {
+    let out: ServerArgs = default_server_args()
+    let argc: u64 = args.len()
+    let i: u64 = 0u64
+
+    while i < argc {
+        let tok: str = args[i].clone()
+        let tlen: u64 = tok.len()
+        if tlen < 2u64 || tok.byte(0u64) != 45u8 {
+            fail et_cli.CliError.UnexpectedArgument { argument: tok }
+        }
+        if tok == "--" {
+            if i + 1u64 < argc {
+                fail et_cli.CliError.UnexpectedArgument { argument: args[i + 1u64].clone() }
+            }
+            break
+        }
+
+        if tok.byte(1u64) == 45u8 {
+            let body: str = tok[2u64..tlen].clone()
+            let name: str = ""
+            let inline_val: Option<str> = .None
+            if et_cli.find_byte(body, 61u8) is .Some(eq) {
+                name = body[0u64..eq].clone()
+                inline_val = .Some(body[eq + 1u64..body.len()].clone())
+            } else {
+                name = body
+            }
+
+            if name == "help" {
+                fail et_cli.CliError.DisplayHelp { text: SERVER_HELP }
+            } else if name == "version" {
+                fail et_cli.CliError.DisplayVersion { text: et_cli.LONG_VERSION }
+            } else if name == "daemon" {
+                if inline_val is .Some(_) {
+                    fail et_cli.CliError.InvalidValue { message: "--daemon does not take a value" }
+                }
+                out.daemon = true
+            } else if name == "daemon-child" {
+                if inline_val is .Some(_) {
+                    fail et_cli.CliError.InvalidValue {
+                        message: "--daemon-child does not take a value",
+                    }
+                }
+                out.daemon_child = true
+            } else if name == "logtostdout" {
+                if inline_val is .Some(_) {
+                    fail et_cli.CliError.InvalidValue {
+                        message: "--logtostdout does not take a value",
+                    }
+                }
+                out.logtostdout = true
+            } else if name == "telemetry" {
+                let raw: Option<str> = inline_val
+                if raw is .None && i + 1u64 < argc {
+                    let next: str = args[i + 1u64].clone()
+                    if next == "true" || next == "false" {
+                        i += 1u64
+                        raw = .Some(next)
+                    }
+                }
+                match raw {
+                    .None => out.telemetry = .Some(true),
+                    .Some(v) => if v == "true" {
+                        out.telemetry = .Some(true)
+                    } else if v == "false" {
+                        out.telemetry = .Some(false)
+                    } else {
+                        fail et_cli.CliError.InvalidValue {
+                            message: "invalid --telemetry value: $v",
+                        }
+                    },
+                }
+            } else if name == "port"
+                || name == "bindip"
+                || name == "disconnect-timeout"
+                || name == "serverfifo"
+                || name == "cfgfile"
+                || name == "logdir"
+                || name == "pidfile"
+                || name == "verbose"
+            {
+                let v: str = match inline_val {
+                    .Some(s) => s,
+                    .None => {
+                        if i + 1u64 >= argc {
+                            fail et_cli.CliError.MissingValue { option: "--$name" }
+                        }
+                        i += 1u64
+                        args[i].clone()
+                    },
+                }
+                if name == "port" {
+                    let .Some(p) = parse_port_val(v) else {
+                        fail et_cli.CliError.InvalidValue { message: "invalid --port: $v" }
+                    }
+                    out.port = .Some(p)
+                } else if name == "bindip" {
+                    let .Some(ip) = parse_bind_ip_val(v) else {
+                        fail et_cli.CliError.InvalidValue { message: "invalid --bindip: $v" }
+                    }
+                    out.bindip = .Some(ip)
+                } else if name == "disconnect-timeout" {
+                    let .Some(secs) = parse_disconnect_timeout_val(v) else {
+                        fail et_cli.CliError.InvalidValue {
+                            message: "invalid --disconnect-timeout: $v",
+                        }
+                    }
+                    out.disconnect_timeout_seconds = .Some(secs)
+                } else if name == "serverfifo" {
+                    out.serverfifo = .Some(v)
+                } else if name == "cfgfile" {
+                    out.cfgfile = v
+                } else if name == "logdir" {
+                    out.logdir = .Some(v)
+                } else if name == "pidfile" {
+                    out.pidfile = .Some(v)
+                } else if name == "verbose" {
+                    let .Some(lv) = et_cli.parse_u8_exact(v) else {
+                        fail et_cli.CliError.InvalidValue { message: "invalid --verbose: $v" }
+                    }
+                    out.verbose = lv
+                }
+            } else {
+                fail et_cli.CliError.UnknownOption { option: "--$name" }
+            }
+        } else {
+            // Short flags: -h, -V, -p <port>, -l <logdir>, -v <level>
+            let b: u8 = tok.byte(1u64)
+            let rest: Option<str> = if tlen > 2u64 {
+                .Some(tok[2u64..tlen].clone())
+            } else {
+                .None
+            }
+            if b == 104u8 && rest is .None {
+                fail et_cli.CliError.DisplayHelp { text: SERVER_HELP }
+            } else if b == 86u8 && rest is .None {
+                fail et_cli.CliError.DisplayVersion { text: et_cli.VERSION }
+            } else if b == 112u8 || b == 108u8 || b == 118u8 {
+                let flag_s: str = "-"
+                flag_s.push_byte(b)
+                let v: str = match rest {
+                    .Some(s) => s,
+                    .None => {
+                        if i + 1u64 >= argc {
+                            fail et_cli.CliError.MissingValue { option: flag_s }
+                        }
+                        i += 1u64
+                        args[i].clone()
+                    },
+                }
+                if b == 112u8 {
+                    let .Some(p) = parse_port_val(v) else {
+                        fail et_cli.CliError.InvalidValue { message: "invalid -p: $v" }
+                    }
+                    out.port = .Some(p)
+                } else if b == 108u8 {
+                    out.logdir = .Some(v)
+                } else if b == 118u8 {
+                    let .Some(lv) = et_cli.parse_u8_exact(v) else {
+                        fail et_cli.CliError.InvalidValue { message: "invalid -v: $v" }
+                    }
+                    out.verbose = lv
+                }
+            } else {
+                fail et_cli.CliError.UnknownOption { option: tok }
+            }
+        }
+        i += 1u64
+    }
+
+    out
+}
+
+/// Resolve `ServerConfig` from CLI args and optional INI text (no `ET_*` env overrides).
+pub fn resolve_config(args: ServerArgs, ini_text: Option<str>) -> ServerConfig fails { ConfigError } {
+    resolve_config_with_env(args, ini_text, ServerEnv.empty())?
+}
+
+/// Resolve `ServerConfig` with full CLI > INI > `ET_*` env precedence.
+pub fn resolve_config_with_env(
+    args: ServerArgs,
+    ini_text: Option<str>,
+    env: ServerEnv,
+) -> ServerConfig fails { ConfigError } {
+    let config: ServerConfig = ServerConfig {
+        port: DEFAULT_PORT,
+        bind_ip: .V4(std.sys.Ipv4Addr.UNSPECIFIED),
+        server_fifo: .None,
+        verbose: 0u8,
+        log_directory: env.temp_dir.clone(),
+        silent: false,
+        log_size: DEFAULT_LOG_SIZE,
+        telemetry: false,
+        listen_backlog: DEFAULT_LISTEN_BACKLOG,
+        disconnect_timeout_seconds: 0i32,
+    }
+
+    let ini_log_directory_set: bool = match ini_text {
+        .Some(text) => apply_ini(mut config, args, text)?,
+        .None => false,
+    }
+
+    if args.port is .Some(p) {
+        config.port = p
+    }
+    if args.bindip is .Some(ip) {
+        config.bind_ip = ip
+    }
+    if args.disconnect_timeout_seconds is .Some(secs) {
+        config.disconnect_timeout_seconds = secs
+    }
+    if args.serverfifo is .Some(path) {
+        config.server_fifo = .Some(path.clone())
+    }
+    if args.verbose > 0u8 {
+        config.verbose = args.verbose
+    }
+    if args.logdir is .Some(dir) {
+        config.log_directory = dir.clone()
+    }
+
+    let debug: bool = et_cli.logging.is_env_debug_enabled(env.et_debug)
+    config.verbose = et_cli.logging.resolve_verbose(config.verbose, debug, env.et_verbose)
+    let env_logdir_default: str = et_cli.logging.resolve_log_directory(
+        .None,
+        debug,
+        env.et_logdir,
+        env.default_debug_logdir,
+        env.temp_dir,
+    )
+    let log_source: LogDirSource = if args.logdir is .Some(_) {
+        .Cli
+    } else if ini_log_directory_set {
+        .Ini
+    } else {
+        .Environment
+    }
+    config.log_directory = resolve_server_log_directory(
+        config.log_directory,
+        log_source,
+        env_logdir_default,
+    )
+    config.silent = et_cli.logging.resolve_silent(config.silent, env.et_debug)
+    config
+}
+
+/// Source that determined `ServerConfig.log_directory`.
+@derive(Copy)
+pub enum LogDirSource {
+    Cli,
+    Ini,
+    Environment,
+}
+
+pub fn resolve_server_log_directory(
+    configured: str,
+    source: LogDirSource,
+    environment_default: str,
+) -> str {
+    match source {
+        .Cli => configured.clone(),
+        .Ini => configured.clone(),
+        .Environment => environment_default.clone(),
+    }
+}
+
+priv fn apply_ini(
+    mut config: ServerConfig,
+    args: ServerArgs,
+    text: str,
+) -> bool fails { ConfigError } {
+    let section: str = ""
+    let log_directory_set: bool = false
+    let lines: Vec<str> = std.text.lines(text)
+
+    for idx: u64 in 0u64..lines.len() {
+        let line: str = et_cli.trim_ascii(lines[idx])
+        let n: u64 = line.len()
+        if n == 0u64 || line.byte(0u64) == 35u8 || line.byte(0u64) == 59u8 {
+            continue
+        }
+        if line.byte(0u64) == 91u8 && line.byte(n - 1u64) == 93u8 {
+            section = std.text.ascii_lower_str(et_cli.trim_ascii(line[1u64..n - 1u64].clone()))
+            continue
+        }
+        let .Some(eq) = et_cli.find_byte(line, 61u8) else {
+            continue
+        }
+        let key: str = std.text.ascii_lower_str(et_cli.trim_ascii(line[0u64..eq].clone()))
+        let value: str = et_cli.trim_ascii(line[eq + 1u64..n].clone())
+
+        if section == "networking" {
+            if key == "port" && args.port is .None {
+                let .Some(p) = parse_port_val(value) else {
+                    fail ConfigError.InvalidPort { value }
+                }
+                config.port = p
+            } else if key == "bind_ip" && args.bindip is .None {
+                let .Some(ip) = parse_bind_ip_val(value) else {
+                    fail ConfigError.InvalidBindIp { value }
+                }
+                config.bind_ip = ip
+            } else if key == "disconnect_timeout" && args.disconnect_timeout_seconds is .None {
+                let .Some(secs) = parse_disconnect_timeout_val(value) else {
+                    fail ConfigError.InvalidDisconnectTimeout { value }
+                }
+                config.disconnect_timeout_seconds = secs
+            } else if key == "backlog" {
+                let .Some(parsed) = et_cli.parse_i32_exact(value) else {
+                    fail ConfigError.InvalidBacklog { value }
+                }
+                config.listen_backlog = if parsed > 0i32 { parsed } else { DEFAULT_LISTEN_BACKLOG }
+            }
+        } else if section == "debug" {
+            if key == "serverfifo" && args.serverfifo is .None && value.len() > 0u64 {
+                config.server_fifo = .Some(value)
+            } else if key == "verbose" && args.verbose == 0u8 {
+                if et_cli.parse_u8_exact(value) is .Some(lv) {
+                    config.verbose = lv
+                }
+            } else if key == "logdirectory" && args.logdir is .None {
+                config.log_directory = value
+                log_directory_set = true
+            } else if key == "silent" {
+                config.silent = match et_cli.parse_i64_exact(value) {
+                    .Some(v) => v != 0i64,
+                    .None => false,
+                }
+            } else if key == "logsize" {
+                if et_cli.parse_u64_exact(value) is .Some(sz) {
+                    if sz != 0u64 {
+                        config.log_size = sz
+                    }
+                }
+            }
+        }
+    }
+
+    log_directory_set
+}

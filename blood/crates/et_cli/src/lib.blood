@@ -1,0 +1,227 @@
+/// Command-line argument, tunnel, host-string, INI config, and pure logging helpers
+/// for `et.blood` (`et`, `etserver`, `etterminal`, `htm`, `htmd`).
+namespace et_cli
+
+/// ET version string. The client's `-V` is a separate OpenSSH compatibility query.
+pub const VERSION: str = "version 0.2.0"
+
+/// Long version string (`--version`), identifying the et.blood port.
+pub const LONG_VERSION: str = "version 0.2.0 (et.blood)\nA Blood port of Eternal Terminal\nhttps://github.com/minpeter/et.blood"
+
+/// Shared strict ASCII decimal unsigned 64-bit integer parser (matches Rust `str::parse::<u64>`).
+/// Rejects empty strings, whitespace, signs, and overflow.
+pub fn parse_u64_exact(s: str) -> Option<u64> {
+    let n: u64 = s.len()
+    if n == 0u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i: u64 in 0u64..n {
+        let b: u8 = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        let d: u64 = (b - 48u8).to_u64()
+        let next: u64 = try {
+            let mul: u64 = acc.checked_mul(10u64)?
+            mul.checked_add(d)?
+        } catch {
+            std.Overflow { .. } => return .None,
+        }
+        acc = next
+    }
+    .Some(acc)
+}
+
+/// Shared strict ASCII decimal signed 64-bit integer parser (matches Rust `str::parse::<i64>`).
+/// Accepts optional leading `+` or `-`, rejects whitespace and overflow.
+pub fn parse_i64_exact(s: str) -> Option<i64> {
+    let n: u64 = s.len()
+    if n == 0u64 {
+        return .None
+    }
+    let neg: bool = false
+    let start: u64 = 0u64
+    let first: u8 = s.byte(0u64)
+    if first == 45u8 {
+        neg = true
+        start = 1u64
+    } else if first == 43u8 {
+        start = 1u64
+    }
+    if start >= n {
+        return .None
+    }
+    let acc: i64 = 0i64
+    for i: u64 in start..n {
+        let b: u8 = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        let d: i64 = (b - 48u8).to_i64()
+        let next: i64 = try {
+            let mul: i64 = acc.checked_mul(10i64)?
+            if neg {
+                mul.checked_sub(d)?
+            } else {
+                mul.checked_add(d)?
+            }
+        } catch {
+            std.Overflow { .. } => return .None,
+        }
+        acc = next
+    }
+    .Some(acc)
+}
+
+/// Strict unsigned 16-bit integer parser (matches Rust `str::parse::<u16>`).
+pub fn parse_u16_exact(s: str) -> Option<u16> {
+    let .Some(v) = parse_u64_exact(s) else { return .None }
+    if v > 65535u64 {
+        return .None
+    }
+    .Some(v.to_u16())
+}
+
+/// Strict unsigned 8-bit integer parser (matches Rust `str::parse::<u8>`).
+pub fn parse_u8_exact(s: str) -> Option<u8> {
+    let .Some(v) = parse_u64_exact(s) else { return .None }
+    if v > 255u64 {
+        return .None
+    }
+    .Some(v.to_u8())
+}
+
+/// Strict unsigned 32-bit integer parser (matches Rust `str::parse::<u32>`).
+pub fn parse_u32_exact(s: str) -> Option<u32> {
+    let .Some(v) = parse_u64_exact(s) else { return .None }
+    if v > 4294967295u64 {
+        return .None
+    }
+    .Some(v.to_u32())
+}
+
+/// Strict signed 32-bit integer parser (matches Rust `str::parse::<i32>`).
+pub fn parse_i32_exact(s: str) -> Option<i32> {
+    let .Some(v) = parse_i64_exact(s) else { return .None }
+    if v < -2147483648i64 || v > 2147483647i64 {
+        return .None
+    }
+    .Some(v.to_i32())
+}
+
+/// First index of ASCII byte `target` in `s`, or `.None`.
+pub fn find_byte(s: str, target: u8) -> Option<u64> {
+    let n: u64 = s.len()
+    for i: u64 in 0u64..n {
+        if s.byte(i) == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Last index of ASCII byte `target` in `s`, or `.None`.
+pub fn rfind_byte(s: str, target: u8) -> Option<u64> {
+    let n: u64 = s.len()
+    if n == 0u64 {
+        return .None
+    }
+    loop (i: u64 = n - 1u64) {
+        if s.byte(i) == target {
+            break .Some(i)
+        }
+        if i == 0u64 {
+            break .None
+        }
+        continue(i - 1u64)
+    }
+}
+
+/// Trim leading and trailing ASCII whitespace (`' '`, `'\t'`, `'\r'`, `'\n'`, `'\x0b'`, `'\x0c'`).
+pub fn trim_ascii(s: str) -> str {
+    let n: u64 = s.len()
+    let start: u64 = 0u64
+    while start < n && std.text.is_ascii_space(s.byte(start)) {
+        start += 1u64
+    }
+    let end: u64 = n
+    while end > start && std.text.is_ascii_space(s.byte(end - 1u64)) {
+        end -= 1u64
+    }
+    s[start..end].clone()
+}
+
+/// Trim leading ASCII whitespace only.
+pub fn trim_ascii_start(s: str) -> str {
+    let n: u64 = s.len()
+    let start: u64 = 0u64
+    while start < n && std.text.is_ascii_space(s.byte(start)) {
+        start += 1u64
+    }
+    s[start..n].clone()
+}
+
+/// Split `s` into owned strings on every occurrence of ASCII byte `sep`.
+/// Always returns at least one element (matching Rust `str::split`).
+pub fn split_byte(s: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let n: u64 = s.len()
+    let start: u64 = 0u64
+    for i: u64 in 0u64..n {
+        if s.byte(i) == sep {
+            out.push(s[start..i].clone())
+            start = i + 1u64
+        }
+    }
+    out.push(s[start..n].clone())
+    out
+}
+
+/// Common CLI parsing error shared by `client`, `server`, `terminal`, and `htm` parsers.
+///
+/// Mirrors `#944`: `--help`/`-h` and `--version` exit 0 (stdout); all argument errors
+/// (including missing host and `--keepalive` out of range) exit 1 (stderr).
+@derive(std.Eq)
+pub enum CliError {
+    DisplayHelp { pub text: str },
+    DisplayVersion { pub text: str },
+    MissingHost { pub message: str },
+    UnknownOption { pub option: str },
+    MissingValue { pub option: str },
+    InvalidValue { pub message: str },
+    Conflict { pub message: str },
+    UnexpectedArgument { pub argument: str },
+}
+
+/// Process exit code for `CliError` (0 for help/version, 1 for argument errors per #944).
+pub fn CliError.exit_code(e: CliError) -> i32 {
+    match e {
+        .DisplayHelp { .. } => 0i32,
+        .DisplayVersion { .. } => 0i32,
+        _ => 1i32,
+    }
+}
+
+/// Whether this `CliError` should be written to stderr (`true`) vs stdout (`false`).
+pub fn CliError.is_stderr(e: CliError) -> bool {
+    match e {
+        .DisplayHelp { .. } => false,
+        .DisplayVersion { .. } => false,
+        _ => true,
+    }
+}
+
+/// Human-readable message for `CliError`.
+pub fn CliError.message(e: CliError) -> str {
+    match e {
+        .DisplayHelp { text } => text.clone(),
+        .DisplayVersion { text } => text.clone(),
+        .MissingHost { message } => message.clone(),
+        .UnknownOption { option } => "unknown option: $option",
+        .MissingValue { option } => "$option requires an argument",
+        .InvalidValue { message } => message.clone(),
+        .Conflict { message } => message.clone(),
+        .UnexpectedArgument { argument } => "unexpected argument: $argument",
+    }
+}

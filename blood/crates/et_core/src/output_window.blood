@@ -1,0 +1,321 @@
+/// Server-side BBR-inspired bound on terminal output a client has not acknowledged.
+/// Uses monotonic nanosecond timestamps (`u64`) for deterministic, clock-free testing.
+namespace et_core.output_window
+
+pub const MIN_PIPE_BYTES: u64 = 512u64 * 1024u64
+pub const PIPE_GAIN: u64 = 2u64
+pub const MAX_WINDOW_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+pub const PATIENCE_NS: u64 = 10_000_000_000u64
+
+priv const PACKET_OVERHEAD: i64 = 2i64 + et_core.crypto.MAC_LEN.to_i64()
+priv const MARK_SPACING: u64 = 16u64 * 1024u64
+priv const MARKS_PER_WINDOW: u64 = 64u64
+priv const MAX_MARKS: u64 = 256u64
+priv const PIPE_SAMPLES: u64 = 8u64
+
+@derive(std.Eq, std.Show, Copy)
+pub struct WriteEvent {
+    pub sequence: i64,
+    pub payload_len: u64,
+    pub terminal: bool = false,
+    pub carries_ack: bool = false,
+    pub now_ns: u64 = 0u64,
+}
+
+@derive(Copy)
+priv struct Mark {
+    sequence: i64,
+    sent_ns: u64,
+    terminal: u64,
+    delivered: u64,
+    delivered_at_ns: u64,
+    first_sent_ns: u64,
+}
+
+@derive(Copy)
+priv struct StallState {
+    seen: i64,
+    since_ns: u64,
+}
+
+pub struct OutputWindow {
+    priv marks: std.VecDeque<Mark>,
+    priv since_mark: u64,
+    priv written: u64,
+    priv delivered: u64,
+    priv terminal_written: u64,
+    priv terminal_delivered: u64,
+    priv delivered_at_ns: Option<u64>,
+    priv delivered_sent_ns: Option<u64>,
+    priv min_rtt_ns: Option<u64>,
+    priv pipe: [u64; 8],
+    priv next_pipe: u64,
+    priv ack_written: Option<i64>,
+    priv peer_reads_acks: bool,
+    priv armed: bool,
+    priv acknowledged_here: bool,
+    priv stalled: Option<StallState>,
+    priv released: Option<i64>,
+}
+
+pub fn OutputWindow.new() -> OutputWindow {
+    OutputWindow {
+        marks: std.VecDeque.new<Mark>(),
+        since_mark: 0u64,
+        written: 0u64,
+        delivered: 0u64,
+        terminal_written: 0u64,
+        terminal_delivered: 0u64,
+        delivered_at_ns: .None,
+        delivered_sent_ns: .None,
+        min_rtt_ns: .None,
+        pipe: [0u64; 8],
+        next_pipe: 0u64,
+        ack_written: .None,
+        peer_reads_acks: false,
+        armed: false,
+        acknowledged_here: false,
+        stalled: .None,
+        released: .None,
+    }
+}
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a { std.u64.MAX } else { a + b }
+}
+
+priv fn sat_sub_u64(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+priv fn sat_mul_u64(a: u64, b: u64) -> u64 {
+    if a == 0u64 || b == 0u64 { return 0u64 }
+    if a > std.u64.MAX / b { std.u64.MAX } else { a * b }
+}
+
+/// Exact `floor((a * b) / d)` in 128-bit arithmetic, saturated to `u64.MAX`.
+@overflow(wrap)
+pub fn mul_div_u64(a: u64, b: u64, d: u64) -> u64 {
+    if d == 0u64 { return std.u64.MAX }
+    let hi: u64 = a.mul_hi(b)
+    let lo: u64 = a * b
+    if hi == 0u64 {
+        return lo / d
+    }
+    if hi >= d {
+        return std.u64.MAX
+    }
+    // Restoring 64-step binary long division on `(hi, lo) / d`.
+    let rem: u64 = hi
+    let q: u64 = 0u64
+    let bit: u64 = 64u64
+    while bit > 0u64 {
+        bit -= 1u64
+        let msb: u64 = rem >> 63u64
+        rem = (rem << 1u64) | ((lo >> bit) & 1u64)
+        q = q << 1u64
+        if msb != 0u64 || rem >= d {
+            rem = rem - d
+            q = q | 1u64
+        }
+    }
+    q
+}
+
+pub fn OutputWindow.for_new_transport(w: OutputWindow) -> OutputWindow {
+    OutputWindow {
+        marks: std.VecDeque.new<Mark>(),
+        since_mark: 0u64,
+        written: w.written,
+        delivered: w.delivered,
+        terminal_written: w.terminal_written,
+        terminal_delivered: w.terminal_delivered,
+        delivered_at_ns: .None,
+        delivered_sent_ns: .None,
+        min_rtt_ns: .None,
+        pipe: [0u64; 8],
+        next_pipe: 0u64,
+        ack_written: .None,
+        peer_reads_acks: w.peer_reads_acks,
+        armed: w.armed,
+        acknowledged_here: false,
+        stalled: .None,
+        released: .None,
+    }
+}
+
+pub fn OutputWindow.seed_round_trip_ns(mut w: OutputWindow, rtt_ns: u64) {
+    w.min_rtt_ns = match w.min_rtt_ns {
+        .Some(prev) => .Some(std.num.min<u64>(prev, rtt_ns)),
+        .None => .Some(rtt_ns),
+    }
+}
+
+pub fn OutputWindow.window(w: OutputWindow) -> u64 {
+    let max_pipe: u64 = 0u64
+    let i: u64 = 0u64
+    while i < PIPE_SAMPLES {
+        if w.pipe[i] > max_pipe {
+            max_pipe = w.pipe[i]
+        }
+        i += 1u64
+    }
+    let pipe: u64 = std.num.max<u64>(sat_mul_u64(max_pipe, PIPE_GAIN), MIN_PIPE_BYTES)
+    std.num.min<u64>(sat_add_u64(et_core.keepalive.ACK_INTERVAL_BYTES, pipe), MAX_WINDOW_BYTES)
+}
+
+priv fn OutputWindow.unacknowledged_terminal(w: OutputWindow, unacknowledged: u64) -> u64 {
+    std.num.min<u64>(sat_sub_u64(w.terminal_written, w.terminal_delivered), unacknowledged)
+}
+
+pub fn OutputWindow.on_write(mut w: OutputWindow, ev: WriteEvent) {
+    w.written = sat_add_u64(w.written, ev.payload_len)
+    if ev.terminal {
+        w.terminal_written = sat_add_u64(w.terminal_written, ev.payload_len)
+    }
+    if ev.carries_ack && w.ack_written.is_none() {
+        w.ack_written = .Some(ev.sequence)
+    }
+    if !w.acknowledged_here {
+        return
+    }
+    let spacing: u64 = std.num.max<u64>(w.window() / MARKS_PER_WINDOW, MARK_SPACING)
+    if w.marks.is_empty() || w.since_mark >= spacing {
+        if w.marks.len() == MAX_MARKS {
+            let _dropped = w.marks.pop_front()
+        }
+        let delivered_at: u64 = match w.delivered_at_ns {
+            .Some(t) => t,
+            .None => ev.now_ns,
+        }
+        let first_sent: u64 = match w.delivered_sent_ns {
+            .Some(t) => t,
+            .None => ev.now_ns,
+        }
+        w.marks.push_back(Mark {
+            sequence: ev.sequence,
+            sent_ns: ev.now_ns,
+            terminal: w.terminal_written,
+            delivered: w.delivered,
+            delivered_at_ns: delivered_at,
+            first_sent_ns: first_sent,
+        })
+        w.since_mark = 0u64
+    }
+    w.since_mark = sat_add_u64(w.since_mark, ev.payload_len)
+}
+
+pub fn OutputWindow.on_ack(
+    mut w: OutputWindow,
+    acknowledged: i64,
+    unacknowledged: u64,
+    now_ns: u64,
+) {
+    let delivered: u64 = sat_sub_u64(w.written, unacknowledged)
+    let newest: Option<Mark> = .None
+    while w.marks.front() is .Some(front_mark) {
+        if front_mark.sequence > acknowledged {
+            break
+        }
+        newest = w.marks.pop_front()
+    }
+    if w.marks.is_empty() && w.marks.capacity() > MAX_MARKS / 4u64 {
+        w.marks = std.VecDeque.new<Mark>()
+    }
+    if newest is .Some(mark) && w.min_rtt_ns is .Some(seeded) {
+        let sample_rtt: u64 = sat_sub_u64(now_ns, mark.sent_ns)
+        let min_rtt: u64 = std.num.min<u64>(seeded, sample_rtt)
+        w.min_rtt_ns = .Some(min_rtt)
+        let ack_span: u64 = sat_sub_u64(now_ns, mark.delivered_at_ns)
+        let send_span: u64 = sat_sub_u64(mark.sent_ns, mark.first_sent_ns)
+        let span: u64 = std.num.max<u64>(ack_span, send_span)
+        let bytes: u64 = sat_sub_u64(delivered, mark.delivered)
+        if span > 0u64 {
+            w.pipe[w.next_pipe] = mul_div_u64(bytes, min_rtt, span)
+            w.next_pipe = (w.next_pipe + 1u64) % PIPE_SAMPLES
+        }
+    }
+    if newest is .Some(mark) {
+        w.terminal_delivered = std.num.max<u64>(w.terminal_delivered, mark.terminal)
+        w.delivered_sent_ns = .Some(mark.sent_ns)
+    }
+    if delivered > w.delivered || w.delivered_at_ns.is_none() {
+        w.delivered = std.num.max<u64>(w.delivered, delivered)
+        w.delivered_at_ns = .Some(now_ns)
+    }
+    w.acknowledged_here = true
+    if w.ack_written is .Some(seq) && acknowledged >= seq {
+        w.peer_reads_acks = true
+    }
+    if w.peer_reads_acks && w.unacknowledged_terminal(unacknowledged) >= w.window() {
+        w.armed = true
+    }
+}
+
+/// Returns `.Some(release_deadline_ns)` when terminal output must wait for an ack,
+/// or `.None` while terminal output may be transmitted.
+pub fn OutputWindow.blocked(
+    mut w: OutputWindow,
+    acknowledged: i64,
+    unacknowledged: u64,
+    now_ns: u64,
+) -> Option<u64> {
+    if !w.armed || !w.acknowledged_here {
+        w.stalled = .None
+        return .None
+    }
+    if w.released is .Some(rel) {
+        if acknowledged <= rel {
+            return .None
+        }
+        w.released = .None
+    }
+    if w.unacknowledged_terminal(unacknowledged) < w.window() {
+        w.stalled = .None
+        return .None
+    }
+    let since_ns: u64 = match w.stalled {
+        .Some(st) => {
+            if st.seen == acknowledged {
+                if sat_sub_u64(now_ns, st.since_ns) >= PATIENCE_NS {
+                    w.released = .Some(acknowledged)
+                    w.stalled = .None
+                    return .None
+                }
+                st.since_ns
+            } else {
+                w.stalled = .Some(StallState { seen: acknowledged, since_ns: now_ns })
+                now_ns
+            }
+        }
+        .None => {
+            w.stalled = .Some(StallState { seen: acknowledged, since_ns: now_ns })
+            now_ns
+        }
+    }
+    .Some(sat_add_u64(since_ns, PATIENCE_NS))
+}
+
+pub fn OutputWindow.is_armed(w: OutputWindow) -> bool {
+    w.armed
+}
+
+pub fn OutputWindow.peer_reads_acks(w: OutputWindow) -> bool {
+    w.peer_reads_acks
+}
+
+/// Payload bytes behind a writer's delivery backlog (excluding 2B header + 16B MAC per packet).
+pub fn unacknowledged_payload(acknowledged: i64, unacknowledged_wire: i64, sequence: i64) -> u64 {
+    let diff: i64 = if sequence > acknowledged { sequence - acknowledged } else { 0i64 }
+    let overhead: i64 = if diff > std.i64.MAX / PACKET_OVERHEAD {
+        std.i64.MAX
+    } else {
+        diff * PACKET_OVERHEAD
+    }
+    let payload: i64 = if unacknowledged_wire > overhead {
+        unacknowledged_wire - overhead
+    } else {
+        0i64
+    }
+    payload.to_u64()
+}

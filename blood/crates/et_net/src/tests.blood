@@ -1,0 +1,2081 @@
+/// Comprehensive automated test suite for `et_net`:
+/// - `framing_io`: 8-byte LE framing, >64 KiB chunked reads, idle & absolute deadlines (#784)
+/// - `handshake`: loopback TCP v6 challenge, wrong-key, mismatch, resetProof, #898, #936, InitialPayload
+/// - `connection`: encrypted loopback streaming, in-place decrypt, keepalive ACK trimming, OutputWindow,
+///   non-blocking pending writes, split ConnectionReader, MSG_PEEK dead-peer detection,
+///   reconnect/recovery catchup after socket drop/RST, establish_reset rekey, authenticate_peer
+/// - `local_ipc`: BufferedLocalDecoder single-read() multi-packet drain, TerminalBufferFrame vectored
+///   stdout/stderr, RouterFraming, SCM_RIGHTS TERMINAL_SOCKET_CONNECT (#934), 0600/0700 Unix listener,
+///   SO_PEERCRED validation, .cap sidecar inode lifecycle
+/// - `socks`: SOCKS4/4a/5 (IPv4/domain/IPv6), pipelined early_data & 64 KiB cap
+/// - `x11`: synthetic cookie gen, validate_x11_request, LE/BE split rewrite, bad/expired, Xauthority
+/// - `forward`: inline headroom encode & try_fast_parse_data parity, decode_window, end-to-end -L/-R
+///   TCP & Unix forwarding, -D SOCKS5 with early_data, PortForwardWindow pacing & sibling isolation,
+///   end-to-end X11 cookie rewrite
+namespace et_net.tests
+
+// ── Shared Test Helpers ──────────────────────────────────────────────────────
+
+priv fn test_key(seed: u8) -> [u8; 32] {
+    let k: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        k[i] = seed ^ i.to_u8()
+        i += 1u64
+    }
+    k
+}
+
+priv fn tcp_loopback_pair() -> (i32, i32) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener: std.os.Fd = et_net.bind_tcp_host(.Some("127.0.0.1"), 0u16, 16i32)?
+    let port_res: Result<u16, std.sys.IoError> = try std.sys.Net.local_port(listener)
+    let port: u16 = match port_res {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            fail e
+        }
+    }
+    let addr: std.sys.SocketAddr = match try std.sys.SocketAddr.parse_ip("127.0.0.1", port) {
+        .Ok(a) => a,
+        .Err(_) => {
+            std.sys.Net.close_quiet(move listener)
+            fail std.sys.IoError { kind: .Invalid, path: "127.0.0.1" }
+        }
+    }
+    let client_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(addr, .None)
+    let client: std.os.Fd = match move client_res {
+        .Ok(f) => move f,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            fail e
+        }
+    }
+    let server_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept(listener)
+    std.sys.Net.close_quiet(move listener)
+    let server: std.os.Fd = match move server_res {
+        .Ok(f) => move f,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move client)
+            fail e
+        }
+    }
+    (std.os.into_raw(move client), std.os.into_raw(move server))
+}
+
+priv fn unix_pair_raw() -> (i32, i32) needs { std.sys.Unix } fails { std.sys.IoError } {
+    let (a, b) = std.sys.Unix.pair()?
+    (std.os.into_raw(move a), std.os.into_raw(move b))
+}
+
+priv fn send_all_raw(fd: i32, bytes: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    let sent: u64 = 0u64
+    let total: u64 = bytes.len
+    while sent < total {
+        let n: u64 = et_net.send_raw(fd, bytes[sent..total])?
+        if n == 0u64 {
+            fail std.os.Errno { code: std.os.EPIPE }
+        }
+        sent += n
+    }
+}
+
+priv fn recv_exact_raw(
+    fd: i32,
+    len: u64,
+    timeout_ns: u64,
+) -> Vec<u8> needs { std.os.Libc } fails { et_net.framing_io.FramingError } {
+    let out: Vec<u8> = Vec.filled<u8>(len, 0u8)
+    let view: [u8] = out.view_of_mut()
+    let deadline: u64 = et_net.deadline_after(std.perf.now_ns(), timeout_ns)
+    et_net.framing_io.read_exact_deadline(fd, mut view, deadline)?
+    out
+}
+
+priv fn make_pattern(len: u64, seed: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
+    let i: u64 = 0u64
+    while i < len {
+        out.push(((i.to_u8() ^ seed) & 0x7fu8) | 0x20u8)
+        i += 1u64
+    }
+    out
+}
+
+priv fn make_temp_dir(tag: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path: str = "/tmp/et_net_${tag}_${std.perf.now_ns()}"
+    std.sys.Fs.create_dir_mode(path, 0o700u32)?
+    path
+}
+
+priv fn cleanup_path_quiet(path: str) needs { std.sys.Fs } {
+    let _r: Result<(), std.sys.IoError> = try std.sys.Fs.remove(path)
+}
+
+priv fn cleanup_dir_quiet(path: str) needs { std.sys.Fs } {
+    let _r: Result<(), std.sys.IoError> = try std.sys.Fs.remove(path)
+}
+
+priv fn pump_engines(
+    mut a: et_net.forward.ForwardEngine,
+    mut b: et_net.forward.ForwardEngine,
+    rounds: u64,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.os.Libc } fails { et_net.forward.ForwardError } {
+    let r: u64 = 0u64
+    while r < rounds {
+        let _na: u64 = a.poll_once(.Some(1_000_000u64))?
+        while a.pop_outbound() is .Some(pkt) {
+            let _h: bool = b.handle_packet(pkt)?
+        }
+        let _nb: u64 = b.poll_once(.Some(1_000_000u64))?
+        while b.pop_outbound() is .Some(pkt) {
+            let _h: bool = a.handle_packet(pkt)?
+        }
+        r += 1u64
+    }
+}
+
+// ── 1. Framing I/O Tests ─────────────────────────────────────────────────────
+
+test "framing_io: encode/decode roundtrip, negative and oversized length rejection" {
+    let payload: Vec<u8> = std.bytes.of_str("eternal-terminal-v6")
+    let framed_res: Result<Vec<u8>, et_net.framing_io.FramingError> =
+        try et_net.framing_io.encode_frame_limited(payload, 1024i64)
+    let .Ok(framed) = move framed_res else {
+        assert false
+        return
+    }
+    assert framed.len() == 8u64 + payload.len()
+    let dec_res: Result<(Vec<u8>, u64), et_net.framing_io.FramingError> =
+        try et_net.framing_io.decode_frame_limited(framed, 1024i64)
+    let .Ok((decoded, consumed)) = move dec_res else {
+        assert false
+        return
+    }
+    assert consumed == framed.len()
+    assert decoded == payload
+
+    // Negative length prefix must fail LengthOutOfBounds
+    let neg_prefix: [u8; 8] = et_net.framing_io.encode_len_i64_le(-5i64)
+    let neg_res: Result<u64, et_net.framing_io.FramingError> =
+        try et_net.framing_io.decode_len_i64_le(neg_prefix, 1024i64)
+    assert neg_res is .Err(.LengthOutOfBounds)
+
+    // Oversized length prefix must fail LengthOutOfBounds
+    let big_prefix: [u8; 8] = et_net.framing_io.encode_len_i64_le(4097i64)
+    let big_res: Result<u64, et_net.framing_io.FramingError> =
+        try et_net.framing_io.decode_len_i64_le(big_prefix, 4096i64)
+    assert big_res is .Err(.LengthOutOfBounds)
+
+    // Truncated frame buffer must fail Eof
+    let trunc_res: Result<(Vec<u8>, u64), et_net.framing_io.FramingError> =
+        try et_net.framing_io.decode_frame_limited(framed.view_range(0u64, 10u64), 1024i64)
+    assert trunc_res is .Err(.Eof)
+}
+
+test "framing_io: >64 KiB multi-chunk read and coalesced write over socketpair" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, et_sys.posix.EtSys } {
+        let pair_res = try unix_pair_raw()
+        let .Ok((a, b)) = pair_res else {
+            assert false
+            return
+        }
+        defer et_sys.posix.close_quiet(a)
+        defer et_sys.posix.close_quiet(b)
+
+        // 192 KiB forces 3x 64 KiB chunked reads (#890)
+        let big: Vec<u8> = make_pattern(192u64 * 1024u64 + 777u64, 0x3au8)
+        let expected: Vec<u8> = big.clone()
+        let deadline: u64 = et_net.deadline_after(std.perf.now_ns(), 5_000_000_000u64)
+
+        let (w_res, r_res) = all {
+            provide { std.os.Libc } {
+                try et_net.framing_io.write_frame_limited_deadline(a, big, 512i64 * 1024i64, deadline)
+            },
+            provide { std.os.Libc } {
+                try et_net.framing_io.read_frame_limited_deadline(b, 512i64 * 1024i64, deadline)
+            },
+        }
+        assert w_res.is_ok()
+        let .Ok(got) = move r_res else {
+            assert false
+            return
+        }
+        assert got == expected
+    }
+}
+
+test "framing_io: drip-fed prefix timeout and slow-trickle absolute deadline (#784)" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, et_sys.posix.EtSys } {
+        // Case 1: idle timeout after 4-byte partial length prefix
+        let .Ok((a1, b1)) = try unix_pair_raw() else {
+            assert false
+            return
+        }
+        defer et_sys.posix.close_quiet(a1)
+        defer et_sys.posix.close_quiet(b1)
+
+        let partial: [u8; 4] = [16u8, 0u8, 0u8, 0u8]
+        assert (try send_all_raw(a1, partial)).is_ok()
+        let short_dl: u64 = et_net.deadline_after(std.perf.now_ns(), 50_000_000u64)
+        let res1: Result<Vec<u8>, et_net.framing_io.FramingError> =
+            try et_net.framing_io.read_frame_limited_deadline(b1, 1024i64, short_dl)
+        let .Err(err1) = move res1 else {
+            assert false
+            return
+        }
+        assert err1.is_timeout()
+
+        // Case 2: slow 1-byte trickle must still fail absolute deadline (#784)
+        let .Ok((a2, b2)) = try unix_pair_raw() else {
+            assert false
+            return
+        }
+        defer et_sys.posix.close_quiet(a2)
+        defer et_sys.posix.close_quiet(b2)
+
+        let (trickle_done, read_res) = all {
+            provide { std.os.Libc } {
+                let i: u64 = 0u64
+                while i < 8u64 {
+                    let byte: [u8; 1] = [0x41u8]
+                    let _w: Result<u64, std.os.Errno> = try et_net.send_raw(a2, byte)
+                    let pause_until: u64 = et_net.deadline_after(std.perf.now_ns(), 20_000_000u64)
+                    let _p: Result<et_net.PollWaitResult, std.os.Errno> =
+                        try et_net.poll_fd_until(a2, std.os.POLLIN, pause_until)
+                    i += 1u64
+                }
+                true
+            },
+            provide { std.os.Libc } {
+                let dst: Vec<u8> = Vec.filled<u8>(16u64, 0u8)
+                let dst_view: [u8] = dst.view_of_mut()
+                let abs_dl: u64 = et_net.deadline_after(std.perf.now_ns(), 90_000_000u64)
+                try et_net.framing_io.read_exact_with_deadlines(
+                    b2,
+                    mut dst_view,
+                    .Some(500_000_000u64),
+                    .Some(abs_dl),
+                )
+            },
+        }
+        assert trickle_done
+        let .Err(err2) = read_res else {
+            assert false
+            return
+        }
+        assert err2.is_timeout()
+    }
+}
+
+// ── 2. Handshake Tests ───────────────────────────────────────────────────────
+
+test "handshake: loopback TCP v6 challenge NewClient, serverSoftware, and InitialPayload/Response" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, et_sys.posix.EtSys, et_sys.sodium.Sodium } {
+        assert (try et_sys.sodium.init()).is_ok()
+        let .Ok((cfd, sfd)) = try tcp_loopback_pair() else {
+            assert false
+            return
+        }
+        defer et_sys.posix.close_quiet(cfd)
+        defer et_sys.posix.close_quiet(sfd)
+
+        let key: [u8; 32] = test_key(0x55u8)
+        let deadline: u64 = et_net.deadline_after(std.perf.now_ns(), 5_000_000_000u64)
+
+        let (c_res, s_res) = all {
+            provide { std.os.Libc, et_sys.sodium.Sodium } {
+                try et_net.handshake.client_handshake(cfd, "client-new-0001", key, false, deadline)
+            },
+            provide { std.os.Libc, std.sys.Random.Live, et_sys.sodium.Sodium } {
+                try et_net.handshake.server_handshake(
+                    sfd,
+                    key,
+                    et_core.proto.ConnectStatus.NewClient,
+                    false,
+                    .None,
+                    deadline,
+                )
+            },
+        }
+        let .Ok(c_resp) = move c_res else {
+            assert false
+            return
+        }
+        let .Ok(s_out) = move s_res else {
+            assert false
+            return
+        }
+        assert s_out.authenticated
+        assert !s_out.reset_intent
+        assert c_resp.status == .Some(et_core.proto.ConnectStatus.NewClient.to_i32())
+        assert et_net.handshake.software_vec_for_log(c_resp.server_software) == et_net.handshake.SOFTWARE
+
+        // InitialPayload with flowcontrol = 1000 & legacy compat + InitialResponse roundtrip
+        let init_payload: et_core.proto.InitialPayload = et_core.proto.InitialPayload {
+            jumphost: .Some(false),
+            no_pty: .Some(true),
+            command: .Some("uname -a"),
+            flowcontrol: .Some(et_core.proto.FlowControlMode.Backpressure.to_i32()),
+        }
+        let ip_pkt: et_core.packet.Packet =
+            et_net.handshake.encode_initial_payload_packet(init_payload)
+        let dec_ip_res: Result<et_core.proto.InitialPayload, et_net.handshake.HandshakeError> =
+            try et_net.handshake.decode_initial_payload_packet(ip_pkt)
+        let .Ok(dec_ip) = move dec_ip_res else {
+            assert false
+            return
+        }
+        assert dec_ip.command == .Some("uname -a")
+        assert dec_ip.flowcontrol == .Some(et_core.proto.FlowControlMode.Backpressure.to_i32())
+
+        // Legacy field-9 varint flowcontrol compat
+        let legacy_bytes: Vec<u8> = Vec.new<u8>()
+        et_core.wire.encode_i32_field(mut legacy_bytes, 9u32, et_core.proto.FlowControlMode.Discard.to_i32())
+        let legacy_pkt: et_core.packet.Packet = et_core.packet.Packet.new(
+            et_core.proto.EtPacketType.InitialPayload.to_u8(),
+            move legacy_bytes,
+        )
+        let .Ok(dec_legacy) = try et_net.handshake.decode_initial_payload_packet(legacy_pkt) else {
+            assert false
+            return
+        }
+        assert dec_legacy.flowcontrol == .Some(et_core.proto.FlowControlMode.Discard.to_i32())
+
+        let ir_pkt: et_core.packet.Packet = et_net.handshake.encode_initial_response_packet(
+            et_core.proto.InitialResponse { error: .Some("sample-notice") },
+        )
+        let .Ok(dec_ir) = try et_net.handshake.decode_initial_response_packet(ir_pkt) else {
+            assert false
+            return
+        }
+        assert dec_ir.error == .Some("sample-notice")
+    }
+}
+
+test "handshake: ReturningClient with reset_intent, reset_required, reset_salt and resetProof" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, et_sys.posix.EtSys, et_sys.sodium.Sodium } {
+        assert (try et_sys.sodium.init()).is_ok()
+        let .Ok((cfd, sfd)) = try tcp_loopback_pair() else {
+            assert false
+            return
+        }
+        defer et_sys.posix.close_quiet(cfd)
+        defer et_sys.posix.close_quiet(sfd)
+
+        let key: [u8; 32] = test_key(0x77u8)
+        let salt: Vec<u8> = Vec.filled<u8>(32u64, 0x99u8)
+        let salt_expected: Vec<u8> = salt.clone()
+        let deadline: u64 = et_net.deadline_after(std.perf.now_ns(), 5_000_000_000u64)
+
+        let (c_res, s_res) = all {
+            provide { std.os.Libc, et_sys.sodium.Sodium } {
+                try et_net.handshake.client_handshake(cfd, "client-reset-01", key, true, deadline)
+            },
+            provide { std.os.Libc, std.sys.Random.Live, et_sys.sodium.Sodium } {
+                try et_net.handshake.server_handshake(
+                    sfd,
+                    key,
+                    et_core.proto.ConnectStatus.ReturningClient,
+                    true,
+                    .Some(salt.clone()),
+                    deadline,
+                )
+            },
+        }
+        let .Ok(c_resp) = move c_res else {
+            assert false
+            return
+        }
+        let .Ok(s_out) = move s_res else {
+            assert false
+            return
+        }
+        assert s_out.authenticated
+        assert s_out.reset_intent
+        assert c_resp.status == .Some(et_core.proto.ConnectStatus.ReturningClient.to_i32())
+        assert c_resp.reset_required == .Some(true)
+        assert c_resp.reset_salt == .Some(salt_expected)
+    }
+}
+
+priv fn run_tampered_reset_server(
+    s3: i32,
+    key: [u8; 32],
+    deadline: u64,
+) -> bool needs { std.os.Libc, std.sys.Random, et_sys.sodium.Sodium } {
+    let _req = try et_net.handshake.read_request_deadline(s3, deadline)
+    let chal_res = try et_net.handshake.server_run_challenge(
+        s3,
+        "client-tamper",
+        key,
+        true,
+        deadline,
+    )
+    let .Ok((chal, valid)) = move chal_res else { return false }
+    if !valid {
+        return false
+    }
+    let acc_res = try et_net.handshake.server_build_accepted_response(
+        "client-tamper",
+        key,
+        chal,
+        et_core.proto.ConnectStatus.ReturningClient,
+        false,
+        .None,
+    )
+    let .Ok(acc) = move acc_res else { return false }
+    let bad_proof: Vec<u8> = Vec.filled<u8>(32u64, 0xaau8)
+    acc.reset_proof = .Some(move bad_proof)
+    let _wr = try et_net.handshake.write_response_deadline(s3, acc, deadline)
+    true
+}
+
+test "handshake: wrong key, protocol mismatch, and tampered resetProof are rejected" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, et_sys.posix.EtSys, et_sys.sodium.Sodium } {
+        assert (try et_sys.sodium.init()).is_ok()
+        let deadline: u64 = et_net.deadline_after(std.perf.now_ns(), 5_000_000_000u64)
+
+        // 1. Wrong key -> server fails InvalidAuthProof and returns InvalidKey to client
+        let .Ok((c1, s1)) = try tcp_loopback_pair() else {
+            assert false
+            return
+        }
+        defer et_sys.posix.close_quiet(c1)
+        defer et_sys.posix.close_quiet(s1)
+        let k_good: [u8; 32] = test_key(0x11u8)
+        let k_bad: [u8; 32] = test_key(0x22u8)
+        let (cr1, sr1) = all {
+            provide { std.os.Libc, et_sys.sodium.Sodium } {
+                try et_net.handshake.client_handshake(c1, "client-bad-key", k_bad, false, deadline)
+            },
+            provide { std.os.Libc, std.sys.Random.Live, et_sys.sodium.Sodium } {
+                try et_net.handshake.server_handshake(
+                    s1,
+                    k_good,
+                    et_core.proto.ConnectStatus.NewClient,
+                    false,
+                    .None,
+                    deadline,
+                )
+            },
+        }
+        assert sr1 is .Err(.InvalidAuthProof)
+        let .Ok(resp1) = move cr1 else {
+            assert false
+            return
+        }
+        assert resp1.status == .Some(et_core.proto.ConnectStatus.InvalidKey.to_i32())
+
+        // 2. Protocol version mismatch
+        let .Ok((c2, s2)) = try tcp_loopback_pair() else {
+            assert false
+            return
+        }
+        defer et_sys.posix.close_quiet(c2)
+        defer et_sys.posix.close_quiet(s2)
+        let (cr2, sr2) = all {
+            provide { std.os.Libc } {
+                let bad_req: et_core.proto.ConnectRequest = et_core.proto.ConnectRequest {
+                    client_id: .Some("old-client"),
+                    version: .Some(5i32),
+                }
+                let _w = try et_net.handshake.write_request_deadline(c2, bad_req, deadline)
+                try et_net.handshake.read_response_deadline(c2, deadline)
+            },
+            provide { std.os.Libc, std.sys.Random.Live, et_sys.sodium.Sodium } {
+                try et_net.handshake.server_handshake(
+                    s2,
+                    k_good,
+                    et_core.proto.ConnectStatus.NewClient,
+                    false,
+                    .None,
+                    deadline,
+                )
+            },
+        }
+        assert sr2 is .Err(.MismatchedProtocol)
+        let .Ok(resp2) = move cr2 else {
+            assert false
+            return
+        }
+        assert resp2.status == .Some(et_core.proto.ConnectStatus.MismatchedProtocol.to_i32())
+
+        // 3. Tampered resetProof rejected by client
+        let .Ok((c3, s3)) = try tcp_loopback_pair() else {
+            assert false
+            return
+        }
+        defer et_sys.posix.close_quiet(c3)
+        defer et_sys.posix.close_quiet(s3)
+        let (cr3, _sr3) = all {
+            provide { std.os.Libc, et_sys.sodium.Sodium } {
+                try et_net.handshake.client_handshake(c3, "client-tamper", k_good, true, deadline)
+            },
+            provide { std.os.Libc, std.sys.Random.Live, et_sys.sodium.Sodium } {
+                run_tampered_reset_server(s3, k_good, deadline)
+            },
+        }
+        assert cr3 is .Err(.InvalidResetProof)
+    }
+}
+
+test "handshake: legacy unchallenged reattach refused (#898) and software_for_log (#936)" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, et_sys.posix.EtSys, et_sys.sodium.Sodium } {
+        assert (try et_sys.sodium.init()).is_ok()
+        let .Ok((cfd, sfd)) = try tcp_loopback_pair() else {
+            assert false
+            return
+        }
+        defer et_sys.posix.close_quiet(cfd)
+        defer et_sys.posix.close_quiet(sfd)
+
+        let key: [u8; 32] = test_key(0x33u8)
+        let deadline: u64 = et_net.deadline_after(std.perf.now_ns(), 5_000_000_000u64)
+
+        // Legacy server replies directly with ReturningClient and no auth_challenge (#898)
+        let (c_res, _s_ok) = all {
+            provide { std.os.Libc, et_sys.sodium.Sodium } {
+                try et_net.handshake.client_handshake(cfd, "client-reattach", key, true, deadline)
+            },
+            provide { std.os.Libc } {
+                let _r = try et_net.handshake.read_request_deadline(sfd, deadline)
+                let legacy_resp: et_core.proto.ConnectResponse =
+                    et_net.handshake.response_status(et_core.proto.ConnectStatus.ReturningClient)
+                let _w = try et_net.handshake.write_response_deadline(sfd, legacy_resp, deadline)
+                true
+            },
+        }
+        assert c_res is .Err(.LegacyReattachUnsupported)
+
+        // software_for_log sanitization and 128-byte truncation + "..." (#936)
+        assert et_net.handshake.software_for_log(.None) == "unknown"
+        assert et_net.handshake.software_for_log(.Some(Vec.new<u8>())) == "unknown"
+        let dirty: Vec<u8> = std.bytes.of_str("et\n\r\t/7.1.1\x1b[31m")
+        assert et_net.handshake.software_for_log(.Some(dirty)) == "et???/7.1.1?[31m"
+        let non_utf8: Vec<u8> = [0x65u8, 0x74u8, 0x2fu8, 0xffu8, 0xfeu8]
+        assert et_net.handshake.software_for_log(.Some(non_utf8)) == "et/??"
+        let exact_sw: Vec<u8> = Vec.filled<u8>(128u64, 97u8) // 128x 'a'
+        let exact_logged: str = et_net.handshake.software_for_log(.Some(exact_sw))
+        let exact_bytes: [u8] = exact_logged
+        assert exact_bytes.len == 128u64
+        let long_sw: Vec<u8> = Vec.filled<u8>(129u64, 98u8) // 129x 'b'
+        let logged: str = et_net.handshake.software_for_log(.Some(long_sw))
+        let logged_bytes: [u8] = logged
+        assert logged_bytes.len == 131u64
+        assert std.slice.eq<u8>(logged_bytes[0u64..128u64], Vec.filled<u8>(128u64, 98u8))
+        assert std.slice.eq<u8>(logged_bytes[128u64..131u64], std.bytes.of_str("..."))
+    }
+}
+
+// ── 3. Encrypted Connection & Recovery Tests ─────────────────────────────────
+
+test "connection: encrypted loopback TCP streaming, in-place decrypt, keepalive ACK, and OutputWindow" {
+    provide { std.sys.Host, std.os.Libc, et_sys.posix.EtSys, et_sys.sodium.Sodium } {
+        assert (try et_sys.sodium.init()).is_ok()
+        let .Ok((cfd, sfd)) = try tcp_loopback_pair() else {
+            assert false
+            return
+        }
+        let key: [u8; 32] = test_key(0x42u8)
+        let client: et_net.connection.Connection =
+            et_net.connection.Connection.new_client_raw(cfd, key)
+        let server: et_net.connection.Connection =
+            et_net.connection.Connection.new_server_raw(sfd, key)
+
+        // Socket buffer tuning helpers should succeed on loopback TCP
+        let _t1: Result<(), et_net.connection.ConnError> = try client.minimize_output_buffering()
+        let _t2: Result<(), et_net.connection.ConnError> =
+            try server.shrink_transport_window_for_tests(64i32 * 1024i32)
+        server.bound_unacknowledged_output()
+        server.seed_output_round_trip_ns(10_000_000u64)
+
+        // Client -> Server encrypted streaming
+        assert (try client.write_packet(1u8, std.bytes.of_str("hello-server"))).is_ok()
+        let .Ok(got1) = try server.read_packet() else {
+            client.close()
+            server.close()
+            assert false
+            return
+        }
+        assert got1.header() == 1u8
+        assert got1.payload() == std.bytes.of_str("hello-server")
+
+        // Server -> Client encrypted streaming + keepalive ACK trimming
+        // Before the peer sends any ACK, delivery_backlog() is None (legacy peer compatibility).
+        assert (try server.write_packet(2u8, std.bytes.of_str("hello-client"))).is_ok()
+        assert server.writer_sequence() == 1i64
+        assert server.delivery_backlog().is_none()
+
+        let .Ok(got2) = try client.read_packet() else {
+            client.close()
+            server.close()
+            assert false
+            return
+        }
+        assert got2.header() == 2u8
+        assert got2.payload() == std.bytes.of_str("hello-client")
+        assert client.reader_sequence() == 1i64
+
+        // Client builds keepalive ACK for sequence 1; server records ACK with 0 unacked bytes.
+        let ack_bytes: [u8; 8] = client.keepalive_ack()
+        let .Some(ack_seq) = et_core.keepalive.decode_ack(ack_bytes) else {
+            client.close()
+            server.close()
+            assert false
+            return
+        }
+        assert ack_seq == 1i64
+        server.acknowledge_delivery(ack_seq)
+        assert server.delivery_backlog() == .Some(et_core.backed_writer.DeliveryBacklog {
+            acknowledged: 1i64,
+            unacknowledged_bytes: 0i64,
+        })
+        assert server.output_window_blocked(std.perf.now_ns()).is_none()
+
+        // Subsequent write accumulates unacknowledged_bytes until the next ACK trims it back to 0.
+        assert (try server.write_packet(2u8, std.bytes.of_str("hello-client-2"))).is_ok()
+        assert server.writer_sequence() == 2i64
+        let .Some(bl_mid) = server.delivery_backlog() else {
+            client.close()
+            server.close()
+            assert false
+            return
+        }
+        assert bl_mid.acknowledged == 1i64
+        assert bl_mid.unacknowledged_bytes > 0i64
+        let .Ok(got3) = try client.read_packet() else {
+            client.close()
+            server.close()
+            assert false
+            return
+        }
+        assert got3.header() == 2u8
+        assert got3.payload() == std.bytes.of_str("hello-client-2")
+        assert client.reader_sequence() == 2i64
+        let .Some(ack_seq2) = et_core.keepalive.decode_ack(client.keepalive_ack()) else {
+            client.close()
+            server.close()
+            assert false
+            return
+        }
+        assert ack_seq2 == 2i64
+        server.acknowledge_delivery(ack_seq2)
+        assert server.delivery_backlog() == .Some(et_core.backed_writer.DeliveryBacklog {
+            acknowledged: 2i64,
+            unacknowledged_bytes: 0i64,
+        })
+        assert server.output_window_blocked(std.perf.now_ns()).is_none()
+
+        // Verify in-place decrypt helper directly against CryptoHandler
+        let tx_crypto: et_core.crypto.CryptoHandler =
+            et_core.crypto.CryptoHandler.new(key, et_core.crypto.DIR_CLIENT_TO_SERVER)
+        let rx_crypto: et_core.crypto.CryptoHandler =
+            et_core.crypto.CryptoHandler.new(key, et_core.crypto.DIR_CLIENT_TO_SERVER)
+        let ip_pkt: et_core.packet.Packet =
+            et_core.packet.Packet.from_slice(7u8, std.bytes.of_str("in-place-ok"))
+        if (try ip_pkt.encrypt(mut tx_crypto)).is_err() {
+            client.close()
+            server.close()
+            assert false
+            return
+        }
+        let wire: Vec<u8> = ip_pkt.serialize()
+        let wire_mut: [u8] = wire.view_of_mut()
+        let .Some((ip_hdr, ip_len)) =
+            et_net.connection.decrypt_packet_in_place(mut rx_crypto, mut wire_mut) else {
+            client.close()
+            server.close()
+            assert false
+            return
+        }
+        assert ip_hdr == 7u8
+        assert wire.view_range(et_core.packet.HEADER_LEN, et_core.packet.HEADER_LEN + ip_len) ==
+            std.bytes.of_str("in-place-ok")
+
+        client.close()
+        server.close()
+    }
+}
+
+test "connection: non-blocking pending write, split ConnectionReader, and MSG_PEEK dead-peer detection" {
+    provide { std.sys.Host, std.os.Libc, et_sys.posix.EtSys, et_sys.sodium.Sodium } {
+        assert (try et_sys.sodium.init()).is_ok()
+        let .Ok((cfd, sfd)) = try tcp_loopback_pair() else {
+            assert false
+            return
+        }
+        let key: [u8; 32] = test_key(0x63u8)
+        let client: et_net.connection.Connection =
+            et_net.connection.Connection.new_client_raw(cfd, key)
+        let server: et_net.connection.Connection =
+            et_net.connection.Connection.new_server_raw(sfd, key)
+
+        // Create split ConnectionReader on server
+        let .Ok(s_reader) = try server.reader_handle() else {
+            client.close()
+            server.close()
+            assert false
+            return
+        }
+
+        // Start non-blocking write on client and finish it
+        let payload: Vec<u8> = make_pattern(32u64 * 1024u64, 0x1cu8)
+        let expected: Vec<u8> = payload.clone()
+        let started = try client.start_write_packet_owned(1u8, payload)
+        assert started.is_ok()
+        if client.write_pending() {
+            assert (try client.finish_pending_write()).is_ok()
+        }
+        assert !client.write_pending()
+
+        // Drain via split ConnectionReader (polling briefly until readable)
+        let got_opt: Option<et_core.packet.Packet> = .None
+        let tries: u64 = 0u64
+        while tries < 50u64 {
+            let dl: u64 = et_net.deadline_after(std.perf.now_ns(), 50_000_000u64)
+            let _p = try et_net.poll_fd_until(s_reader.raw_fd(), std.os.POLLIN, dl)
+            let r_res = try s_reader.try_read_packet()
+            match move r_res {
+                .Ok(.Some(p)) => {
+                    got_opt = .Some(move p)
+                    break
+                }
+                .Ok(.None) => tries += 1u64,
+                .Err(_) => break,
+            }
+        }
+        let .Some(got) = move got_opt else {
+            s_reader.close()
+            client.close()
+            server.close()
+            assert false
+            return
+        }
+        assert got.payload() == expected
+        s_reader.close()
+
+        // Close server socket and verify client.refresh_connectivity detects peer close via MSG_PEEK
+        server.close()
+        let dl2: u64 = et_net.deadline_after(std.perf.now_ns(), 500_000_000u64)
+        let _p2 = try et_net.poll_fd_until(client.raw_fd(), std.os.POLLIN, dl2)
+        let _rc: Result<(), et_net.connection.ConnError> = try client.refresh_connectivity()
+        assert !client.connected()
+        client.close()
+    }
+}
+
+priv fn run_recovery_shared(
+    sh: std.sync.Shared<std.sync.Mutex<et_net.connection.Connection>>,
+    exchange: et_net.connection.RecoveryExchange,
+) -> Result<u64, et_net.connection.ConnError> needs { std.os.Libc, et_sys.sodium.Sodium } {
+    std.sync.Shared.with_mutex(sh, { mut conn =>
+        try conn.run_recovery_handshake_with(5_000_000_000u64, exchange)
+    })
+}
+
+priv fn run_reset_shared(
+    sh: std.sync.Shared<std.sync.Mutex<et_net.connection.Connection>>,
+    exchange: et_net.connection.RecoveryExchange,
+) -> Result<(), et_net.connection.ConnError> needs { std.os.Libc, et_sys.sodium.Sodium } {
+    std.sync.Shared.with_mutex(sh, { mut conn =>
+        try conn.establish_reset(5_000_000_000u64, exchange)
+    })
+}
+
+test "connection: sequence catchup and recovery after simulated socket drop" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, et_sys.posix.EtSys, et_sys.sodium.Sodium } {
+        assert (try et_sys.sodium.init()).is_ok()
+        let .Ok((c1, s1)) = try tcp_loopback_pair() else {
+            assert false
+            return
+        }
+        let key: [u8; 32] = test_key(0x88u8)
+        let client: et_net.connection.Connection =
+            et_net.connection.Connection.new_client_raw(c1, key)
+        let server: et_net.connection.Connection =
+            et_net.connection.Connection.new_server_raw(s1, key)
+
+        // Exchange initial packet on socket #1
+        assert (try client.write_packet(1u8, std.bytes.of_str("c-before"))).is_ok()
+        assert (try server.write_packet(1u8, std.bytes.of_str("s-before"))).is_ok()
+        let .Ok(sb) = try server.read_packet() else {
+            client.close()
+            server.close()
+            assert false
+            return
+        }
+        let .Ok(cb) = try client.read_packet() else {
+            client.close()
+            server.close()
+            assert false
+            return
+        }
+        assert sb.payload() == std.bytes.of_str("c-before")
+        assert cb.payload() == std.bytes.of_str("s-before")
+
+        // Simulate abrupt drop: both sides disconnect and buffer packets offline!
+        client.close_socket()
+        server.close_socket()
+        assert !client.connected()
+        assert !server.connected()
+
+        assert (try client.write_packet(1u8, std.bytes.of_str("c-offline-1"))).is_ok()
+        assert (try client.write_packet(1u8, std.bytes.of_str("c-offline-2"))).is_ok()
+        assert (try server.write_packet(1u8, std.bytes.of_str("s-offline-1"))).is_ok()
+
+        // Establish new TCP socket #2 and run RecoveryExchange concurrently
+        let .Ok((c2, s2)) = try tcp_loopback_pair() else {
+            client.close()
+            server.close()
+            assert false
+            return
+        }
+        let c_cand: et_net.connection.Connection = client.prepare_recovery_candidate_raw(c2)
+        let s_cand: et_net.connection.Connection = server.prepare_recovery_candidate_raw(s2)
+
+        let c_shared: std.sync.Shared<std.sync.Mutex<et_net.connection.Connection>> =
+            std.sync.Shared.new_mutex(move c_cand)
+        let s_shared: std.sync.Shared<std.sync.Mutex<et_net.connection.Connection>> =
+            std.sync.Shared.new_mutex(move s_cand)
+
+        let (c_rec, s_rec) = all {
+            provide { std.os.Libc, et_sys.sodium.Sodium } {
+                run_recovery_shared(c_shared, et_net.connection.RecoveryExchange.client(.None))
+            },
+            provide { std.os.Libc, et_sys.sodium.Sodium } {
+                run_recovery_shared(s_shared, et_net.connection.RecoveryExchange.server(.None))
+            },
+        }
+        let c_done: et_net.connection.Connection =
+            match std.sync.Shared.try_unwrap_mutex(move c_shared) {
+                .Ok(conn) => move conn,
+                .Err(rem) => {
+                    std.sync.Shared.release_mutex_with(move rem, { move x => x.close() })
+                    std.sync.Shared.release_mutex_with(move s_shared, { move x => x.close() })
+                    client.close()
+                    server.close()
+                    assert false
+                    return
+                }
+            }
+        let s_done: et_net.connection.Connection =
+            match std.sync.Shared.try_unwrap_mutex(move s_shared) {
+                .Ok(conn) => move conn,
+                .Err(rem) => {
+                    std.sync.Shared.release_mutex_with(move rem, { move x => x.close() })
+                    c_done.close()
+                    client.close()
+                    server.close()
+                    assert false
+                    return
+                }
+            }
+        assert c_rec.is_ok()
+        assert s_rec.is_ok()
+        client.install_recovered(move c_done)
+        server.install_recovered(move s_done)
+        assert client.connected()
+        assert server.connected()
+
+        // Every offline packet must replay in exact order before live post-recovery packets!
+        assert (try client.write_packet(1u8, std.bytes.of_str("c-after"))).is_ok()
+        assert (try server.write_packet(1u8, std.bytes.of_str("s-after"))).is_ok()
+
+        let .Ok(r1) = try server.read_packet() else {
+            client.close()
+            server.close()
+            assert false
+            return
+        }
+        let .Ok(r2) = try server.read_packet() else {
+            client.close()
+            server.close()
+            assert false
+            return
+        }
+        let .Ok(r3) = try server.read_packet() else {
+            client.close()
+            server.close()
+            assert false
+            return
+        }
+        assert r1.payload() == std.bytes.of_str("c-offline-1")
+        assert r2.payload() == std.bytes.of_str("c-offline-2")
+        assert r3.payload() == std.bytes.of_str("c-after")
+
+        let .Ok(k1) = try client.read_packet() else {
+            client.close()
+            server.close()
+            assert false
+            return
+        }
+        let .Ok(k2) = try client.read_packet() else {
+            client.close()
+            server.close()
+            assert false
+            return
+        }
+        assert k1.payload() == std.bytes.of_str("s-offline-1")
+        assert k2.payload() == std.bytes.of_str("s-after")
+
+        client.close()
+        server.close()
+    }
+}
+
+test "connection: establish_reset rekey, authenticate_peer requeue, and catchup validation" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, et_sys.posix.EtSys, et_sys.sodium.Sodium } {
+        assert (try et_sys.sodium.init()).is_ok()
+
+        // validate_catchup_encoding rejects bad tags and empty entries
+        let empty_entry: Vec<u8> = [0x0au8, 0x00u8]
+        assert (try et_net.connection.validate_catchup_encoding(empty_entry)) is .Err(.InvalidCatchup)
+        let bad_tag: Vec<u8> = [0x12u8, 0x01u8, 0x41u8]
+        assert (try et_net.connection.validate_catchup_encoding(bad_tag)) is .Err(.InvalidCatchup)
+        let good_cb: Vec<u8> = [0x0au8, 0x02u8, 0x41u8, 0x42u8]
+        assert (try et_net.connection.validate_catchup_encoding(good_cb)).is_ok()
+
+        let .Ok((cfd, sfd)) = try tcp_loopback_pair() else {
+            assert false
+            return
+        }
+        let key: [u8; 32] = test_key(0xabu8)
+        let salt: [u8; 32] = test_key(0xcdu8)
+        let c_shared: std.sync.Shared<std.sync.Mutex<et_net.connection.Connection>> =
+            std.sync.Shared.new_mutex(et_net.connection.Connection.new_client_raw(cfd, key))
+        let s_shared: std.sync.Shared<std.sync.Mutex<et_net.connection.Connection>> =
+            std.sync.Shared.new_mutex(et_net.connection.Connection.new_server_raw(sfd, key))
+
+        let (cr, sr) = all {
+            provide { std.os.Libc, et_sys.sodium.Sodium } {
+                run_reset_shared(c_shared, et_net.connection.RecoveryExchange.client(.Some(salt)))
+            },
+            provide { std.os.Libc, et_sys.sodium.Sodium } {
+                run_reset_shared(s_shared, et_net.connection.RecoveryExchange.server(.Some(salt)))
+            },
+        }
+        let client: et_net.connection.Connection =
+            match std.sync.Shared.try_unwrap_mutex(move c_shared) {
+                .Ok(conn) => move conn,
+                .Err(rem) => {
+                    std.sync.Shared.release_mutex_with(move rem, { move x => x.close() })
+                    std.sync.Shared.release_mutex_with(move s_shared, { move x => x.close() })
+                    assert false
+                    return
+                }
+            }
+        let server: et_net.connection.Connection =
+            match std.sync.Shared.try_unwrap_mutex(move s_shared) {
+                .Ok(conn) => move conn,
+                .Err(rem) => {
+                    std.sync.Shared.release_mutex_with(move rem, { move x => x.close() })
+                    client.close()
+                    assert false
+                    return
+                }
+            }
+        assert cr.is_ok()
+        assert sr.is_ok()
+
+        // Client sends first live packet under rekeyed stream; server authenticates & requeues it
+        assert (try client.write_packet(1u8, std.bytes.of_str("rekeyed-msg"))).is_ok()
+        assert (try server.authenticate_peer(5_000_000_000u64)).is_ok()
+        let .Ok(requeued) = try server.read_packet() else {
+            client.close()
+            server.close()
+            assert false
+            return
+        }
+        assert requeued.payload() == std.bytes.of_str("rekeyed-msg")
+
+        client.close()
+        server.close()
+    }
+}
+
+// ── 4. Local IPC Tests ───────────────────────────────────────────────────────
+
+test "local_ipc: BufferedLocalDecoder drains 12 packets in a single read() syscall and handles >64 KiB" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, et_sys.posix.EtSys } {
+        let .Ok((wfd, rfd)) = try unix_pair_raw() else {
+            assert false
+            return
+        }
+        defer et_sys.posix.close_quiet(wfd)
+        defer et_sys.posix.close_quiet(rfd)
+
+        // Pack 12 distinct local packets into one contiguous write so kernel delivers them together
+        let batch: Vec<u8> = Vec.new<u8>()
+        let i: u64 = 0u64
+        while i < 12u64 {
+            let pkt: et_core.packet.Packet =
+                et_core.packet.Packet.new((i + 1u64).to_u8(), std.bytes.of_str("msg-$i"))
+            let .Ok(enc) = try et_net.local_ipc.encode_local_packet(pkt) else {
+                assert false
+                return
+            }
+            batch.push_bytes(enc)
+            i += 1u64
+        }
+        assert (try send_all_raw(wfd, batch)).is_ok()
+
+        let dec: et_net.local_ipc.BufferedLocalDecoder = et_net.local_ipc.BufferedLocalDecoder.new()
+        let packets: Vec<et_core.packet.Packet> = Vec.new<et_core.packet.Packet>()
+        let .Ok(drained) = try dec.drain_ready(rfd, mut packets) else {
+            assert false
+            return
+        }
+        assert drained == 12u64
+        assert packets.len() == 12u64
+        assert dec.read_calls() == 1u64
+        assert dec.buffered_len() == 0u64
+        let j: u64 = 0u64
+        while j < 12u64 {
+            assert packets[j].header() == (j + 1u64).to_u8()
+            assert packets[j].payload() == std.bytes.of_str("msg-$j")
+            j += 1u64
+        }
+
+        // Large >64 KiB local packet roundtrip across Unix socketpair
+        let big: Vec<u8> = make_pattern(100u64 * 1024u64 + 13u64, 0x5cu8)
+        let big_expected: Vec<u8> = big.clone()
+        let (wr, rd) = all {
+            provide { std.os.Libc } {
+                let p: et_core.packet.Packet = et_core.packet.Packet.new(1u8, big.clone())
+                try et_net.local_ipc.write_local_packet(wfd, p)
+            },
+            provide { std.os.Libc } {
+                try et_net.local_ipc.read_local_packet(rfd)
+            },
+        }
+        assert wr.is_ok()
+        let .Ok(got_big) = move rd else {
+            assert false
+            return
+        }
+        assert got_big.header() == 1u8
+        assert got_big.payload() == big_expected
+    }
+}
+
+test "local_ipc: TerminalBufferFrame vectored stdout/stderr, RouterFraming, status packets, and wake_pair" {
+    provide { std.sys.Host, std.os.Libc, et_sys.posix.EtSys } {
+        let .Ok((wfd, rfd)) = try unix_pair_raw() else {
+            assert false
+            return
+        }
+        defer et_sys.posix.close_quiet(wfd)
+        defer et_sys.posix.close_quiet(rfd)
+
+        // Zero-copy vectored TerminalBufferFrame for stdout (Packets) & stderr (Upstream)
+        let stdout_bytes: Vec<u8> = std.bytes.of_str("vectored-stdout-data")
+        assert (try et_net.local_ipc.write_terminal_buffer_vectored(
+            wfd,
+            stdout_bytes,
+            false,
+            .None,
+        )).is_ok()
+        let .Ok(p_out) = try et_net.local_ipc.read_local_packet(rfd) else {
+            assert false
+            return
+        }
+        assert p_out.header() == et_core.proto.TerminalPacketType.TerminalBuffer.to_u8()
+        let .Ok(tb_out) = try et_core.proto.TerminalBuffer.decode(p_out.payload()) else {
+            assert false
+            return
+        }
+        assert tb_out.buffer == .Some(stdout_bytes)
+        assert tb_out.is_stderr is .None
+
+        // Upstream router framing with stderr = true
+        let stderr_bytes: Vec<u8> = std.bytes.of_str("vectored-stderr-data")
+        let tb_err_pkt: et_core.packet.Packet = et_core.packet.Packet.new(
+            et_core.proto.TerminalPacketType.TerminalBuffer.to_u8(),
+            et_core.proto.TerminalBuffer {
+                buffer: .Some(stderr_bytes.clone()),
+                is_stderr: .Some(true),
+            }.encode(),
+        )
+        assert (try et_net.local_ipc.write_router_message(
+            wfd,
+            tb_err_pkt,
+            et_net.local_ipc.RouterFraming.Upstream,
+        )).is_ok()
+        let dec_up: et_net.local_ipc.RouterStreamDecoder =
+            et_net.local_ipc.RouterStreamDecoder.new(et_net.local_ipc.RouterFraming.Upstream)
+        let .Ok(.Some(up_pkt)) = try dec_up.read_from_socket(rfd) else {
+            assert false
+            return
+        }
+        assert up_pkt.header() == et_core.proto.TerminalPacketType.TerminalBuffer.to_u8()
+        let .Ok(tb_err) = try et_core.proto.TerminalBuffer.decode(up_pkt.payload()) else {
+            assert false
+            return
+        }
+        assert tb_err.buffer == .Some(stderr_bytes)
+        assert tb_err.is_stderr == .Some(true)
+
+        // Status & registration status packets
+        let ok_status = et_net.local_ipc.status_packet(et_net.local_ipc.STARTUP_STATUS, .None)
+        let .Ok(parsed_ok) = try et_net.local_ipc.parse_status(ok_status, et_net.local_ipc.STARTUP_STATUS) else {
+            assert false
+            return
+        }
+        assert parsed_ok.is_none()
+
+        let err_status = et_net.local_ipc.status_packet(et_net.local_ipc.STARTUP_STATUS, .Some("boom"))
+        let .Ok(parsed_err) = try et_net.local_ipc.parse_status(err_status, et_net.local_ipc.STARTUP_STATUS) else {
+            assert false
+            return
+        }
+        assert parsed_err == .Some("boom")
+
+        let reg_up = et_net.local_ipc.registration_status_packet(et_net.local_ipc.RouterFraming.Upstream, .None)
+        let .Ok(rf_up) = try et_net.local_ipc.parse_registration_status(reg_up) else {
+            assert false
+            return
+        }
+        assert rf_up == et_net.local_ipc.RouterFraming.Upstream
+
+        let reg_err = et_net.local_ipc.registration_status_packet(
+            et_net.local_ipc.RouterFraming.Packets,
+            .Some("duplicate"),
+        )
+        assert (try et_net.local_ipc.parse_registration_status(reg_err)) is .Err(.InvalidStatus)
+
+        // Wake pair
+        let .Ok((wr, ww)) = try et_net.local_ipc.wake_pair() else {
+            assert false
+            return
+        }
+        let wr_raw: i32 = std.os.into_raw(move wr)
+        let ww_raw: i32 = std.os.into_raw(move ww)
+        defer et_sys.posix.close_quiet(wr_raw)
+        defer et_sys.posix.close_quiet(ww_raw)
+        let one: [u8; 1] = [1u8]
+        assert (try et_net.send_raw(ww_raw, one)).is_ok()
+        let got_wake: [u8; 1] = [0u8; 1]
+        let .Ok(wn) = try et_net.recv_raw(wr_raw, mut got_wake) else {
+            assert false
+            return
+        }
+        assert wn == 1u64 && got_wake[0] == 1u8
+    }
+}
+
+test "local_ipc: SCM_RIGHTS end-to-end TERMINAL_SOCKET_CONNECT (#934) via RouterStreamDecoder" {
+    provide { std.sys.Host, std.os.Libc, et_sys.posix.EtSys } {
+        let .Ok(dir) = try make_temp_dir("scm") else {
+            assert false
+            return
+        }
+        let target_sock: str = "$dir/target.sock"
+        defer cleanup_dir_quiet(dir)
+        defer cleanup_path_quiet(target_sock)
+
+        let .Ok(target_listener) = try et_net.local_ipc.bind_secure_unix_listener(target_sock, 8i32, 0o600u32) else {
+            assert false
+            return
+        }
+        let listener_raw: i32 = std.os.into_raw(move target_listener)
+        defer et_sys.posix.close_quiet(listener_raw)
+
+        // Router pair between server (`srv_fd`) and terminal (`term_fd`)
+        let .Ok((srv_fd, term_fd)) = try unix_pair_raw() else {
+            assert false
+            return
+        }
+        defer et_sys.posix.close_quiet(srv_fd)
+        defer et_sys.posix.close_quiet(term_fd)
+
+        // Server prepares request pair & sends TERMINAL_SOCKET_CONNECT + req_fd over router
+        let .Ok((reply_fd, req_fd)) = try et_net.local_ipc.create_socket_connect_pair(target_sock) else {
+            assert false
+            return
+        }
+        defer et_sys.posix.close_quiet(reply_fd)
+        let send_req_res = try et_net.local_ipc.send_socket_connect_request(srv_fd, req_fd)
+        et_sys.posix.close_quiet(req_fd)
+        assert send_req_res.is_ok()
+
+        // Terminal reads RouterStreamDecoder (Upstream framing), extracts SCM_RIGHTS fd, opens Unix socket
+        let rdec: et_net.local_ipc.RouterStreamDecoder =
+            et_net.local_ipc.RouterStreamDecoder.new(et_net.local_ipc.RouterFraming.Upstream)
+        let .Ok(.Some(cmd_pkt)) = try rdec.read_from_socket(term_fd) else {
+            assert false
+            return
+        }
+        assert cmd_pkt.header() == et_net.local_ipc.SOCKET_CONNECT
+        let .Some(term_req_fd) = rdec.take_socket_request() else {
+            assert false
+            return
+        }
+        et_net.local_ipc.open_requested_unix_socket(term_req_fd)
+        et_sys.posix.close_quiet(term_req_fd)
+
+        // Server receives the opened Unix socket fd from reply_fd
+        let .Ok(opened_fd) = try et_net.local_ipc.recv_opened_unix_socket(reply_fd, 2_000_000_000u64) else {
+            assert false
+            return
+        }
+        defer et_sys.posix.close_quiet(opened_fd)
+
+        // Accept on target listener and verify end-to-end byte transfer
+        let .Ok(accepted_obj) = try et_net.local_ipc.accept_unix(listener_raw) else {
+            assert false
+            return
+        }
+        let accepted_raw: i32 = std.os.into_raw(move accepted_obj)
+        defer et_sys.posix.close_quiet(accepted_raw)
+
+        let msg: Vec<u8> = std.bytes.of_str("scm-connect-934-ok")
+        assert (try send_all_raw(opened_fd, msg)).is_ok()
+        let .Ok(recvd) = try recv_exact_raw(accepted_raw, msg.len(), 2_000_000_000u64) else {
+            assert false
+            return
+        }
+        assert recvd == msg
+    }
+}
+
+test "local_ipc: secure 0600/0700 Unix listener, SO_PEERCRED, and .cap sidecar lifecycle" {
+    provide { std.sys.Host, std.os.Libc, et_sys.posix.EtSys } {
+        let base_dir: str = "/tmp/et_net_sec_${std.perf.now_ns()}"
+        let sock_path: str = "$base_dir/router.sock"
+        let cap_path: str = et_net.local_ipc.capability_path(sock_path)
+        defer cleanup_dir_quiet(base_dir)
+        defer cleanup_path_quiet(cap_path)
+        defer cleanup_path_quiet(sock_path)
+
+        let .Ok(listener_obj) = try et_net.local_ipc.bind_secure_unix_listener(sock_path, 8i32, 0o600u32) else {
+            assert false
+            return
+        }
+        let listener_raw: i32 = std.os.into_raw(move listener_obj)
+        defer et_sys.posix.close_quiet(listener_raw)
+
+        // Verify directory mode 0700 and socket mode 0600
+        let .Ok(dir_st) = try std.sys.Fs.lstat(base_dir) else {
+            assert false
+            return
+        }
+        let .Ok(sock_st) = try std.sys.Fs.lstat(sock_path) else {
+            assert false
+            return
+        }
+        assert (dir_st.mode & 0o777u16) == 0o700u16
+        assert (sock_st.mode & 0o777u16) == 0o600u16
+
+        // Connect & verify SO_PEERCRED matching vs mismatched uid
+        let .Ok(cli_obj) = try et_net.local_ipc.connect_unix(sock_path) else {
+            assert false
+            return
+        }
+        let cli_raw: i32 = std.os.into_raw(move cli_obj)
+        defer et_sys.posix.close_quiet(cli_raw)
+        let .Ok(srv_obj) = try et_net.local_ipc.accept_unix(listener_raw) else {
+            assert false
+            return
+        }
+        let srv_raw: i32 = std.os.into_raw(move srv_obj)
+        defer et_sys.posix.close_quiet(srv_raw)
+
+        let .Ok(creds) = try et_net.local_ipc.peer_credentials(srv_raw) else {
+            assert false
+            return
+        }
+        let .Ok(verified) = try et_net.local_ipc.verify_peer_credentials(srv_raw, creds.uid, .Some(creds.gid)) else {
+            assert false
+            return
+        }
+        assert verified.uid == creds.uid
+        assert (try et_net.local_ipc.verify_peer_credentials(srv_raw, creds.uid + 1u32, .None))
+            is .Err(.PeerRejected)
+
+        // .cap sidecar write, check, mismatched-inode non-retirement, and matching retirement
+        assert !et_net.local_ipc.supports_registration_ack(sock_path)
+        assert (try et_net.local_ipc.write_registration_ack_capability(sock_path)).is_ok()
+        assert et_net.local_ipc.supports_registration_ack(sock_path)
+        // Wrong inode must NOT delete the .cap file
+        assert (try et_net.local_ipc.retire_registration_ack_capability(sock_path, sock_st.dev, sock_st.inode + 1u64)).is_ok()
+        assert et_net.local_ipc.supports_registration_ack(sock_path)
+        // Matching (dev, inode) removes it cleanly
+        assert (try et_net.local_ipc.retire_registration_ack_capability(sock_path, sock_st.dev, sock_st.inode)).is_ok()
+        assert !et_net.local_ipc.supports_registration_ack(sock_path)
+    }
+}
+
+// ── 5. SOCKS & X11 Unit Tests ────────────────────────────────────────────────
+
+test "socks: SOCKS4, SOCKS4a, SOCKS5 (IPv4/domain/IPv6), pipelined early_data and 64 KiB cap" {
+    // SOCKS4 IPv4 + pipelined early data
+    let s4: et_net.socks.SocksHandshake = et_net.socks.SocksHandshake.new()
+    let req4: Vec<u8> = [0x04u8, 0x01u8, 0x00u8, 0x50u8, 127u8, 0u8, 0u8, 1u8, 0u8]
+    req4.push_bytes(std.bytes.of_str("GET /"))
+    s4.push(req4)
+    assert et_net.socks.feed_socks_handshake(mut s4) == et_net.socks.SocksParseStatus.Complete
+    assert s4.version == et_net.socks.SOCKS4_VERSION
+    assert s4.destination.name == .Some("127.0.0.1")
+    assert s4.destination.port == .Some(80i32)
+    assert s4.early_data == std.bytes.of_str("GET /")
+
+    // SOCKS4a domain
+    let s4a: et_net.socks.SocksHandshake = et_net.socks.SocksHandshake.new()
+    let req4a: Vec<u8> = [0x04u8, 0x01u8, 0x01u8, 0xbbu8, 0u8, 0u8, 0u8, 1u8, 0u8]
+    req4a.push_bytes(std.bytes.of_str("example.com"))
+    req4a.push(0u8)
+    s4a.push(req4a)
+    assert et_net.socks.feed_socks_handshake(mut s4a) == et_net.socks.SocksParseStatus.Complete
+    assert s4a.destination.name == .Some("example.com")
+    assert s4a.destination.port == .Some(443i32)
+
+    // SOCKS5 auth + domain CONNECT + early data
+    let s5: et_net.socks.SocksHandshake = et_net.socks.SocksHandshake.new()
+    let auth: Vec<u8> = [0x05u8, 0x01u8, 0x00u8]
+    s5.push(auth)
+    assert et_net.socks.feed_socks_handshake(mut s5) == et_net.socks.SocksParseStatus.NeedMore
+    assert s5.reply == [0x05u8, 0x00u8]
+
+    let conn5: Vec<u8> = [0x05u8, 0x01u8, 0x00u8, 0x03u8, 9u8]
+    conn5.push_bytes(std.bytes.of_str("localhost"))
+    conn5.push(0x1fu8)
+    conn5.push(0x90u8) // 8080
+    conn5.push_bytes(std.bytes.of_str("PING"))
+    s5.push(conn5)
+    assert et_net.socks.feed_socks_handshake(mut s5) == et_net.socks.SocksParseStatus.Complete
+    assert s5.version == et_net.socks.SOCKS5_VERSION
+    assert s5.destination.name == .Some("localhost")
+    assert s5.destination.port == .Some(8080i32)
+    assert s5.early_data == std.bytes.of_str("PING")
+
+    // SOCKS5 IPv6
+    let s5v6: et_net.socks.SocksHandshake = et_net.socks.SocksHandshake.new()
+    s5v6.push([0x05u8, 0x01u8, 0x00u8])
+    assert et_net.socks.feed_socks_handshake(mut s5v6) == et_net.socks.SocksParseStatus.NeedMore
+    let v6req: Vec<u8> = [
+        0x05u8, 0x01u8, 0x00u8, 0x04u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8,
+        0x00u8, 0x16u8,
+    ]
+    s5v6.push(v6req)
+    assert et_net.socks.feed_socks_handshake(mut s5v6) == et_net.socks.SocksParseStatus.Complete
+    assert s5v6.destination.name == .Some("::1")
+    assert s5v6.destination.port == .Some(22i32)
+
+    // Pipelined early_data exceeding MAX_EARLY_DATA (64 KiB) must error
+    let cap_test: et_net.socks.SocksHandshake = et_net.socks.SocksHandshake.new()
+    let big_req: Vec<u8> = [0x04u8, 0x01u8, 0x00u8, 0x50u8, 127u8, 0u8, 0u8, 1u8, 0u8]
+    big_req.push_bytes(Vec.filled<u8>(et_net.socks.MAX_EARLY_DATA + 1u64, 0x41u8))
+    cap_test.push(big_req)
+    assert et_net.socks.feed_socks_handshake(mut cap_test) == et_net.socks.SocksParseStatus.Error
+}
+
+priv fn build_x11_setup_packet(little: bool, cookie: [u8; 16], tail: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled<u8>(48u64, 0u8)
+    out[0] = if little { 108u8 } else { 66u8 } // 'l' or 'B'
+    if little {
+        out[2] = 11u8
+        out[6] = 18u8
+        out[8] = 16u8
+    } else {
+        out[3] = 11u8
+        out[7] = 18u8
+        out[9] = 16u8
+    }
+    let proto: [u8] = et_net.x11.X11_AUTH_PROTOCOL
+    let i: u64 = 0u64
+    while i < proto.len {
+        out[12u64 + i] = proto[i]
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < 16u64 {
+        out[32u64 + j] = cookie[j]
+        j += 1u64
+    }
+    out.push_bytes(tail)
+    out
+}
+
+test "x11: cookie gen, validate_x11_request, LE/BE split rewrite, bad/expired rejection, and Xauthority" {
+    provide { std.sys.Host } {
+        let local_cookie: [u8; 16] = [
+            0x10u8, 0x11u8, 0x12u8, 0x13u8, 0x14u8, 0x15u8, 0x16u8, 0x17u8,
+            0x18u8, 0x19u8, 0x1au8, 0x1bu8, 0x1cu8, 0x1du8, 0x1eu8, 0x1fu8,
+        ]
+        let ep: et_core.proto.SocketEndpoint = et_core.proto.SocketEndpoint {
+            name: .Some("127.0.0.1"),
+            port: .Some(6000i32),
+        }
+        let .Ok(fwd) = try et_net.x11.X11Forward.generate(ep, local_cookie, 0i32, true) else {
+            assert false
+            return
+        }
+        assert et_net.x11.is_valid_x11_destination(fwd.destination)
+        assert fwd.expires_ns.is_none()
+
+        // validate_x11_request accepts valid request and rejects no_shell / bad dest / bad len
+        let req_cookie: Vec<u8> = Vec.with_capacity<u8>(16u64)
+        req_cookie.push_bytes(fwd.proxy_cookie)
+        let req: et_core.proto.X11ForwardRequest = et_core.proto.X11ForwardRequest {
+            destination: .Some(fwd.destination.clone()),
+            cookie: .Some(move req_cookie),
+            screen: .Some(0i32),
+        }
+        assert (try et_net.x11.validate_x11_request(req, false)).is_ok()
+        assert (try et_net.x11.validate_x11_request(req, true)).is_err()
+
+        // LE split-packet rewrite
+        let setup_le: et_net.x11.X11Setup = et_net.x11.X11Setup.new(fwd)
+        let pkt_le: Vec<u8> = build_x11_setup_packet(true, fwd.proxy_cookie, std.bytes.of_str("TAIL"))
+        let .Ok(part1) = try setup_le.rewrite(pkt_le.view_range(0u64, 20u64)) else {
+            assert false
+            return
+        }
+        assert part1.is_none()
+        let .Ok(.Some(rewritten_le)) = try setup_le.rewrite(pkt_le.view_range(20u64, pkt_le.len())) else {
+            assert false
+            return
+        }
+        assert setup_le.is_complete()
+        assert std.slice.eq<u8>(rewritten_le.view_range(32u64, 48u64), local_cookie)
+        assert std.slice.eq<u8>(rewritten_le.view_range(48u64, 52u64), std.bytes.of_str("TAIL"))
+
+        // BE single-packet rewrite
+        let setup_be: et_net.x11.X11Setup = et_net.x11.X11Setup.new(fwd)
+        let pkt_be: Vec<u8> = build_x11_setup_packet(false, fwd.proxy_cookie, "")
+        let .Ok(.Some(rewritten_be)) = try setup_be.rewrite(pkt_be) else {
+            assert false
+            return
+        }
+        assert std.slice.eq<u8>(rewritten_be.view_range(32u64, 48u64), local_cookie)
+
+        // Wrong cookie rejected
+        let bad_cookie: [u8; 16] = [0xffu8; 16]
+        let setup_bad: et_net.x11.X11Setup = et_net.x11.X11Setup.new(fwd)
+        let pkt_bad: Vec<u8> = build_x11_setup_packet(true, bad_cookie, "")
+        assert (try setup_bad.rewrite(pkt_bad)).is_err()
+
+        // Expired untrusted forward rejected
+        let expired_fwd: et_net.x11.X11Forward = fwd.clone()
+        expired_fwd.expires_ns = .Some(1u64)
+        let setup_exp: et_net.x11.X11Setup = et_net.x11.X11Setup.new(expired_fwd)
+        let pkt_ok: Vec<u8> = build_x11_setup_packet(true, expired_fwd.proxy_cookie, "")
+        assert (try setup_exp.rewrite(pkt_ok)).is_err()
+
+        // Xauthority FamilyWild wire encoding
+        let xauth: Vec<u8> = et_net.x11.encode_xauthority_entry("10", local_cookie)
+        assert xauth[0] == 0xffu8 && xauth[1] == 0xffu8
+        assert xauth[2] == 0u8 && xauth[3] == 0u8
+        assert xauth[4] == 0u8 && xauth[5] == 2u8
+        assert xauth[6] == 49u8 && xauth[7] == 48u8 // "10"
+        assert std.slice.eq<u8>(xauth.view_range(xauth.len() - 16u64, xauth.len()), local_cookie)
+    }
+}
+
+// ── 6. Port Forwarding Engine Tests ──────────────────────────────────────────
+
+test "forward: inline-headroom encode_data_packet & try_fast_parse_data wire parity + decode_window" {
+    let payload: Vec<u8> = std.bytes.of_str("zero-copy-forward-payload")
+    let canonical: Vec<u8> = et_core.proto.PortForwardData {
+        sourcetodestination: .Some(true),
+        socketid: .Some(305i32),
+        buffer: .Some(payload.clone()),
+    }.encode()
+
+    let fast_enc: Vec<u8> = et_net.forward.encode_data_packet(true, 305i32, payload)
+    assert fast_enc == canonical
+
+    // Inline headroom encoding matches canonical wire bytes identically
+    let scratch: Vec<u8> = Vec.filled<u8>(et_net.forward.DATA_HEADROOM + payload.len(), 0u8)
+    let i: u64 = 0u64
+    while i < payload.len() {
+        scratch[et_net.forward.DATA_HEADROOM + i] = payload[i]
+        i += 1u64
+    }
+    let (start, total_len) =
+        et_net.forward.encode_data_packet_inline(mut scratch, true, 305i32, payload.len())
+    assert std.slice.eq<u8>(scratch.view_range(start, start + total_len), canonical)
+
+    // try_fast_parse_data parses zero-copy slice and rejects packets with extra fields
+    let .Some(parsed) = et_net.forward.try_fast_parse_data(canonical) else {
+        assert false
+        return
+    }
+    assert parsed.source_to_dest
+    assert parsed.socket_id == 305i32
+    assert std.slice.eq<u8>(
+        canonical.view_range(parsed.offset, parsed.offset + parsed.len),
+        payload,
+    )
+
+    let with_closed: Vec<u8> = et_core.proto.PortForwardData {
+        sourcetodestination: .Some(true),
+        socketid: .Some(305i32),
+        buffer: .Some(payload.clone()),
+        closed: .Some(true),
+    }.encode()
+    assert et_net.forward.try_fast_parse_data(with_closed).is_none()
+
+    // decode_window hostile & bounding checks
+    assert et_net.forward.decode_window(.None).is_none()
+    assert et_net.forward.decode_window(.Some(et_core.proto.PortForwardWindow {
+        bytes: .Some(0i64),
+        packets: .Some(1i32),
+    })).is_none()
+    assert et_net.forward.decode_window(.Some(et_core.proto.PortForwardWindow {
+        bytes: .Some(-1i64),
+        packets: .Some(1i32),
+    })).is_none()
+    let .Some(clamped) = et_net.forward.decode_window(.Some(et_core.proto.PortForwardWindow {
+        bytes: .Some(std.i64.MAX),
+        packets: .Some(std.i32.MAX),
+    })) else {
+        assert false
+        return
+    }
+    assert clamped.bytes == et_net.forward.WINDOW_BYTES
+    assert clamped.packets == et_net.forward.WINDOW_PACKETS
+}
+
+test "forward: end-to-end loopback -L and -R TCP forwarding with bidirectional data & half-close" {
+    provide { std.sys.Host, std.os.Libc, et_sys.posix.EtSys } {
+        // Target backend TCP server
+        let .Ok(backend_listener) = try et_net.bind_tcp_host(.Some("127.0.0.1"), 0u16, 16i32) else {
+            assert false
+            return
+        }
+        let .Ok(backend_port) = try std.sys.Net.local_port(backend_listener) else {
+            std.sys.Net.close_quiet(move backend_listener)
+            assert false
+            return
+        }
+        let backend_raw: i32 = std.os.into_raw(move backend_listener)
+        defer et_sys.posix.close_quiet(backend_raw)
+
+        let .Ok(client_eng) = try et_net.forward.ForwardEngine.new() else {
+            assert false
+            return
+        }
+        let .Ok(server_eng) = try et_net.forward.ForwardEngine.new() else {
+            client_eng.close()
+            assert false
+            return
+        }
+        defer client_eng.close()
+        defer server_eng.close()
+
+        // -L style: client_eng listens locally -> forwards to server_eng -> backend_port
+        let .Ok(l_info) = try client_eng.add_listener(
+            et_core.proto.SocketEndpoint { name: .Some("127.0.0.1"), port: .Some(0i32) },
+            et_core.proto.SocketEndpoint { name: .Some("127.0.0.1"), port: .Some(backend_port.to_i32()) },
+        ) else {
+            assert false
+            return
+        }
+        let .Some(l_port) = l_info.port else {
+            assert false
+            return
+        }
+        let .Ok(l_addr) = try std.sys.SocketAddr.parse_ip("127.0.0.1", l_port) else {
+            assert false
+            return
+        }
+        let .Ok(app_fd_obj) = try std.sys.Net.connect(l_addr, .None) else {
+            assert false
+            return
+        }
+        let app_fd: i32 = std.os.into_raw(move app_fd_obj)
+        defer et_sys.posix.close_quiet(app_fd)
+
+        assert (try pump_engines(mut client_eng, mut server_eng, 15u64)).is_ok()
+
+        let backend_tmp: std.os.Fd = std.os.from_raw(backend_raw)
+        let acc_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept(backend_tmp)
+        let _br: i32 = std.os.into_raw(move backend_tmp)
+        let .Ok(peer_fd_obj) = move acc_res else {
+            assert false
+            return
+        }
+        let peer_fd: i32 = std.os.into_raw(move peer_fd_obj)
+        defer et_sys.posix.close_quiet(peer_fd)
+
+        // Bidirectional transfer + half-close (-W semantics)
+        let req_bytes: Vec<u8> = make_pattern(20u64 * 1024u64, 0x21u8)
+        let rep_bytes: Vec<u8> = make_pattern(12u64 * 1024u64, 0x44u8)
+        assert (try send_all_raw(app_fd, req_bytes)).is_ok()
+        assert (try et_net.shutdown_write_raw(app_fd)).is_ok()
+        assert (try pump_engines(mut client_eng, mut server_eng, 20u64)).is_ok()
+
+        let .Ok(got_req) = try recv_exact_raw(peer_fd, req_bytes.len(), 2_000_000_000u64) else {
+            assert false
+            return
+        }
+        assert got_req == req_bytes
+        // Peer should see EOF on read half after half_close while still able to send reply!
+        let eof_probe: [u8; 4] = [0u8; 4]
+        let .Ok(eof_n) = try et_net.recv_raw(peer_fd, mut eof_probe) else {
+            assert false
+            return
+        }
+        assert eof_n == 0u64
+
+        assert (try send_all_raw(peer_fd, rep_bytes)).is_ok()
+        assert (try et_net.shutdown_write_raw(peer_fd)).is_ok()
+        assert (try pump_engines(mut client_eng, mut server_eng, 20u64)).is_ok()
+
+        let .Ok(got_rep) = try recv_exact_raw(app_fd, rep_bytes.len(), 2_000_000_000u64) else {
+            assert false
+            return
+        }
+        assert got_rep == rep_bytes
+
+        // -R reverse style: server_eng listens -> forwards to client_eng -> backend_port
+        let .Ok(r_info) = try server_eng.add_listener(
+            et_core.proto.SocketEndpoint { name: .Some("127.0.0.1"), port: .Some(0i32) },
+            et_core.proto.SocketEndpoint { name: .Some("127.0.0.1"), port: .Some(backend_port.to_i32()) },
+        ) else {
+            assert false
+            return
+        }
+        let .Some(r_port) = r_info.port else {
+            assert false
+            return
+        }
+        let .Ok(r_addr) = try std.sys.SocketAddr.parse_ip("127.0.0.1", r_port) else {
+            assert false
+            return
+        }
+        let .Ok(rev_app_obj) = try std.sys.Net.connect(r_addr, .None) else {
+            assert false
+            return
+        }
+        let rev_app: i32 = std.os.into_raw(move rev_app_obj)
+        defer et_sys.posix.close_quiet(rev_app)
+        assert (try pump_engines(mut server_eng, mut client_eng, 15u64)).is_ok()
+
+        let backend_tmp2: std.os.Fd = std.os.from_raw(backend_raw)
+        let acc2: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept(backend_tmp2)
+        let _br2: i32 = std.os.into_raw(move backend_tmp2)
+        let .Ok(rev_peer_obj) = move acc2 else {
+            assert false
+            return
+        }
+        let rev_peer: i32 = std.os.into_raw(move rev_peer_obj)
+        defer et_sys.posix.close_quiet(rev_peer)
+
+        let rev_msg: Vec<u8> = std.bytes.of_str("reverse-tunnel-ok")
+        assert (try send_all_raw(rev_app, rev_msg)).is_ok()
+        assert (try pump_engines(mut server_eng, mut client_eng, 15u64)).is_ok()
+        let .Ok(got_rev) = try recv_exact_raw(rev_peer, rev_msg.len(), 2_000_000_000u64) else {
+            assert false
+            return
+        }
+        assert got_rev == rev_msg
+    }
+}
+
+test "forward: end-to-end Unix socket forwarding and -D SOCKS5 dynamic forwarding with early_data" {
+    provide { std.sys.Host, std.os.Libc, et_sys.posix.EtSys } {
+        let .Ok(dir) = try make_temp_dir("fwd") else {
+            assert false
+            return
+        }
+        let src_unix: str = "$dir/src.sock"
+        let dst_unix: str = "$dir/dst.sock"
+        defer cleanup_dir_quiet(dir)
+        defer cleanup_path_quiet(src_unix)
+        defer cleanup_path_quiet(dst_unix)
+
+        let .Ok(dst_u_listener) = try et_net.local_ipc.bind_secure_unix_listener(dst_unix, 8i32, 0o600u32) else {
+            assert false
+            return
+        }
+        let dst_u_raw: i32 = std.os.into_raw(move dst_u_listener)
+        defer et_sys.posix.close_quiet(dst_u_raw)
+
+        let .Ok(src_eng) = try et_net.forward.ForwardEngine.new() else {
+            assert false
+            return
+        }
+        let .Ok(dst_eng) = try et_net.forward.ForwardEngine.new() else {
+            src_eng.close()
+            assert false
+            return
+        }
+        defer src_eng.close()
+        defer dst_eng.close()
+
+        // 1. Unix-to-Unix forwarding
+        let .Ok(_uinfo) = try src_eng.add_listener(
+            et_core.proto.SocketEndpoint { name: .Some(src_unix.clone()), port: .None },
+            et_core.proto.SocketEndpoint { name: .Some(dst_unix.clone()), port: .None },
+        ) else {
+            assert false
+            return
+        }
+        let .Ok(ucli_obj) = try et_net.local_ipc.connect_unix(src_unix) else {
+            assert false
+            return
+        }
+        let ucli: i32 = std.os.into_raw(move ucli_obj)
+        defer et_sys.posix.close_quiet(ucli)
+        assert (try pump_engines(mut src_eng, mut dst_eng, 15u64)).is_ok()
+        let .Ok(usrv_obj) = try et_net.local_ipc.accept_unix(dst_u_raw) else {
+            assert false
+            return
+        }
+        let usrv: i32 = std.os.into_raw(move usrv_obj)
+        defer et_sys.posix.close_quiet(usrv)
+        let umsg: Vec<u8> = std.bytes.of_str("unix-forward-works")
+        assert (try send_all_raw(ucli, umsg)).is_ok()
+        assert (try pump_engines(mut src_eng, mut dst_eng, 15u64)).is_ok()
+        let .Ok(ugot) = try recv_exact_raw(usrv, umsg.len(), 2_000_000_000u64) else {
+            assert false
+            return
+        }
+        assert ugot == umsg
+
+        // 2. -D SOCKS5 dynamic forwarding with pipelined early_data to loopback TCP target
+        let .Ok(tcp_target) = try et_net.bind_tcp_host(.Some("127.0.0.1"), 0u16, 16i32) else {
+            assert false
+            return
+        }
+        let .Ok(target_port) = try std.sys.Net.local_port(tcp_target) else {
+            std.sys.Net.close_quiet(move tcp_target)
+            assert false
+            return
+        }
+        let target_raw: i32 = std.os.into_raw(move tcp_target)
+        defer et_sys.posix.close_quiet(target_raw)
+
+        let .Ok(d_info) = try src_eng.add_socks_listener(
+            et_core.proto.SocketEndpoint { name: .Some("127.0.0.1"), port: .Some(0i32) },
+        ) else {
+            assert false
+            return
+        }
+        let .Some(d_port) = d_info.port else {
+            assert false
+            return
+        }
+        let .Ok(d_addr) = try std.sys.SocketAddr.parse_ip("127.0.0.1", d_port) else {
+            assert false
+            return
+        }
+        let .Ok(socks_cli_obj) = try std.sys.Net.connect(d_addr, .None) else {
+            assert false
+            return
+        }
+        let socks_cli: i32 = std.os.into_raw(move socks_cli_obj)
+        defer et_sys.posix.close_quiet(socks_cli)
+
+        // Send SOCKS5 greeting
+        assert (try send_all_raw(socks_cli, [0x05u8, 0x01u8, 0x00u8])).is_ok()
+        assert (try pump_engines(mut src_eng, mut dst_eng, 10u64)).is_ok()
+        let .Ok(auth_rep) = try recv_exact_raw(socks_cli, 2u64, 2_000_000_000u64) else {
+            assert false
+            return
+        }
+        assert auth_rep == [0x05u8, 0x00u8]
+
+        // Send SOCKS5 CONNECT to 127.0.0.1:target_port + pipelined early_data!
+        let conn_req: Vec<u8> = [
+            0x05u8, 0x01u8, 0x00u8, 0x01u8,
+            127u8, 0u8, 0u8, 1u8,
+            ((target_port >> 8u16) & 0xffu16).to_u8(),
+            (target_port & 0xffu16).to_u8(),
+        ]
+        let early: Vec<u8> = std.bytes.of_str("PIPELINED-EARLY-HELLO")
+        conn_req.push_bytes(early)
+        assert (try send_all_raw(socks_cli, conn_req)).is_ok()
+        assert (try pump_engines(mut src_eng, mut dst_eng, 20u64)).is_ok()
+
+        let .Ok(socks_rep) = try recv_exact_raw(socks_cli, 10u64, 2_000_000_000u64) else {
+            assert false
+            return
+        }
+        assert socks_rep[0] == 0x05u8 && socks_rep[1] == 0x00u8
+
+        let t_tmp: std.os.Fd = std.os.from_raw(target_raw)
+        let t_acc: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept(t_tmp)
+        let _tr: i32 = std.os.into_raw(move t_tmp)
+        let .Ok(t_peer_obj) = move t_acc else {
+            assert false
+            return
+        }
+        let t_peer: i32 = std.os.into_raw(move t_peer_obj)
+        defer et_sys.posix.close_quiet(t_peer)
+        let .Ok(got_early) = try recv_exact_raw(t_peer, early.len(), 2_000_000_000u64) else {
+            assert false
+            return
+        }
+        assert got_early == early
+    }
+}
+
+test "forward: PortForwardWindow credit pacing and no head-of-line stall on sibling close" {
+    provide { std.sys.Host, std.os.Libc, et_sys.posix.EtSys } {
+        let .Ok(eng) = try et_net.forward.ForwardEngine.new() else {
+            assert false
+            return
+        }
+        defer eng.close()
+
+        // Attach two local source sockets via socketpairs (zero listeners needed)
+        let .Ok((peer_a, sock_a_fd)) = try std.sys.Unix.pair() else {
+            assert false
+            return
+        }
+        let peer_a_raw: i32 = std.os.into_raw(move peer_a)
+        defer et_sys.posix.close_quiet(peer_a_raw)
+
+        let .Ok((peer_b, sock_b_fd)) = try std.sys.Unix.pair() else {
+            std.sys.Net.close_quiet(move sock_a_fd)
+            assert false
+            return
+        }
+        let peer_b_raw: i32 = std.os.into_raw(move peer_b)
+        defer et_sys.posix.close_quiet(peer_b_raw)
+
+        let dummy_ep: et_core.proto.SocketEndpoint = et_core.proto.SocketEndpoint {
+            name: .Some("127.0.0.1"),
+            port: .Some(9999i32),
+        }
+        let .Ok(cid_a) = try eng.attach_source_fd(move sock_a_fd, dummy_ep) else {
+            std.sys.Net.close_quiet(move sock_b_fd)
+            assert false
+            return
+        }
+        let .Ok(cid_b) = try eng.attach_source_fd(move sock_b_fd, dummy_ep) else {
+            assert false
+            return
+        }
+        // Drain initial destination requests
+        while eng.pop_outbound().is_some() {}
+
+        // Grant socket A a tight 1024-byte / 2-packet window, and socket B a 4096-byte / 4-packet window
+        let resp_a: et_core.proto.PortForwardDestinationResponse =
+            et_core.proto.PortForwardDestinationResponse {
+                clientfd: .Some(cid_a),
+                socketid: .Some(101i32),
+                window: .Some(et_core.proto.PortForwardWindow {
+                    bytes: .Some(1024i64),
+                    packets: .Some(2i32),
+                }),
+            }
+        let resp_b: et_core.proto.PortForwardDestinationResponse =
+            et_core.proto.PortForwardDestinationResponse {
+                clientfd: .Some(cid_b),
+                socketid: .Some(102i32),
+                window: .Some(et_core.proto.PortForwardWindow {
+                    bytes: .Some(4096i64),
+                    packets: .Some(4i32),
+                }),
+            }
+        assert (try eng.handle_packet(et_core.packet.Packet.new(
+            et_core.proto.TerminalPacketType.PortForwardDestinationResponse.to_u8(),
+            resp_a.encode(),
+        ))).is_ok()
+        assert (try eng.handle_packet(et_core.packet.Packet.new(
+            et_core.proto.TerminalPacketType.PortForwardDestinationResponse.to_u8(),
+            resp_b.encode(),
+        ))).is_ok()
+
+        // Write 3072 bytes into socket A; window must cap emitted bytes at exactly 1024!
+        let bulk_a: Vec<u8> = make_pattern(3072u64, 0x31u8)
+        assert (try send_all_raw(peer_a_raw, bulk_a)).is_ok()
+        let _n1: Result<u64, et_net.forward.ForwardError> = try eng.poll_once(.Some(5_000_000u64))
+        let emitted_a: Vec<u8> = Vec.new<u8>()
+        while eng.pop_outbound() is .Some(pkt) {
+            let .Some(fast) = et_net.forward.try_fast_parse_data(pkt.payload()) else {
+                assert false
+                return
+            }
+            assert fast.socket_id == 101i32
+            let pslice: [u8] = pkt.payload()
+            emitted_a.push_bytes(pslice[fast.offset..fast.offset + fast.len])
+        }
+        assert emitted_a.len() == 1024u64
+
+        // Polling again WITHOUT credit must emit 0 additional packets (reads paused)
+        let _n2: Result<u64, et_net.forward.ForwardError> = try eng.poll_once(.Some(2_000_000u64))
+        assert !eng.has_outbound()
+
+        // Oversized credit return saturates in_flight to 0 without enlarging the 1024B window:
+        // only the next 1024-byte window chunk drains, then reads pause again.
+        let credit_pkt: et_core.proto.PortForwardData = et_core.proto.PortForwardData {
+            sourcetodestination: .Some(false),
+            socketid: .Some(101i32),
+            window: .Some(et_core.proto.PortForwardWindow {
+                bytes: .Some(2048i64),
+                packets: .Some(2i32),
+            }),
+        }
+        assert (try eng.handle_packet(et_core.packet.Packet.new(
+            et_core.proto.TerminalPacketType.PortForwardData.to_u8(),
+            credit_pkt.encode(),
+        ))).is_ok()
+        let _n3: Result<u64, et_net.forward.ForwardError> = try eng.poll_once(.Some(5_000_000u64))
+        while eng.pop_outbound() is .Some(pkt) {
+            let .Some(fast) = et_net.forward.try_fast_parse_data(pkt.payload()) else {
+                assert false
+                return
+            }
+            assert fast.socket_id == 101i32
+            let pslice: [u8] = pkt.payload()
+            emitted_a.push_bytes(pslice[fast.offset..fast.offset + fast.len])
+        }
+        assert emitted_a.len() == 2048u64
+
+        // Window is full again -> polling without new credit emits 0 packets
+        let _n3b: Result<u64, et_net.forward.ForwardError> = try eng.poll_once(.Some(2_000_000u64))
+        assert !eng.has_outbound()
+
+        // Return another 1024 bytes + 1 packet of credit -> final 1024 bytes drain cleanly!
+        let credit_pkt2: et_core.proto.PortForwardData = et_core.proto.PortForwardData {
+            sourcetodestination: .Some(false),
+            socketid: .Some(101i32),
+            window: .Some(et_core.proto.PortForwardWindow {
+                bytes: .Some(1024i64),
+                packets: .Some(1i32),
+            }),
+        }
+        assert (try eng.handle_packet(et_core.packet.Packet.new(
+            et_core.proto.TerminalPacketType.PortForwardData.to_u8(),
+            credit_pkt2.encode(),
+        ))).is_ok()
+        let _n3c: Result<u64, et_net.forward.ForwardError> = try eng.poll_once(.Some(5_000_000u64))
+        while eng.pop_outbound() is .Some(pkt) {
+            let .Some(fast) = et_net.forward.try_fast_parse_data(pkt.payload()) else {
+                assert false
+                return
+            }
+            assert fast.socket_id == 101i32
+            let pslice: [u8] = pkt.payload()
+            emitted_a.push_bytes(pslice[fast.offset..fast.offset + fast.len])
+        }
+        assert emitted_a == bulk_a
+
+        // Abruptly close socket A via peer close control; sibling socket B must still flow cleanly!
+        let close_a: et_core.proto.PortForwardData = et_core.proto.PortForwardData {
+            sourcetodestination: .Some(false),
+            socketid: .Some(101i32),
+            closed: .Some(true),
+        }
+        assert (try eng.handle_packet(et_core.packet.Packet.new(
+            et_core.proto.TerminalPacketType.PortForwardData.to_u8(),
+            close_a.encode(),
+        ))).is_ok()
+        assert eng.stats().active_sources == 1u64
+
+        let msg_b: Vec<u8> = std.bytes.of_str("sibling-b-unblocked")
+        assert (try send_all_raw(peer_b_raw, msg_b)).is_ok()
+        let _n4: Result<u64, et_net.forward.ForwardError> = try eng.poll_once(.Some(5_000_000u64))
+        let .Some(pkt_b) = eng.pop_outbound() else {
+            assert false
+            return
+        }
+        let .Some(fast_b) = et_net.forward.try_fast_parse_data(pkt_b.payload()) else {
+            assert false
+            return
+        }
+        assert fast_b.socket_id == 102i32
+        let pslice_b: [u8] = pkt_b.payload()
+        assert std.slice.eq<u8>(pslice_b[fast_b.offset..fast_b.offset + fast_b.len], msg_b)
+    }
+}
+
+test "forward: end-to-end X11 forwarding destination cookie rewrite" {
+    provide { std.sys.Host, std.os.Libc, et_sys.posix.EtSys } {
+        // Local mock X server TCP listener
+        let .Ok(x_listener) = try et_net.bind_tcp_host(.Some("127.0.0.1"), 0u16, 8i32) else {
+            assert false
+            return
+        }
+        let .Ok(x_port) = try std.sys.Net.local_port(x_listener) else {
+            std.sys.Net.close_quiet(move x_listener)
+            assert false
+            return
+        }
+        let x_raw: i32 = std.os.into_raw(move x_listener)
+        defer et_sys.posix.close_quiet(x_raw)
+
+        let local_cookie: [u8; 16] = [
+            0xa0u8, 0xa1u8, 0xa2u8, 0xa3u8, 0xa4u8, 0xa5u8, 0xa6u8, 0xa7u8,
+            0xa8u8, 0xa9u8, 0xaau8, 0xabu8, 0xacu8, 0xadu8, 0xaeu8, 0xafu8,
+        ]
+        let .Ok(x11_fwd) = try et_net.x11.X11Forward.generate(
+            et_core.proto.SocketEndpoint { name: .Some("127.0.0.1"), port: .Some(x_port.to_i32()) },
+            local_cookie,
+            0i32,
+            true,
+        ) else {
+            assert false
+            return
+        }
+
+        let .Ok(remote_eng) = try et_net.forward.ForwardEngine.new() else {
+            assert false
+            return
+        }
+        let .Ok(local_eng) = try et_net.forward.ForwardEngine.new() else {
+            remote_eng.close()
+            assert false
+            return
+        }
+        defer remote_eng.close()
+        defer local_eng.close()
+
+        local_eng.set_x11_forward(x11_fwd)
+
+        // Remote side listens for X11 client and targets `et-x11:<32 alnum>`
+        let .Ok(r_info) = try remote_eng.add_listener(
+            et_core.proto.SocketEndpoint { name: .Some("127.0.0.1"), port: .Some(0i32) },
+            et_core.proto.SocketEndpoint { name: .Some(x11_fwd.destination.clone()), port: .None },
+        ) else {
+            assert false
+            return
+        }
+        let .Some(r_port) = r_info.port else {
+            assert false
+            return
+        }
+        let .Ok(r_addr) = try std.sys.SocketAddr.parse_ip("127.0.0.1", r_port) else {
+            assert false
+            return
+        }
+        let .Ok(xclient_obj) = try std.sys.Net.connect(r_addr, .None) else {
+            assert false
+            return
+        }
+        let xclient: i32 = std.os.into_raw(move xclient_obj)
+        defer et_sys.posix.close_quiet(xclient)
+
+        assert (try pump_engines(mut remote_eng, mut local_eng, 15u64)).is_ok()
+
+        let x_tmp: std.os.Fd = std.os.from_raw(x_raw)
+        let x_acc: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept(x_tmp)
+        let _xr: i32 = std.os.into_raw(move x_tmp)
+        let .Ok(xserver_obj) = move x_acc else {
+            assert false
+            return
+        }
+        let xserver: i32 = std.os.into_raw(move xserver_obj)
+        defer et_sys.posix.close_quiet(xserver)
+
+        // Remote X client sends X11 setup carrying `proxy_cookie`
+        let setup_pkt: Vec<u8> = build_x11_setup_packet(true, x11_fwd.proxy_cookie, std.bytes.of_str("X11OK"))
+        assert (try send_all_raw(xclient, setup_pkt)).is_ok()
+        assert (try pump_engines(mut remote_eng, mut local_eng, 20u64)).is_ok()
+
+        // Local mock X server MUST receive the packet with `proxy_cookie` rewritten to `local_cookie`!
+        let .Ok(received) = try recv_exact_raw(xserver, setup_pkt.len(), 2_000_000_000u64) else {
+            assert false
+            return
+        }
+        assert std.slice.eq<u8>(received.view_range(32u64, 48u64), local_cookie)
+        assert std.slice.eq<u8>(received.view_range(48u64, 53u64), std.bytes.of_str("X11OK"))
+    }
+}

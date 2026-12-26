@@ -1,0 +1,500 @@
+/// Thin C11 POSIX shim bindings and safe wrappers for `et_htm`.
+namespace et_htm.sys
+
+pub const POLL_IN: i16 = 1i16
+pub const POLL_OUT: i16 = 2i16
+pub const POLL_HUP: i16 = 4i16
+pub const POLL_ERR: i16 = 8i16
+pub const POLL_NVAL: i16 = 16i16
+
+pub const SIG_HUP: i32 = 1i32
+pub const SIG_KILL: i32 = 9i32
+pub const SIG_TERM: i32 = 15i32
+
+@derive(std.Eq, std.Show, Copy)
+pub struct SysError {
+    pub errno_code: i32,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct PtyHandle {
+    pub master_fd: i32,
+    pub pid: i32,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum ReadStatus {
+    Data { len: u64 },
+    Eof,
+    WouldBlock,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum WriteStatus {
+    Wrote { len: u64 },
+    WouldBlock,
+    BrokenPipe,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum ReadableStatus {
+    Ready,
+    Timeout,
+    InvalidFd,
+}
+
+pub shareable extern service HtmSys {
+    fn unix_secs() -> i64 = "et_htm_unix_secs"
+    fn monotonic_ms() -> i64 = "et_htm_monotonic_ms"
+    fn sleep_ms(ms: u32) = "et_htm_sleep_ms"
+    fn geteuid() -> u32 = "et_htm_geteuid"
+    fn getpid() -> i32 = "et_htm_getpid"
+    fn getenv(
+        @ptr name: [u8],
+        name_len: u64,
+        @ptr mut out: [u8],
+        cap: u64,
+        @ptr mut out_len: [u64],
+    ) -> i32 = "et_htm_getenv"
+    fn getcwd(
+        @ptr mut out: [u8],
+        cap: u64,
+        @ptr mut out_len: [u64],
+    ) -> i32 = "et_htm_getcwd"
+    fn close(fd: i32) -> i32 = "et_htm_close"
+    fn get_fl(fd: i32) -> i32 = "et_htm_get_fl"
+    fn set_fl(fd: i32, flags: i32) -> i32 = "et_htm_set_fl"
+    fn set_nonblock(fd: i32, nonblock: i32) -> i32 = "et_htm_set_nonblock"
+    fn isatty(fd: i32) -> i32 = "et_htm_isatty"
+    fn fd_is_readable(fd: i32) -> i32 = "et_htm_fd_is_readable"
+    fn tcflush_input(fd: i32) -> i32 = "et_htm_tcflush_input"
+    fn is_wouldblock(rc: i64) -> i32 = "et_htm_is_wouldblock"
+    fn is_eio(rc: i64) -> i32 = "et_htm_is_eio"
+    fn is_broken_pipe(rc: i64) -> i32 = "et_htm_is_broken_pipe"
+    fn is_addr_in_use(rc: i32) -> i32 = "et_htm_is_addr_in_use"
+    fn read(fd: i32, @ptr mut buf: [u8], cap: u64) -> i64 = "et_htm_read"
+    fn write(fd: i32, @ptr buf: [u8], len: u64) -> i64 = "et_htm_write"
+    fn shutdown_write(fd: i32) -> i32 = "et_htm_shutdown_write"
+    fn poll_nval_probe(fd: i32) -> i32 = "et_htm_poll_nval_probe"
+    fn poll_readable(fd: i32, timeout_ms: i32) -> i32 = "et_htm_poll_readable"
+    fn poll_many(
+        @ptr fds: [i32],
+        @ptr evs: [i16],
+        @ptr mut revs: [i16],
+        count: u64,
+        timeout_ms: i32,
+    ) -> i32 = "et_htm_poll_many"
+    fn unix_bind(@ptr path: [u8], path_len: u64) -> i32 = "et_htm_unix_bind"
+    fn unix_accept(listen_fd: i32) -> i32 = "et_htm_unix_accept"
+    fn unix_connect(@ptr path: [u8], path_len: u64) -> i32 = "et_htm_unix_connect"
+    fn socketpair(@ptr mut a: [i32], @ptr mut b: [i32]) -> i32 = "et_htm_socketpair"
+    fn pipe(@ptr mut r: [i32], @ptr mut w: [i32]) -> i32 = "et_htm_pipe"
+    fn unlink(@ptr path: [u8], path_len: u64) -> i32 = "et_htm_unlink"
+    fn rmdir(@ptr path: [u8], path_len: u64) -> i32 = "et_htm_rmdir"
+    fn mkdir_mode(@ptr path: [u8], path_len: u64, mode: u32) -> i32 = "et_htm_mkdir_mode"
+    fn chmod(@ptr path: [u8], path_len: u64, mode: u32) -> i32 = "et_htm_chmod"
+    fn symlink(
+        @ptr target: [u8],
+        target_len: u64,
+        @ptr linkp: [u8],
+        link_len: u64,
+    ) -> i32 = "et_htm_symlink"
+    fn touch_file(@ptr path: [u8], path_len: u64, mode: u32) -> i32 = "et_htm_touch_file"
+    fn mkdtemp(
+        @ptr prefix: [u8],
+        prefix_len: u64,
+        @ptr mut out: [u8],
+        cap: u64,
+        @ptr mut out_len: [u64],
+    ) -> i32 = "et_htm_mkdtemp"
+    fn spawn_pty(
+        @ptr shell: [u8],
+        shell_len: u64,
+        @ptr cwd: [u8],
+        cwd_len: u64,
+        @ptr htm_ver: [u8],
+        htm_ver_len: u64,
+        cols: u16,
+        rows: u16,
+        @ptr mut out_master_fd: [i32],
+        @ptr mut out_pid: [i32],
+    ) -> i32 = "et_htm_spawn_pty"
+    fn pty_resize(master_fd: i32, cols: u16, rows: u16) -> i32 = "et_htm_pty_resize"
+    fn waitpid_nohang(pid: i32, @ptr mut out_exited: [i32]) -> i32 = "et_htm_waitpid_nohang"
+    fn kill(pid: i32, sig_kind: i32) -> i32 = "et_htm_kill"
+    fn pty_fg_pgrp(master_fd: i32) -> i32 = "et_htm_pty_fg_pgrp"
+    fn proc_cwd(
+        pid: i32,
+        @ptr mut out: [u8],
+        cap: u64,
+        @ptr mut out_len: [u64],
+    ) -> i32 = "et_htm_proc_cwd"
+    fn proc_comm(
+        pid: i32,
+        @ptr mut out: [u8],
+        cap: u64,
+        @ptr mut out_len: [u64],
+    ) -> i32 = "et_htm_proc_comm"
+}
+
+priv fn err_i32(rc: i32) -> SysError {
+    SysError { errno_code: if rc < 0i32 { -rc } else { 1i32 } }
+}
+
+priv fn err_i64(rc: i64) -> SysError {
+    SysError { errno_code: if rc < 0i64 { (-rc).to_i32() } else { 1i32 } }
+}
+
+priv fn str_buf(s: str) -> (Vec<u8>, u64) {
+    let raw: Vec<u8> = std.bytes.of_str(s)
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        let dummy: Vec<u8> = Vec.filled<u8>(1u64, 0u8)
+        return (move dummy, 0u64)
+    }
+    (move raw, n)
+}
+
+pub fn unix_secs() -> i64 needs { HtmSys } {
+    HtmSys.unix_secs()
+}
+
+pub fn monotonic_ms() -> i64 needs { HtmSys } {
+    HtmSys.monotonic_ms()
+}
+
+pub fn sleep_ms(ms: u32) needs { HtmSys } {
+    HtmSys.sleep_ms(ms)
+}
+
+pub fn geteuid() -> u32 needs { HtmSys } {
+    HtmSys.geteuid()
+}
+
+pub fn getpid() -> i32 needs { HtmSys } {
+    HtmSys.getpid()
+}
+
+pub fn getenv(name: str) -> Option<str> needs { HtmSys } {
+    let (kb, klen): (Vec<u8>, u64) = str_buf(name)
+    let buf: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    let out_len: Vec<u64> = [0u64]
+    let rc: i32 = HtmSys.getenv(kb, klen, mut buf, 4096u64, mut out_len)
+    if rc != 1i32 {
+        return .None
+    }
+    buf.truncate(out_len[0u64])
+    try {
+        .Some(std.bytes.to_str(buf)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+pub fn getcwd() -> Option<str> needs { HtmSys } {
+    let buf: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    let out_len: Vec<u64> = [0u64]
+    let rc: i32 = HtmSys.getcwd(mut buf, 4096u64, mut out_len)
+    if rc < 0i32 {
+        return .None
+    }
+    buf.truncate(out_len[0u64])
+    try {
+        .Some(std.bytes.to_str(buf)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+pub fn close_fd(fd: i32) needs { HtmSys } {
+    let _: i32 = HtmSys.close(fd)
+}
+
+pub fn get_fl(fd: i32) -> Option<i32> needs { HtmSys } {
+    let fl: i32 = HtmSys.get_fl(fd)
+    if fl < 0i32 { .None } else { .Some(fl) }
+}
+
+pub fn set_fl(fd: i32, flags: i32) needs { HtmSys } {
+    let _: i32 = HtmSys.set_fl(fd, flags)
+}
+
+pub fn set_nonblock(fd: i32, nonblock: bool) -> bool needs { HtmSys } fails { SysError } {
+    let rc: i32 = HtmSys.set_nonblock(fd, if nonblock { 1i32 } else { 0i32 })
+    if rc < 0i32 { fail err_i32(rc) }
+    rc != 0i32
+}
+
+pub fn isatty(fd: i32) -> bool needs { HtmSys } {
+    HtmSys.isatty(fd) != 0i32
+}
+
+pub fn fd_is_readable(fd: i32) -> bool needs { HtmSys } {
+    HtmSys.fd_is_readable(fd) != 0i32
+}
+
+pub fn tcflush_input(fd: i32) needs { HtmSys } {
+    let _: i32 = HtmSys.tcflush_input(fd)
+}
+
+pub fn read_nonblock(fd: i32, mut buf: Vec<u8>) -> ReadStatus needs { HtmSys } fails { SysError } {
+    let cap: u64 = buf.len()
+    if cap == 0u64 {
+        return .Data { len: 0u64 }
+    }
+    let rc: i64 = HtmSys.read(fd, mut buf, cap)
+    if rc > 0i64 {
+        return .Data { len: rc.to_u64() }
+    }
+    if rc == 0i64 {
+        return .Eof
+    }
+    if HtmSys.is_wouldblock(rc) != 0i32 {
+        return .WouldBlock
+    }
+    if HtmSys.is_eio(rc) != 0i32 {
+        return .Eof
+    }
+    fail err_i64(rc)
+}
+
+pub fn write_nonblock(fd: i32, data: [u8]) -> WriteStatus needs { HtmSys } fails { SysError } {
+    if data.len == 0u64 {
+        return .Wrote { len: 0u64 }
+    }
+    let rc: i64 = HtmSys.write(fd, data, data.len)
+    if rc >= 0i64 {
+        return .Wrote { len: rc.to_u64() }
+    }
+    if HtmSys.is_wouldblock(rc) != 0i32 {
+        return .WouldBlock
+    }
+    if HtmSys.is_broken_pipe(rc) != 0i32 {
+        return .BrokenPipe
+    }
+    fail err_i64(rc)
+}
+
+pub fn write_all_blocking(fd: i32, data: [u8]) needs { HtmSys } fails { SysError } {
+    let off: u64 = 0u64
+    let n: u64 = data.len
+    while off < n {
+        let rc: i64 = HtmSys.write(fd, data[off..n], n - off)
+        if rc > 0i64 {
+            off += rc.to_u64()
+        } else if rc == 0i64 {
+            fail SysError { errno_code: 32i32 }
+        } else if HtmSys.is_wouldblock(rc) != 0i32 {
+            HtmSys.sleep_ms(1u32)
+        } else {
+            fail err_i64(rc)
+        }
+    }
+}
+
+pub fn shutdown_write(fd: i32) needs { HtmSys } {
+    let _: i32 = HtmSys.shutdown_write(fd)
+}
+
+pub fn poll_nval_probe(fd: i32) -> bool needs { HtmSys } {
+    HtmSys.poll_nval_probe(fd) == 1i32
+}
+
+pub fn poll_readable(fd: i32, timeout_ms: i32) -> ReadableStatus needs { HtmSys } fails { SysError } {
+    let rc: i32 = HtmSys.poll_readable(fd, timeout_ms)
+    if rc < 0i32 { fail err_i32(rc) }
+    if rc == 1i32 { return .Ready }
+    if rc == 2i32 { return .InvalidFd }
+    .Timeout
+}
+
+pub fn poll_many(
+    fds: [i32],
+    evs: [i16],
+    mut revs: Vec<i16>,
+    timeout_ms: i32,
+) -> i32 needs { HtmSys } fails { SysError } {
+    let count: u64 = fds.len
+    if count == 0u64 {
+        if timeout_ms > 0i32 {
+            HtmSys.sleep_ms(timeout_ms.to_u32())
+        }
+        return 0i32
+    }
+    let rc: i32 = HtmSys.poll_many(fds, evs, mut revs, count, timeout_ms)
+    if rc < 0i32 { fail err_i32(rc) }
+    rc
+}
+
+pub fn is_addr_in_use(err: SysError) -> bool needs { HtmSys } {
+    HtmSys.is_addr_in_use(-err.errno_code) != 0i32
+}
+
+pub fn unix_bind(path: str) -> i32 needs { HtmSys } fails { SysError } {
+    let (pb, plen): (Vec<u8>, u64) = str_buf(path)
+    let fd: i32 = HtmSys.unix_bind(pb, plen)
+    if fd < 0i32 { fail err_i32(fd) }
+    fd
+}
+
+pub fn unix_accept(listen_fd: i32) -> Option<i32> needs { HtmSys } fails { SysError } {
+    let fd: i32 = HtmSys.unix_accept(listen_fd)
+    if fd >= 0i32 {
+        return .Some(fd)
+    }
+    if HtmSys.is_wouldblock(fd.to_i64()) != 0i32 {
+        return .None
+    }
+    fail err_i32(fd)
+}
+
+pub fn unix_connect(path: str) -> i32 needs { HtmSys } fails { SysError } {
+    let (pb, plen): (Vec<u8>, u64) = str_buf(path)
+    let fd: i32 = HtmSys.unix_connect(pb, plen)
+    if fd < 0i32 { fail err_i32(fd) }
+    fd
+}
+
+pub fn socketpair() -> (i32, i32) needs { HtmSys } fails { SysError } {
+    let a: Vec<i32> = [-1i32]
+    let b: Vec<i32> = [-1i32]
+    let rc: i32 = HtmSys.socketpair(mut a, mut b)
+    if rc < 0i32 { fail err_i32(rc) }
+    (a[0u64], b[0u64])
+}
+
+pub fn pipe() -> (i32, i32) needs { HtmSys } fails { SysError } {
+    let r: Vec<i32> = [-1i32]
+    let w: Vec<i32> = [-1i32]
+    let rc: i32 = HtmSys.pipe(mut r, mut w)
+    if rc < 0i32 { fail err_i32(rc) }
+    (r[0u64], w[0u64])
+}
+
+pub fn unlink(path: str) needs { HtmSys } {
+    let (pb, plen): (Vec<u8>, u64) = str_buf(path)
+    let _: i32 = HtmSys.unlink(pb, plen)
+}
+
+pub fn rmdir(path: str) needs { HtmSys } {
+    let (pb, plen): (Vec<u8>, u64) = str_buf(path)
+    let _: i32 = HtmSys.rmdir(pb, plen)
+}
+
+pub fn mkdir_mode(path: str, mode: u32) needs { HtmSys } fails { SysError } {
+    let (pb, plen): (Vec<u8>, u64) = str_buf(path)
+    let rc: i32 = HtmSys.mkdir_mode(pb, plen, mode)
+    if rc < 0i32 { fail err_i32(rc) }
+}
+
+pub fn chmod(path: str, mode: u32) needs { HtmSys } fails { SysError } {
+    let (pb, plen): (Vec<u8>, u64) = str_buf(path)
+    let rc: i32 = HtmSys.chmod(pb, plen, mode)
+    if rc < 0i32 { fail err_i32(rc) }
+}
+
+pub fn symlink(target: str, link_path: str) needs { HtmSys } fails { SysError } {
+    let (tb, tlen): (Vec<u8>, u64) = str_buf(target)
+    let (lb, llen): (Vec<u8>, u64) = str_buf(link_path)
+    let rc: i32 = HtmSys.symlink(tb, tlen, lb, llen)
+    if rc < 0i32 { fail err_i32(rc) }
+}
+
+pub fn touch_file(path: str, mode: u32) needs { HtmSys } fails { SysError } {
+    let (pb, plen): (Vec<u8>, u64) = str_buf(path)
+    let rc: i32 = HtmSys.touch_file(pb, plen, mode)
+    if rc < 0i32 { fail err_i32(rc) }
+}
+
+pub fn mkdtemp(prefix: str) -> str needs { HtmSys } fails { SysError } {
+    let (pb, plen): (Vec<u8>, u64) = str_buf(prefix)
+    let buf: Vec<u8> = Vec.filled<u8>(512u64, 0u8)
+    let out_len: Vec<u64> = [0u64]
+    let rc: i32 = HtmSys.mkdtemp(pb, plen, mut buf, 512u64, mut out_len)
+    if rc < 0i32 { fail err_i32(rc) }
+    buf.truncate(out_len[0u64])
+    try {
+        std.bytes.to_str(buf)?
+    } catch {
+        std.Malformed { .. } => fail SysError { errno_code: 22i32 },
+    }
+}
+
+pub fn spawn_pty(
+    shell: str,
+    cwd: str,
+    htm_version: str,
+    cols: u16,
+    rows: u16,
+) -> PtyHandle needs { HtmSys } fails { SysError } {
+    let (sb, slen): (Vec<u8>, u64) = str_buf(shell)
+    let (cb, clen): (Vec<u8>, u64) = str_buf(cwd)
+    let (vb, vlen): (Vec<u8>, u64) = str_buf(htm_version)
+    let master_fd: Vec<i32> = [-1i32]
+    let pid: Vec<i32> = [-1i32]
+    let rc: i32 = HtmSys.spawn_pty(
+        sb,
+        slen,
+        cb,
+        clen,
+        vb,
+        vlen,
+        cols,
+        rows,
+        mut master_fd,
+        mut pid,
+    )
+    if rc < 0i32 { fail err_i32(rc) }
+    PtyHandle { master_fd: master_fd[0u64], pid: pid[0u64] }
+}
+
+pub fn pty_resize(master_fd: i32, cols: u16, rows: u16) needs { HtmSys } fails { SysError } {
+    let rc: i32 = HtmSys.pty_resize(master_fd, cols, rows)
+    if rc < 0i32 { fail err_i32(rc) }
+}
+
+pub fn waitpid_exited(pid: i32) -> bool needs { HtmSys } {
+    let exited: Vec<i32> = [0i32]
+    let rc: i32 = HtmSys.waitpid_nohang(pid, mut exited)
+    if rc < 0i32 { return true }
+    exited[0u64] != 0i32
+}
+
+pub fn kill_pid(pid: i32, sig_kind: i32) needs { HtmSys } {
+    let _: i32 = HtmSys.kill(pid, sig_kind)
+}
+
+pub fn pty_fg_pgrp(master_fd: i32) -> Option<i32> needs { HtmSys } {
+    let p: i32 = HtmSys.pty_fg_pgrp(master_fd)
+    if p > 0i32 { .Some(p) } else { .None }
+}
+
+pub fn proc_cwd(pid: i32) -> Option<str> needs { HtmSys } {
+    let buf: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    let out_len: Vec<u64> = [0u64]
+    let rc: i32 = HtmSys.proc_cwd(pid, mut buf, 4096u64, mut out_len)
+    if rc < 0i32 || out_len[0u64] == 0u64 {
+        return .None
+    }
+    buf.truncate(out_len[0u64])
+    try {
+        .Some(std.bytes.to_str(buf)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+pub fn proc_comm(pid: i32) -> Option<str> needs { HtmSys } {
+    let buf: Vec<u8> = Vec.filled<u8>(256u64, 0u8)
+    let out_len: Vec<u64> = [0u64]
+    let rc: i32 = HtmSys.proc_comm(pid, mut buf, 256u64, mut out_len)
+    if rc < 0i32 || out_len[0u64] == 0u64 {
+        return .None
+    }
+    buf.truncate(out_len[0u64])
+    try {
+        .Some(std.bytes.to_str(buf)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}

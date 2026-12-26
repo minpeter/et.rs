@@ -1,0 +1,492 @@
+/// Nonblocking control-mode daemon (`et-htm/src/server.rs` parity).
+namespace et_htm.server
+
+pub const DIAGNOSTIC_TIMEOUT_MS: i64 = 10000i64
+pub const DIAGNOSTIC_WRITE_TIMEOUT_MS: i64 = 2000i64
+pub const CLOSE_DRAIN_MS: i64 = 250i64
+
+@derive(std.Eq, std.Show)
+pub enum ServerError {
+    Io { pub errno_code: i32 },
+    Protocol { pub message: str },
+    Timeout,
+    UnexpectedEof,
+}
+
+pub fn ServerError.message(e: ServerError) -> str {
+    match e {
+        .Io { errno_code } => "server I/O error (errno $errno_code)",
+        .Protocol { message } => message.clone(),
+        .Timeout => "diagnostic timed out",
+        .UnexpectedEof => "unexpected EOF",
+    }
+}
+
+pub fn diagnostic_path(path: str) -> str {
+    "$path.diagnostic"
+}
+
+/// Read a bounded pane/affinity snapshot from a running `htmd` without attaching
+/// or displacing an active UI client.
+pub fn dump_panes(path: str) -> str needs { et_htm.sys.HtmSys } fails { ServerError } {
+    let fd: i32 = try {
+        et_htm.transport.connect(diagnostic_path(path))?
+    } catch {
+        et_htm.sys.SysError { errno_code } => fail ServerError.Io { errno_code },
+    }
+    let deadline_ms: i64 = et_htm.sys.monotonic_ms() + DIAGNOSTIC_TIMEOUT_MS
+    let res: Option<str> = .None
+    let err_out: Option<ServerError> = try {
+        let header: Vec<u8> = read_diagnostic_exact(fd, 5u64, deadline_ms)?
+        let status: u8 = header[0u64]
+        let size: u64 = (header[1u64].to_u64() << 24u64)
+            | (header[2u64].to_u64() << 16u64)
+            | (header[3u64].to_u64() << 8u64)
+            | header[4u64].to_u64()
+        if size > et_htm.framing.MAX_QUEUE / 2u64 || status > 1u8 {
+            fail ServerError.Protocol { message: "invalid pane dump header" }
+        }
+        let body: Vec<u8> = read_diagnostic_exact(fd, size, deadline_ms)?
+        let text: str = try {
+            std.bytes.to_str(body)?
+        } catch {
+            std.Malformed { .. } => fail ServerError.Protocol { message: "pane dump is not UTF-8" },
+        }
+        if status == 1u8 {
+            fail ServerError.Protocol { message: text }
+        }
+        res = .Some(text)
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    et_htm.sys.close_fd(fd)
+    if err_out is .Some(err) {
+        fail err
+    }
+    match res {
+        .Some(t) => t,
+        .None => "",
+    }
+}
+
+priv fn read_diagnostic_exact(
+    fd: i32,
+    want: u64,
+    deadline_ms: i64,
+) -> Vec<u8> needs { et_htm.sys.HtmSys } fails { ServerError } {
+    let _: bool = try {
+        et_htm.sys.set_nonblock(fd, true)?
+    } catch {
+        et_htm.sys.SysError { errno_code } => fail ServerError.Io { errno_code },
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(want)
+    let chunk: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    while out.len() < want {
+        if et_htm.sys.monotonic_ms() >= deadline_ms {
+            fail ServerError.Timeout
+        }
+        let rem: u64 = want - out.len()
+        let take: u64 = if rem < 4096u64 { rem } else { 4096u64 }
+        let buf: Vec<u8> = if take == 4096u64 {
+            chunk.clone()
+        } else {
+            Vec.filled<u8>(take, 0u8)
+        }
+        let rd: et_htm.sys.ReadStatus = try {
+            et_htm.sys.read_nonblock(fd, mut buf)?
+        } catch {
+            et_htm.sys.SysError { errno_code } => fail ServerError.Io { errno_code },
+        }
+        match rd {
+            .Eof => fail ServerError.UnexpectedEof,
+            .Data { len } => {
+                if len == 0u64 { fail ServerError.UnexpectedEof }
+                out.push_bytes(buf[0u64..len])
+            },
+            .WouldBlock => {
+                et_htm.sys.sleep_ms(1u32)
+            },
+        }
+    }
+    out
+}
+
+priv struct DiagnosticReply {
+    priv fd: i32,
+    priv data: Vec<u8>,
+    priv offset: u64,
+    priv deadline_ms: i64,
+}
+
+pub struct HtmServer {
+    priv listener: et_htm.transport.HtmListener,
+    priv diagnostic: et_htm.transport.HtmListener,
+    priv diagnostic_reply: Option<DiagnosticReply>,
+    priv endpoint_fd: Option<i32>,
+    pub state: et_htm.state.MultiplexerState,
+    priv input: et_htm.framing.Lines,
+    priv pending: Vec<u8>,
+    priv pending_head: u64,
+    pub flags: et_htm.control.ClientFlags,
+    priv sequence: u64,
+    pub running: bool,
+}
+
+pub fn HtmServer.bind(path: str) -> HtmServer needs { et_htm.sys.HtmSys } fails { ServerError } {
+    let listener: et_htm.transport.HtmListener = try {
+        et_htm.transport.HtmListener.bind(path)?
+    } catch {
+        et_htm.sys.SysError { errno_code } => fail ServerError.Io { errno_code },
+    }
+    let diagnostic: et_htm.transport.HtmListener = try {
+        et_htm.transport.HtmListener.bind(diagnostic_path(path))?
+    } catch {
+        et_htm.sys.SysError { errno_code } => {
+            listener.close()
+            fail ServerError.Io { errno_code }
+        },
+    }
+    let state: et_htm.state.MultiplexerState = try {
+        et_htm.state.MultiplexerState.new()?
+    } catch {
+        e => {
+            diagnostic.close()
+            listener.close()
+            fail ServerError.Protocol { message: e.message }
+        },
+    }
+    HtmServer {
+        listener: move listener,
+        diagnostic: move diagnostic,
+        diagnostic_reply: .None,
+        endpoint_fd: .None,
+        state: move state,
+        input: et_htm.framing.Lines.new(),
+        pending: Vec.new<u8>(),
+        pending_head: 0u64,
+        flags: et_htm.control.ClientFlags.default(),
+        sequence: 0u64,
+        running: true,
+    }
+}
+
+priv fn HtmServer.pending_len(this: HtmServer) -> u64 {
+    this.pending.len() - this.pending_head
+}
+
+priv fn HtmServer.queue(mut this: HtmServer, bytes: [u8]) needs { et_htm.sys.HtmSys } {
+    if this.endpoint_fd is .None || bytes.len == 0u64 {
+        return ()
+    }
+    if this.pending_len() + bytes.len > et_htm.framing.MAX_QUEUE {
+        // Disconnect a stalled UI without corrupting control framing; shells survive.
+        this.close_endpoint()
+        return ()
+    }
+    if this.pending_head > 0u64 && this.pending_head == this.pending.len() {
+        this.pending.clear()
+        this.pending_head = 0u64
+    }
+    this.pending.push_bytes(bytes)
+}
+
+priv fn HtmServer.flush(mut this: HtmServer) -> bool needs { et_htm.sys.HtmSys } {
+    let .Some(fd) = this.endpoint_fd else { return true }
+    while this.pending_head < this.pending.len() {
+        let status: et_htm.sys.WriteStatus = try {
+            et_htm.sys.write_nonblock(fd, this.pending[this.pending_head..this.pending.len()])?
+        } catch {
+            et_htm.sys.SysError { .. } => return false,
+        }
+        match status {
+            .Wrote { len } => {
+                if len == 0u64 { return false }
+                this.pending_head += len
+                if this.pending_head >= this.pending.len() {
+                    this.pending.clear()
+                    this.pending_head = 0u64
+                } else if this.pending_head >= 8192u64 && this.pending_head * 2u64 >= this.pending.len() {
+                    let rem: Vec<u8> = Vec.with_capacity<u8>(this.pending.len() - this.pending_head)
+                    for i: u64 in this.pending_head..this.pending.len() {
+                        rem.push(this.pending[i])
+                    }
+                    this.pending = move rem
+                    this.pending_head = 0u64
+                }
+            },
+            .WouldBlock => return true,
+            .BrokenPipe => return false,
+        }
+    }
+    true
+}
+
+priv fn HtmServer.close_diagnostic_reply(mut this: HtmServer) needs { et_htm.sys.HtmSys } {
+    if this.diagnostic_reply is .Some(rep) {
+        et_htm.sys.close_fd(rep.fd)
+        this.diagnostic_reply = .None
+    }
+}
+
+priv fn HtmServer.poll_diagnostic(mut this: HtmServer) needs { et_htm.sys.HtmSys } {
+    if this.diagnostic_reply is .None {
+        let accepted: Option<i32> = try {
+            this.diagnostic.accept()?
+        } catch {
+            et_htm.sys.SysError { .. } => .None,
+        }
+        if accepted is .Some(fd) {
+            let _: bool = try {
+                let _: bool = et_htm.sys.set_nonblock(fd, true)?
+                true
+            } catch {
+                et_htm.sys.SysError { .. } => false,
+            }
+            let status: u8 = 0u8
+            let body: str = try {
+                this.state.dump_panes()?
+            } catch {
+                e => {
+                    status = 1u8
+                    e.message
+                },
+            }
+            let body_bytes: Vec<u8> = std.bytes.of_str(body)
+            let blen: u64 = body_bytes.len()
+            let frame: Vec<u8> = Vec.with_capacity<u8>(5u64 + blen)
+            frame.push(status)
+            frame.push(((blen >> 24u64) & 255u64).to_u8())
+            frame.push(((blen >> 16u64) & 255u64).to_u8())
+            frame.push(((blen >> 8u64) & 255u64).to_u8())
+            frame.push((blen & 255u64).to_u8())
+            frame.push_bytes(body_bytes)
+            this.diagnostic_reply = .Some(DiagnosticReply {
+                fd,
+                data: move frame,
+                offset: 0u64,
+                deadline_ms: et_htm.sys.monotonic_ms() + DIAGNOSTIC_WRITE_TIMEOUT_MS,
+            })
+        } else {
+            return ()
+        }
+    }
+    let .Some(rep) = this.diagnostic_reply else { return () }
+    let fd: i32 = rep.fd
+    let offset: u64 = rep.offset
+    let total: u64 = rep.data.len()
+    let deadline_ms: i64 = rep.deadline_ms
+    let failed: bool = false
+    while offset < total && et_htm.sys.monotonic_ms() < deadline_ms {
+        let st: et_htm.sys.WriteStatus = try {
+            et_htm.sys.write_nonblock(fd, rep.data[offset..total])?
+        } catch {
+            et_htm.sys.SysError { .. } => {
+                failed = true
+                break
+            },
+        }
+        match st {
+            .Wrote { len } => {
+                if len == 0u64 {
+                    failed = true
+                    break
+                }
+                offset += len
+            },
+            .WouldBlock => break,
+            .BrokenPipe => {
+                failed = true
+                break
+            },
+        }
+    }
+    if failed || offset >= total || et_htm.sys.monotonic_ms() >= deadline_ms {
+        this.close_diagnostic_reply()
+    } else {
+        let kept_data: Vec<u8> = rep.data.clone()
+        this.diagnostic_reply = .Some(DiagnosticReply {
+            fd,
+            data: move kept_data,
+            offset,
+            deadline_ms,
+        })
+    }
+}
+
+priv fn HtmServer.read_commands(mut this: HtmServer) -> bool needs { et_htm.sys.HtmSys } {
+    let .Some(fd) = this.endpoint_fd else { return true }
+    let buffer: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    let rd: et_htm.sys.ReadStatus = try {
+        et_htm.sys.read_nonblock(fd, mut buffer)?
+    } catch {
+        et_htm.sys.SysError { .. } => return false,
+    }
+    let count: u64 = match rd {
+        .Eof => {
+            this.close_endpoint()
+            return true
+        },
+        .WouldBlock => return true,
+        .Data { len } => len,
+    }
+    let lines: Vec<str> = try {
+        this.input.feed(buffer[0u64..count])?
+    } catch {
+        et_htm.framing.FramingError.InvalidUtf8 => return false,
+        et_htm.framing.FramingError.CommandTooLong => return false,
+    }
+
+    for li: u64 in 0u64..lines.len() {
+        let line: str = lines[li].clone()
+        let commands: Vec<Vec<str>> = et_htm.framing.parse(line)
+        if commands.len() == 0u64 {
+            this.close_endpoint()
+            break
+        }
+        for ci: u64 in 0u64..commands.len() {
+            let words: Vec<str> = commands[ci].clone()
+            let cmd_name: str = if words.len() > 0u64 { words[0u64].clone() } else { "" }
+            if cmd_name == "" || cmd_name == "detach-client" || cmd_name == "detach" || cmd_name == "exit" {
+                this.close_endpoint()
+                return true
+            }
+            if cmd_name == "kill-server" {
+                this.running = false
+                return true
+            }
+            this.sequence += 1u64
+            let seq: u64 = this.sequence
+            let exec_ok: Option<Vec<u8>> = .None
+            let exec_err: Option<str> = .None
+            let _: bool = try {
+                let body: Vec<u8> = et_htm.control.execute(mut this.state, mut this.flags, words)?
+                if body.len() > et_htm.framing.MAX_QUEUE / 2u64 {
+                    exec_err = .Some("reply exceeds control size limit")
+                } else {
+                    exec_ok = .Some(move body)
+                }
+                true
+            } catch {
+                e => {
+                    exec_err = .Some(e.message)
+                    false
+                },
+            }
+            let failed: bool = exec_err is .Some(_)
+            let reply_bytes: Vec<u8> = match exec_ok {
+                .Some(b) => et_htm.framing.reply_ok(seq, 1u8, b),
+                .None => et_htm.framing.reply_err(
+                    seq,
+                    1u8,
+                    match exec_err { .Some(m) => m, .None => "error" },
+                ),
+            }
+            this.queue(reply_bytes)
+            if this.state.notifications.len() > 0u64 {
+                let notifs: Vec<u8> = std.mem.take(mut this.state.notifications)
+                this.queue(notifs)
+            }
+            if failed || this.state.panes.len() == 0u64 || this.endpoint_fd is .None {
+                break
+            }
+        }
+        if this.state.panes.len() == 0u64 || this.endpoint_fd is .None {
+            break
+        }
+    }
+    true
+}
+
+pub fn HtmServer.close_endpoint(mut this: HtmServer) needs { et_htm.sys.HtmSys } {
+    if this.endpoint_fd is .Some(fd) {
+        this.state.detach()
+        if this.pending_len() + 6u64 <= et_htm.framing.MAX_QUEUE {
+            this.pending.push_bytes(std.bytes.of_str("%exit\n"))
+        }
+        let deadline_ms: i64 = et_htm.sys.monotonic_ms() + CLOSE_DRAIN_MS
+        while this.pending_head < this.pending.len() && et_htm.sys.monotonic_ms() < deadline_ms {
+            if !this.flush() {
+                break
+            }
+            if this.pending_head < this.pending.len() {
+                et_htm.sys.sleep_ms(1u32)
+            }
+        }
+        et_htm.sys.shutdown_write(fd)
+        et_htm.sys.close_fd(fd)
+        this.endpoint_fd = .None
+    }
+    this.pending.clear()
+    this.pending_head = 0u64
+}
+
+/// Run one nonblocking iteration of the daemon loop (useful for tests & embedding).
+pub fn HtmServer.step(mut this: HtmServer) needs { et_htm.sys.HtmSys } {
+    this.poll_diagnostic()
+
+    let accepted: Option<i32> = try {
+        this.listener.accept()?
+    } catch {
+        et_htm.sys.SysError { .. } => .None,
+    }
+    if accepted is .Some(fd) {
+        this.close_endpoint()
+        let _: bool = try {
+            let _: bool = et_htm.sys.set_nonblock(fd, true)?
+            true
+        } catch {
+            et_htm.sys.SysError { .. } => false,
+        }
+        this.endpoint_fd = .Some(fd)
+        this.input = et_htm.framing.Lines.new()
+        this.sequence += 1u64
+        this.queue(et_htm.framing.reply_ok(this.sequence, 0u8, Vec.new<u8>()))
+        this.state.attach_notifications()
+    }
+
+    if !this.read_commands() {
+        this.close_endpoint()
+    }
+
+    let poll_cfg: et_htm.state.PollConfig = et_htm.state.PollConfig {
+        suppress_output: (this.endpoint_fd is .None) || this.flags.no_output,
+        extended_output: this.flags.pause is .Some(_),
+        pause_on_output: this.flags.pause == .Some(0u32),
+    }
+    let output: Vec<u8> = this.state.poll(poll_cfg)
+    this.queue(output)
+    if this.state.notifications.len() > 0u64 {
+        let notifs: Vec<u8> = std.mem.take(mut this.state.notifications)
+        this.queue(notifs)
+    }
+
+    if !this.flush() {
+        this.close_endpoint()
+    }
+    if this.state.panes.len() == 0u64 {
+        this.running = false
+    }
+}
+
+/// Retire listeners, stop all panes, and close active endpoints.
+pub fn HtmServer.shutdown(mut this: HtmServer) needs { et_htm.sys.HtmSys } {
+    this.running = false
+    this.state.stop_all()
+    // Retire before EOF: `htm -x` treats EOF as the shutdown acknowledgement.
+    this.listener.close()
+    this.diagnostic.close()
+    this.close_diagnostic_reply()
+    this.close_endpoint()
+}
+
+/// Run the blocking daemon loop until `kill-server` or all panes exit.
+pub fn HtmServer.run(mut this: HtmServer) needs { et_htm.sys.HtmSys } {
+    while this.running {
+        this.step()
+        if this.running {
+            et_htm.sys.sleep_ms(5u32)
+        }
+    }
+    this.shutdown()
+}

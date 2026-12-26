@@ -1,0 +1,1069 @@
+/// Full OpenSSH `ssh -G` / `~/.ssh/config` parser, sentinel newline-injection guard,
+/// `--ssh-config` file validator, `-o` session option overlay, and `SendEnv`/`SetEnv`
+/// environment selector (parity with `et.rs/crates/et-bin/src/ssh_config.rs`).
+namespace et_bin.ssh_config
+
+priv const SSH_CONFIG_TIMEOUT_NS: u64 = 5_000_000_000u64
+pub const MAX_ENVIRONMENT: u64 = 128u64
+pub const MAX_ENV_VALUE: u64 = 4096u64
+
+@derive(Copy, std.Eq)
+priv enum GatewayPorts {
+    No,
+    Yes,
+    ClientSpecified,
+}
+
+@derive(std.Eq)
+pub struct ResolvedSshConfig {
+    pub hostname: str,
+    pub user: Option<str>,
+    pub port: u16,
+    pub exit_on_forward_failure: bool,
+    pub local_forwards: Vec<et_cli.tunnel.PortForwardSourceRequest>,
+    pub remote_forwards: Vec<et_cli.tunnel.PortForwardSourceRequest>,
+    pub dynamic_forwards: Vec<et_cli.tunnel.SocketEndpoint>,
+    pub set_env: Vec<(str, str)>,
+    pub send_env: Vec<str>,
+    pub proxy_jump: Option<str>,
+    pub forward_agent: bool,
+    pub identity_agent: Option<str>,
+    pub forward_x11: bool,
+    pub forward_x11_trusted: bool,
+    pub remote_command: Option<str>,
+    pub clear_all_forwardings: bool,
+    pub batch_mode: bool,
+    pub server_alive_interval: u32,
+    pub control_master: Option<et_cli.client.ControlMasterMode>,
+    pub control_path: Option<str>,
+    pub control_persist: Option<et_cli.client.ControlPersist>,
+    pub raw_control_path: Option<str>,
+    pub saw_control_directive: bool,
+    pub dump: str,
+}
+
+pub fn ResolvedSshConfig.empty(fallback_host: str) -> ResolvedSshConfig {
+    ResolvedSshConfig {
+        hostname: fallback_host.clone(),
+        user: .None,
+        port: 22u16,
+        exit_on_forward_failure: false,
+        local_forwards: Vec.new<et_cli.tunnel.PortForwardSourceRequest>(),
+        remote_forwards: Vec.new<et_cli.tunnel.PortForwardSourceRequest>(),
+        dynamic_forwards: Vec.new<et_cli.tunnel.SocketEndpoint>(),
+        set_env: Vec.new<(str, str)>(),
+        send_env: Vec.new<str>(),
+        proxy_jump: .None,
+        forward_agent: false,
+        identity_agent: .None,
+        forward_x11: false,
+        forward_x11_trusted: false,
+        remote_command: .None,
+        clear_all_forwardings: false,
+        batch_mode: false,
+        server_alive_interval: 0u32,
+        control_master: .None,
+        control_path: .None,
+        control_persist: .None,
+        raw_control_path: .None,
+        saw_control_directive: false,
+        dump: "hostname $fallback_host\nport 22\n",
+    }
+}
+
+/// Portable `[A-Za-z_][A-Za-z0-9_]*` environment variable name check.
+pub fn portable_environment_name(name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    let first: u8 = name.byte(0u64)
+    let first_ok: bool = (first >= 65u8 && first <= 90u8)
+        || (first >= 97u8 && first <= 122u8)
+        || first == 95u8
+    if !first_ok {
+        return false
+    }
+    for i: u64 in 1u64..name.len() {
+        let b: u8 = name.byte(i)
+        let ok: bool = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 95u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Glob matcher (`*` and `?`) for OpenSSH `SendEnv` patterns.
+pub fn environment_pattern_matches(pattern: str, name: str) -> bool {
+    let plen: u64 = pattern.len()
+    let nlen: u64 = name.len()
+    let p: u64 = 0u64
+    let n: u64 = 0u64
+    let star: Option<u64> = .None
+    let retry: u64 = 0u64
+    while n < nlen {
+        if p < plen && (pattern.byte(p) == 63u8 || pattern.byte(p) == name.byte(n)) {
+            p += 1u64
+            n += 1u64
+        } else if p < plen && pattern.byte(p) == 42u8 {
+            star = .Some(p)
+            p += 1u64
+            retry = n
+        } else if star is .Some(idx) {
+            p = idx + 1u64
+            retry += 1u64
+            n = retry
+        } else {
+            return false
+        }
+    }
+    while p < plen && pattern.byte(p) == 42u8 {
+        p += 1u64
+    }
+    p == plen
+}
+
+/// Validate `--ssh-config <path>` (fail closed on relative, unsafe chars, symlink, non-regular).
+pub fn validate_ssh_config_file(path: str) needs { et_bin.sys.EtBinSys } fails { et_bin.sys.MsgError } {
+    if !path.starts_with("/") {
+        fail et_bin.sys.msg_err("invalid --ssh-config: must be an absolute path or 'none'")
+    }
+    for i: u64 in 0u64..path.len() {
+        let b: u8 = path.byte(i)
+        let ok: bool = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 47u8
+            || b == 46u8
+            || b == 95u8
+            || b == 45u8
+        if !ok {
+            fail et_bin.sys.msg_err("invalid --ssh-config: must contain only ASCII letters, digits, '/', '.', '_', and '-'")
+        }
+    }
+    let st: et_bin.sys.LstatInfo = match try et_bin.sys.lstat_info(path) {
+        .Ok(info) => info,
+        .Err(_) => fail et_bin.sys.msg_err("invalid --ssh-config: must name a readable, non-symlink regular file"),
+    }
+    if st.file_type != et_bin.sys.STAT_FILE {
+        fail et_bin.sys.msg_err("invalid --ssh-config: must name a readable, non-symlink regular file")
+    }
+    if et_bin.sys.read_regular_nonblock(path, 16u64).is_none() {
+        fail et_bin.sys.msg_err("invalid --ssh-config: must name a readable, non-symlink regular file")
+    }
+}
+
+priv fn split_whitespace_words(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && std.text.is_ascii_space(s.byte(i)) {
+            i += 1u64
+        }
+        let start: u64 = i
+        while i < n && !std.text.is_ascii_space(s.byte(i)) {
+            i += 1u64
+        }
+        if i > start {
+            out.push(s[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn split_quoted_words(value: str) -> Vec<str> fails { et_bin.sys.MsgError } {
+    let out: Vec<str> = Vec.new<str>()
+    let cur: Vec<u8> = Vec.new<u8>()
+    let quote: u8 = 0u8
+    let escaped: bool = false
+    for i: u64 in 0u64..value.len() {
+        let b: u8 = value.byte(i)
+        if escaped {
+            cur.push(b)
+            escaped = false
+        } else if b == 92u8 {
+            escaped = true
+        } else if quote != 0u8 && b == quote {
+            quote = 0u8
+        } else if quote == 0u8 && (b == 39u8 || b == 34u8) {
+            quote = b
+        } else if quote == 0u8 && std.text.is_ascii_space(b) {
+            if cur.len() > 0u64 {
+                out.push(et_bin.sys.bytes_to_str_lossy(cur))
+                cur.clear()
+            }
+        } else {
+            cur.push(b)
+        }
+    }
+    if escaped || quote != 0u8 {
+        fail et_bin.sys.msg_err("malformed SSH config: setenv")
+    }
+    if cur.len() > 0u64 {
+        out.push(et_bin.sys.bytes_to_str_lossy(cur))
+    }
+    out
+}
+
+priv fn contains_ctrl_nl(s: str) -> bool {
+    for i: u64 in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b == 0u8 || b == 10u8 || b == 13u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_yes_no(directive: str, val: str) -> bool fails { et_bin.sys.MsgError } {
+    let lower: str = std.text.ascii_lower_str(val)
+    if lower == "yes" {
+        return true
+    }
+    if lower == "no" {
+        return false
+    }
+    fail et_bin.sys.msg_err("malformed SSH config: $directive")
+}
+
+priv fn parse_port_nonzero(val: str) -> Option<i32> {
+    let .Some(p) = et_cli.parse_u16_exact(val) else { return .None }
+    if p == 0u16 {
+        return .None
+    }
+    .Some(p.to_i32())
+}
+
+priv fn parse_unix_endpoint(val: str) -> Option<et_cli.tunnel.SocketEndpoint> {
+    if !val.starts_with("/") || val == "/" || val.len() > 107u64 {
+        return .None
+    }
+    for i: u64 in 0u64..val.len() {
+        if val.byte(i) == 0u8 {
+            return .None
+        }
+    }
+    .Some(et_cli.tunnel.SocketEndpoint { name: .Some(val.clone()), port: .None })
+}
+
+priv fn parse_tcp_endpoint(val: str, allow_empty_host: bool) -> Option<et_cli.tunnel.SocketEndpoint> {
+    if val.starts_with("[") {
+        let .Some(close) = et_cli.find_byte(val, 93u8) else { return .None }
+        if close + 2u64 > val.len() || val.byte(close + 1u64) != 58u8 {
+            return .None
+        }
+        let host: str = val[1u64..close].clone()
+        let port_str: str = val[close + 2u64..val.len()].clone()
+        if (!allow_empty_host && host.is_empty()) || et_cli.find_byte(port_str, 58u8).is_some() {
+            return .None
+        }
+        let .Some(p) = parse_port_nonzero(port_str) else { return .None }
+        return .Some(et_cli.tunnel.SocketEndpoint { name: .Some(host), port: .Some(p) })
+    }
+    let .Some(colon) = et_cli.rfind_byte(val, 58u8) else { return .None }
+    let host: str = val[0u64..colon].clone()
+    let port_str: str = val[colon + 1u64..val.len()].clone()
+    if host.is_empty() || et_cli.find_byte(host, 58u8).is_some() {
+        return .None
+    }
+    let .Some(p) = parse_port_nonzero(port_str) else { return .None }
+    .Some(et_cli.tunnel.SocketEndpoint { name: .Some(host), port: .Some(p) })
+}
+
+priv fn normalize_tcp_source(
+    ep: et_cli.tunnel.SocketEndpoint,
+    gp: GatewayPorts,
+    is_local: bool,
+) -> et_cli.tunnel.SocketEndpoint {
+    let norm: str = match ep.name {
+        .None => if !is_local {
+            "localhost"
+        } else if gp == .Yes {
+            ""
+        } else {
+            "localhost"
+        },
+        .Some(req) => if req.is_empty() || req == "*" || req == "[*]" {
+            ""
+        } else {
+            req.clone()
+        },
+    }
+    et_cli.tunnel.SocketEndpoint { name: .Some(norm), port: ep.port }
+}
+
+priv fn parse_source_endpoint(
+    val: str,
+    gp: GatewayPorts,
+    is_local: bool,
+) -> Option<et_cli.tunnel.SocketEndpoint> {
+    if parse_unix_endpoint(val) is .Some(u) {
+        return .Some(u)
+    }
+    if parse_port_nonzero(val) is .Some(p) {
+        return .Some(normalize_tcp_source(
+            et_cli.tunnel.SocketEndpoint { name: .None, port: .Some(p) },
+            gp,
+            is_local,
+        ))
+    }
+    if parse_tcp_endpoint(val, true) is .Some(t) {
+        return .Some(normalize_tcp_source(t, gp, is_local))
+    }
+    .None
+}
+
+priv fn parse_destination_endpoint(val: str) -> Option<et_cli.tunnel.SocketEndpoint> {
+    if parse_unix_endpoint(val) is .Some(u) {
+        return .Some(u)
+    }
+    parse_tcp_endpoint(val, false)
+}
+
+priv fn parse_forward_row(
+    fields: [str],
+    gp: GatewayPorts,
+    stream_local_ok: bool,
+    is_local: bool,
+    directive: str,
+) -> Option<et_cli.tunnel.PortForwardSourceRequest> fails { et_bin.sys.MsgError } {
+    if fields.len != 2u64 {
+        for i: u64 in 0u64..fields.len {
+            if et_cli.find_byte(fields[i], 47u8).is_some() {
+                return .None
+            }
+        }
+        fail et_bin.sys.msg_err("malformed SSH $directive: expected exactly two fields")
+    }
+    let src_s: str = fields[0u64].clone()
+    let dst_s: str = fields[1u64].clone()
+    if (!src_s.starts_with("/") && et_cli.find_byte(src_s, 47u8).is_some())
+        || (!dst_s.starts_with("/") && et_cli.find_byte(dst_s, 47u8).is_some())
+    {
+        return .None
+    }
+    if src_s.starts_with("/") && !stream_local_ok {
+        return .None
+    }
+    let .Some(src) = parse_source_endpoint(src_s, gp, is_local) else {
+        fail et_bin.sys.msg_err("malformed SSH $directive: invalid source endpoint")
+    }
+    let .Some(dst) = parse_destination_endpoint(dst_s) else {
+        fail et_bin.sys.msg_err("malformed SSH $directive: invalid destination endpoint")
+    }
+    .Some(et_cli.tunnel.PortForwardSourceRequest {
+        source: .Some(src),
+        destination: .Some(dst),
+        environmentvariable: .None,
+    })
+}
+
+priv fn format_endpoint(ep: et_cli.tunnel.SocketEndpoint) -> str {
+    match (ep.name, ep.port) {
+        (.Some(n), .Some(p)) => if et_cli.find_byte(n, 58u8).is_some() {
+            "[$n]:$p"
+        } else {
+            "$n:$p"
+        },
+        (.None, .Some(p)) => "localhost:$p",
+        (.Some(n), .None) => n.clone(),
+        (.None, .None) => "",
+    }
+}
+
+priv fn split_key_value_line(line: str) -> (str, str) {
+    let trimmed: str = et_cli.trim_ascii_start(line)
+    let n: u64 = trimmed.len()
+    let i: u64 = 0u64
+    while i < n && !std.text.is_ascii_space(trimmed.byte(i)) {
+        i += 1u64
+    }
+    let key: str = trimmed[0u64..i].clone()
+    let j: u64 = i
+    while j < n && std.text.is_ascii_space(trimmed.byte(j)) {
+        j += 1u64
+    }
+    let val: str = trimmed[j..n].clone()
+    // Strip trailing \r if CRLF.
+    let vend: u64 = val.len()
+    while vend > 0u64 && val.byte(vend - 1u64) == 13u8 {
+        vend -= 1u64
+    }
+    (key, val[0u64..vend].clone())
+}
+
+priv fn has_line_prefix(text: str, prefix: str) -> bool {
+    let lines: Vec<str> = text.lines()
+    for i: u64 in 0u64..lines.len() {
+        if lines[i].starts_with(prefix) {
+            return true
+        }
+    }
+    false
+}
+
+/// Verify `SetEnv` output block against newline-injection via a sentinel override run.
+priv fn verify_setenv_block(original: str, baseline: str) fails { et_bin.sys.MsgError } {
+    let sentinel1: str = "setenv ET_RS_CONFIG_SENTINEL=1\n"
+    let sentinel2: str = "setenv ET_RS_CONFIG_SENTINEL=1\r\n"
+    let block_start: Option<u64> = .None
+    let block_end: u64 = 0u64
+    let off: u64 = 0u64
+    let blen: u64 = baseline.len()
+    while off < blen {
+        let nl: u64 = off
+        while nl < blen && baseline.byte(nl) != 10u8 {
+            nl += 1u64
+        }
+        let end: u64 = if nl < blen { nl + 1u64 } else { blen }
+        let line: str = baseline[off..end].clone()
+        if line.starts_with("setenv ") {
+            if block_start.is_some() || (line != sentinel1 && line != sentinel2) {
+                fail et_bin.sys.msg_err("ambiguous or changed SetEnv output")
+            }
+            block_start = .Some(off)
+            block_end = end
+        }
+        off = end
+    }
+    let .Some(bstart) = block_start else {
+        fail et_bin.sys.msg_err("ambiguous or changed SetEnv output")
+    }
+    let before: str = baseline[0u64..bstart].clone()
+    let after: str = baseline[block_end..blen].clone()
+    if !original.starts_with(before) || !original.ends_with(after) || original.len() < before.len() + after.len() {
+        fail et_bin.sys.msg_err("ambiguous or changed SetEnv output")
+    }
+    let middle: str = original[before.len()..original.len() - after.len()].clone()
+    if !middle.ends_with("\n") {
+        fail et_bin.sys.msg_err("ambiguous or changed SetEnv output")
+    }
+    let mlines: Vec<str> = middle.lines()
+    for i: u64 in 0u64..mlines.len() {
+        let ml: str = mlines[i].clone()
+        if !ml.starts_with("setenv ") || et_cli.find_byte(ml, 13u8).is_some() {
+            fail et_bin.sys.msg_err("ambiguous or changed SetEnv output")
+        }
+    }
+}
+
+/// Verify `RemoteCommand` output line against embedded newline injection via sentinel run.
+priv fn verify_remotecommand_block(original: str, baseline: str) fails { et_bin.sys.MsgError } {
+    let needle: str = "remotecommand ET_RS_CONFIG_SENTINEL"
+    let nlen: u64 = needle.len()
+    let blen: u64 = baseline.len()
+    let pos_opt: Option<u64> = .None
+    if blen >= nlen {
+        let limit: u64 = blen - nlen
+        let i: u64 = 0u64
+        while i <= limit {
+            if baseline[i..i + nlen] == needle {
+                pos_opt = .Some(i)
+                break
+            }
+            i += 1u64
+        }
+    }
+    let .Some(pos) = pos_opt else {
+        fail et_bin.sys.msg_err("ambiguous RemoteCommand output")
+    }
+    let before: str = baseline[0u64..pos].clone()
+    let rest: str = baseline[pos + nlen..blen].clone()
+    let nl_str: str = ""
+    let after: str = ""
+    if rest.starts_with("\r\n") {
+        nl_str = "\r\n"
+        after = rest[2u64..rest.len()].clone()
+    } else if rest.starts_with("\n") {
+        nl_str = "\n"
+        after = rest[1u64..rest.len()].clone()
+    } else {
+        fail et_bin.sys.msg_err("ambiguous RemoteCommand output")
+    }
+    if !original.starts_with(before) || !original.ends_with(after) || original.len() < before.len() + after.len() {
+        fail et_bin.sys.msg_err("ambiguous RemoteCommand output")
+    }
+    let mid: str = original[before.len()..original.len() - after.len()].clone()
+    if !mid.starts_with("remotecommand ") || !mid.ends_with(nl_str) {
+        fail et_bin.sys.msg_err("ambiguous RemoteCommand output")
+    }
+    let cmd: str = mid[14u64..mid.len() - nl_str.len()].clone()
+    if contains_ctrl_nl(cmd) {
+        fail et_bin.sys.msg_err("ambiguous RemoteCommand output")
+    }
+}
+
+/// Parse raw `ssh -G` text output into `ResolvedSshConfig`.
+pub fn parse_ssh_config_text(
+    text: str,
+    parse_session_rows: bool,
+) -> ResolvedSshConfig fails { et_bin.sys.MsgError } {
+    let lines: Vec<str> = text.lines()
+    let gp: GatewayPorts = .No
+    let stream_local_ok: bool = true
+    let exit_on_fwd_fail: bool = false
+
+    // Pass 1: policies (gatewayports, streamlocalbind*, exitonforwardfailure) and
+    // duplicate dynamicforward entries synthesized by OpenSSH for Unix LocalForwards.
+    let dyn_candidates: Vec<str> = Vec.new<str>()
+    let unix_local_srcs: Vec<str> = Vec.new<str>()
+    for i: u64 in 0u64..lines.len() {
+        let (key, val): (str, str) = split_key_value_line(lines[i])
+        let kl: str = std.text.ascii_lower_str(key)
+        if kl == "gatewayports" {
+            let vl: str = std.text.ascii_lower_str(et_cli.trim_ascii(val))
+            if vl == "yes" {
+                gp = .Yes
+            } else if vl == "clientspecified" {
+                gp = .ClientSpecified
+            } else if vl == "no" {
+                gp = .No
+            } else {
+                fail et_bin.sys.msg_err("malformed SSH config: gatewayports")
+            }
+        } else if kl == "streamlocalbindunlink" {
+            if !std.text.eq_ignore_ascii_case(et_cli.trim_ascii(val), "no") {
+                stream_local_ok = false
+            }
+        } else if kl == "streamlocalbindmask" {
+            let v: str = et_cli.trim_ascii(val)
+            if v != "0177" && v != "177" {
+                stream_local_ok = false
+            }
+        } else if kl == "exitonforwardfailure" {
+            exit_on_fwd_fail = parse_yes_no("exitonforwardfailure", et_cli.trim_ascii(val))?
+        } else if kl == "dynamicforward" {
+            let w: Vec<str> = split_whitespace_words(val)
+            if w.len() > 0u64 {
+                dyn_candidates.push(w[0u64].clone())
+            }
+        } else if kl == "localforward" {
+            let w: Vec<str> = split_whitespace_words(val)
+            if w.len() >= 2u64 && w[1u64].starts_with("/") {
+                unix_local_srcs.push(w[0u64].clone())
+            }
+        }
+    }
+    // Remove OpenSSH synthetic dynamicforward duplicates matching Unix-dest localforwards.
+    let kept_dyn: Vec<str> = Vec.new<str>()
+    let used_unix: Vec<bool> = Vec.filled<bool>(unix_local_srcs.len(), false)
+    for i: u64 in 0u64..dyn_candidates.len() {
+        let cand: str = dyn_candidates[i].clone()
+        let skipped: bool = for j: u64 in 0u64..unix_local_srcs.len() {
+            if !used_unix[j] && unix_local_srcs[j] == cand {
+                used_unix[j] = true
+                break true
+            }
+        } else {
+            false
+        }
+        if !skipped {
+            kept_dyn.push(cand)
+        }
+    }
+
+    // Pass 2: parse all fields.
+    let hostname_opt: Option<str> = .None
+    let user_opt: Option<str> = .None
+    let port_val: u16 = 22u16
+    let local_fwds: Vec<et_cli.tunnel.PortForwardSourceRequest> = Vec.new<et_cli.tunnel.PortForwardSourceRequest>()
+    let remote_fwds: Vec<et_cli.tunnel.PortForwardSourceRequest> = Vec.new<et_cli.tunnel.PortForwardSourceRequest>()
+    let dyn_fwds: Vec<et_cli.tunnel.SocketEndpoint> = Vec.new<et_cli.tunnel.SocketEndpoint>()
+    let set_env: Vec<(str, str)> = Vec.new<(str, str)>()
+    let seen_env: Vec<str> = Vec.new<str>()
+    let send_env: Vec<str> = Vec.new<str>()
+    let proxy_jump: Option<str> = .None
+    let forward_agent: bool = false
+    let identity_agent: Option<str> = .None
+    let forward_x11: bool = false
+    let forward_x11_trusted: bool = false
+    let remote_command: Option<str> = .None
+    let clear_all_fwds: bool = false
+    let batch_mode: bool = false
+    let server_alive_interval: u32 = 0u32
+    let control_master: Option<et_cli.client.ControlMasterMode> = .None
+    let control_path: Option<str> = .None
+    let control_persist: Option<et_cli.client.ControlPersist> = .None
+    let raw_control_path: Option<str> = .None
+    let saw_control_dir: bool = false
+
+    for i: u64 in 0u64..lines.len() {
+        let (key, val): (str, str) = split_key_value_line(lines[i])
+        if key.is_empty() {
+            continue
+        }
+        let kl: str = std.text.ascii_lower_str(key)
+        let tv: str = et_cli.trim_ascii(val)
+
+        if kl == "hostname" {
+            let w: Vec<str> = split_whitespace_words(val)
+            if w.len() > 0u64 {
+                hostname_opt = .Some(w[0u64].clone())
+            }
+        } else if kl == "user" {
+            let w: Vec<str> = split_whitespace_words(val)
+            if w.len() > 0u64 {
+                user_opt = .Some(w[0u64].clone())
+            }
+        } else if kl == "port" {
+            let w: Vec<str> = split_whitespace_words(val)
+            if w.len() > 0u64 {
+                if et_cli.parse_u16_exact(w[0u64]) is .Some(p) {
+                    port_val = p
+                }
+            }
+        } else if kl == "controlmaster" {
+            saw_control_dir = true
+            if parse_session_rows && !tv.is_empty() {
+                match try et_cli.client.parse_control_master_mode(tv) {
+                    .Ok(m) => control_master = .Some(m),
+                    .Err(_) => fail et_bin.sys.msg_err("malformed SSH config: controlmaster"),
+                }
+            }
+        } else if kl == "controlpath" {
+            saw_control_dir = true
+            if !tv.is_empty() {
+                raw_control_path = .Some(tv.clone())
+                if parse_session_rows {
+                    control_path = if std.text.eq_ignore_ascii_case(tv, "none") { .None } else { .Some(tv.clone()) }
+                }
+            }
+        } else if kl == "controlpersist" {
+            saw_control_dir = true
+            if parse_session_rows && !tv.is_empty() {
+                match try et_cli.client.parse_control_persist(tv) {
+                    .Ok(p) => control_persist = .Some(p),
+                    .Err(_) => fail et_bin.sys.msg_err("malformed SSH config: controlpersist"),
+                }
+            }
+        } else if parse_session_rows && kl == "setenv" {
+            let .Some(eq) = et_cli.find_byte(val, 61u8) else {
+                fail et_bin.sys.msg_err("malformed SSH config: setenv")
+            }
+            let ename: str = val[0u64..eq].clone()
+            let eval_s: str = val[eq + 1u64..val.len()].clone()
+            if !portable_environment_name(ename) || eval_s.len() > MAX_ENV_VALUE || contains_ctrl_nl(eval_s) {
+                fail et_bin.sys.msg_err("malformed SSH config: setenv")
+            }
+            if !seen_env.contains(ename) {
+                seen_env.push(ename.clone())
+                set_env.push((ename, eval_s))
+            }
+        } else if parse_session_rows && kl == "sendenv" {
+            let w: Vec<str> = split_whitespace_words(val)
+            for wi: u64 in 0u64..w.len() {
+                send_env.push(w[wi].clone())
+            }
+        } else if parse_session_rows && kl == "proxyjump" {
+            proxy_jump = if tv.is_empty() || std.text.eq_ignore_ascii_case(tv, "none") { .None } else { .Some(tv.clone()) }
+        } else if parse_session_rows && kl == "forwardagent" {
+            forward_agent = parse_yes_no("forwardagent", tv)?
+        } else if parse_session_rows && kl == "identityagent" {
+            if !tv.is_empty() {
+                identity_agent = .Some(tv.clone())
+            }
+        } else if parse_session_rows && kl == "forwardx11" {
+            forward_x11 = parse_yes_no("forwardx11", tv)?
+        } else if parse_session_rows && kl == "forwardx11trusted" {
+            forward_x11_trusted = parse_yes_no("forwardx11trusted", tv)?
+        } else if parse_session_rows && kl == "remotecommand" {
+            remote_command = if tv.is_empty() || std.text.eq_ignore_ascii_case(tv, "none") {
+                .None
+            } else {
+                .Some(tv.clone())
+            }
+        } else if parse_session_rows && kl == "clearallforwardings" {
+            clear_all_fwds = parse_yes_no("clearallforwardings", tv)?
+        } else if parse_session_rows && kl == "batchmode" {
+            batch_mode = parse_yes_no("batchmode", tv)?
+        } else if parse_session_rows && kl == "serveraliveinterval" {
+            let .Some(sai) = et_cli.parse_u32_exact(tv) else {
+                fail et_bin.sys.msg_err("malformed SSH config: serveraliveinterval")
+            }
+            server_alive_interval = sai
+        } else if parse_session_rows && kl == "dynamicforward" {
+            if kept_dyn.contains(tv) {
+                let .Some(ep) = parse_source_endpoint(tv, gp, true) else {
+                    fail et_bin.sys.msg_err("malformed SSH config: dynamicforward")
+                }
+                dyn_fwds.push(ep)
+            }
+        } else if parse_session_rows && kl == "remoteforward" {
+            let w: Vec<str> = split_whitespace_words(val)
+            let skip: bool = (w.len() >= 2u64 && w[1u64] == "[socks]:0")
+                || (w.len() >= 1u64 && (w[0u64] == "0" || w[0u64].ends_with(":0")))
+            if !skip {
+                if parse_forward_row(w, .ClientSpecified, stream_local_ok, false, "remoteforward")? is .Some(f) {
+                    remote_fwds.push(f)
+                }
+            }
+        } else if parse_session_rows && kl == "localforward" {
+            let w: Vec<str> = split_whitespace_words(val)
+            if parse_forward_row(w, gp, stream_local_ok, true, "localforward")? is .Some(f) {
+                local_fwds.push(f)
+            }
+        }
+    }
+
+    let .Some(hostname) = hostname_opt else {
+        fail et_bin.sys.msg_err("malformed SSH config: missing hostname")
+    }
+    if hostname.is_empty() {
+        fail et_bin.sys.msg_err("malformed SSH config: empty hostname")
+    }
+    et_bin.bootstrap.validate_ssh_destination(hostname, user_opt)?
+
+    if clear_all_fwds {
+        local_fwds.clear()
+        remote_fwds.clear()
+        dyn_fwds.clear()
+    }
+
+    ResolvedSshConfig {
+        hostname,
+        user: user_opt,
+        port: port_val,
+        exit_on_forward_failure: exit_on_fwd_fail,
+        local_forwards: move local_fwds,
+        remote_forwards: move remote_fwds,
+        dynamic_forwards: move dyn_fwds,
+        set_env: move set_env,
+        send_env: move send_env,
+        proxy_jump,
+        forward_agent,
+        identity_agent,
+        forward_x11,
+        forward_x11_trusted,
+        remote_command,
+        clear_all_forwardings: clear_all_fwds,
+        batch_mode,
+        server_alive_interval,
+        control_master,
+        control_path,
+        control_persist,
+        raw_control_path,
+        saw_control_directive: saw_control_dir,
+        dump: text.clone(),
+    }
+}
+
+/// Apply additive `-o` session options (`LocalForward`, `RemoteForward`, `DynamicForward`,
+/// `SendEnv`, `SetEnv`) on top of resolved SSH config and refresh `dump`.
+pub fn ResolvedSshConfig.apply_session_options(
+    mut cfg: ResolvedSshConfig,
+    options: [str],
+) fails { et_bin.sys.MsgError } {
+    let changed: Vec<str> = Vec.new<str>()
+    for i: u64 in 0u64..options.len {
+        let (k_raw, val): (str, str) = et_cli.client.split_ssh_option(options[i])
+        let k: str = std.text.ascii_lower_str(k_raw)
+        if k.is_empty() || val.is_empty() || contains_ctrl_nl(val) {
+            fail et_bin.sys.msg_err("malformed -o option")
+        }
+        if k == "localforward" || k == "remoteforward" {
+            let words: Vec<str> = split_whitespace_words(val)
+            let reqs: Vec<et_cli.tunnel.PortForwardSourceRequest> = Vec.new<et_cli.tunnel.PortForwardSourceRequest>()
+            if words.len() == 1u64 {
+                let single: Vec<str> = [val.clone()]
+                match try et_cli.tunnel.parse_tunnels(single) {
+                    .Ok(v) => {
+                        for ri: u64 in 0u64..v.len() { reqs.push(v[ri].clone()) }
+                    }
+                    .Err(e) => fail et_bin.sys.msg_err(e.message()),
+                }
+            } else {
+                let gp: GatewayPorts = if k == "localforward" { .No } else { .ClientSpecified }
+                if parse_forward_row(words, gp, true, k == "localforward", k)? is .Some(f) {
+                    reqs.push(move f)
+                }
+            }
+            if !cfg.clear_all_forwardings {
+                for ri: u64 in 0u64..reqs.len() {
+                    if k == "localforward" {
+                        cfg.local_forwards.push(reqs[ri].clone())
+                    } else {
+                        cfg.remote_forwards.push(reqs[ri].clone())
+                    }
+                }
+            }
+            if !changed.contains(k) { changed.push(k) }
+        } else if k == "dynamicforward" {
+            let ep: et_cli.tunnel.SocketEndpoint = match try et_cli.tunnel.parse_dynamic_forward(val) {
+                .Ok(e) => move e,
+                .Err(e) => fail et_bin.sys.msg_err(e.message()),
+            }
+            if !cfg.clear_all_forwardings {
+                cfg.dynamic_forwards.push(ep)
+            }
+            if !changed.contains(k) { changed.push(k) }
+        } else if k == "sendenv" {
+            let words: Vec<str> = split_whitespace_words(val)
+            for wi: u64 in 0u64..words.len() {
+                let pat: str = words[wi].clone()
+                if pat.starts_with("-") {
+                    let rem: str = pat[1u64..pat.len()].clone()
+                    let kept: Vec<str> = Vec.new<str>()
+                    for si: u64 in 0u64..cfg.send_env.len() {
+                        let ex: str = cfg.send_env[si].clone()
+                        if !environment_pattern_matches(rem, ex) {
+                            kept.push(ex)
+                        }
+                    }
+                    cfg.send_env = move kept
+                } else {
+                    cfg.send_env.push(pat)
+                }
+            }
+            if !changed.contains(k) { changed.push(k) }
+        } else if k == "setenv" {
+            let assigns: Vec<str> = split_quoted_words(val)?
+            for ai: u64 in 0u64..assigns.len() {
+                let asgn: str = assigns[ai].clone()
+                let .Some(eq) = et_cli.find_byte(asgn, 61u8) else {
+                    fail et_bin.sys.msg_err("malformed SSH config: setenv")
+                }
+                let ename: str = asgn[0u64..eq].clone()
+                let eval_s: str = asgn[eq + 1u64..asgn.len()].clone()
+                if !portable_environment_name(ename) || eval_s.len() > MAX_ENV_VALUE {
+                    fail et_bin.sys.msg_err("malformed SSH config: setenv")
+                }
+                let kept: Vec<(str, str)> = Vec.new<(str, str)>()
+                for si: u64 in 0u64..cfg.set_env.len() {
+                    let pair: (str, str) = cfg.set_env[si].clone()
+                    if pair.0 != ename {
+                        kept.push(pair)
+                    }
+                }
+                kept.push((ename, eval_s))
+                cfg.set_env = move kept
+            }
+            if !changed.contains(k) { changed.push(k) }
+        }
+    }
+
+    if changed.len() == 0u64 {
+        return
+    }
+    let new_dump: str = ""
+    let dlines: Vec<str> = cfg.dump.lines()
+    for li: u64 in 0u64..dlines.len() {
+        let line: str = dlines[li].clone()
+        let (lk, _): (str, str) = split_key_value_line(line)
+        if !changed.contains(std.text.ascii_lower_str(lk)) {
+            new_dump.push("$line\n")
+        }
+    }
+    for ci: u64 in 0u64..changed.len() {
+        let key: str = changed[ci].clone()
+        if key == "sendenv" {
+            for j: u64 in 0u64..cfg.send_env.len() {
+                new_dump.push("sendenv ${cfg.send_env[j]}\n")
+            }
+        } else if key == "setenv" {
+            for j: u64 in 0u64..cfg.set_env.len() {
+                let pair: (str, str) = cfg.set_env[j].clone()
+                new_dump.push("setenv ${pair.0}=${pair.1}\n")
+            }
+        } else if key == "dynamicforward" {
+            for j: u64 in 0u64..cfg.dynamic_forwards.len() {
+                new_dump.push("dynamicforward ${format_endpoint(cfg.dynamic_forwards[j])}\n")
+            }
+        } else if key == "localforward" {
+            for j: u64 in 0u64..cfg.local_forwards.len() {
+                let req: et_cli.tunnel.PortForwardSourceRequest = cfg.local_forwards[j]
+                if req.source is .Some(s) {
+                    if req.destination is .Some(d) {
+                        new_dump.push("localforward ${format_endpoint(s)} ${format_endpoint(d)}\n")
+                    }
+                }
+            }
+        } else if key == "remoteforward" {
+            for j: u64 in 0u64..cfg.remote_forwards.len() {
+                let req: et_cli.tunnel.PortForwardSourceRequest = cfg.remote_forwards[j]
+                if req.source is .Some(s) {
+                    if req.destination is .Some(d) {
+                        new_dump.push("remoteforward ${format_endpoint(s)} ${format_endpoint(d)}\n")
+                    }
+                }
+            }
+        }
+    }
+    cfg.dump = new_dump
+}
+
+/// Resolve SSH configuration by invoking `ssh -G -T`, verifying `SetEnv` and `RemoteCommand`
+/// blocks against newline injection, and parsing all fields.
+pub fn resolve(
+    host_alias: str,
+    requested_user: Option<str>,
+    explicit_port: Option<u16>,
+    ssh_options: [str],
+    ssh_config: Option<str>,
+    parse_session_rows: bool,
+) -> ResolvedSshConfig needs {
+    et_bin.sys.EtBinSys,
+    et_sys.posix.EtSys,
+} fails { et_bin.sys.MsgError } {
+    et_bin.bootstrap.validate_ssh_destination(host_alias, requested_user)?
+    let argv: Vec<str> = Vec.new<str>()
+    argv.push("ssh")
+    argv.push("-G")
+    argv.push("-T")
+    if ssh_config is .Some(cfg) {
+        argv.push("-F")
+        argv.push(cfg.clone())
+    }
+    if explicit_port is .Some(p) {
+        argv.push("-p")
+        argv.push("${p}")
+    }
+    for i: u64 in 0u64..ssh_options.len {
+        argv.push("-o${ssh_options[i]}")
+    }
+    let dest: str = match requested_user {
+        .Some(u) => if u.is_empty() { host_alias.clone() } else { "$u@$host_alias" },
+        .None => host_alias.clone(),
+    }
+    argv.push(dest)
+
+    let out: et_bin.sys.CaptureOutput = match try et_bin.sys.run_command_capture(
+        argv,
+        .None,
+        SSH_CONFIG_TIMEOUT_NS,
+        524288u64,
+    ) {
+        .Ok(o) => move o,
+        .Err(e) => fail et_bin.sys.msg_err("failed invoking ssh -G (errno ${e.errno_code})"),
+    }
+    if out.exit_code != 0i32 {
+        let err_s: str = et_cli.trim_ascii(et_bin.sys.bytes_to_str_lossy(out.stderr))
+        if err_s.is_empty() {
+            fail et_bin.sys.msg_err("ssh -G failed with exit ${out.exit_code}")
+        }
+        fail et_bin.sys.msg_err("ssh -G failed: $err_s")
+    }
+    let stdout_str: str = et_bin.sys.bytes_to_str_lossy(out.stdout)
+
+    if has_line_prefix(stdout_str, "setenv ") {
+        let base_argv: Vec<str> = Vec.with_capacity<str>(argv.len() + 1u64)
+        base_argv.push(argv[0u64].clone())
+        base_argv.push(argv[1u64].clone())
+        base_argv.push(argv[2u64].clone())
+        base_argv.push("-oSetEnv=ET_RS_CONFIG_SENTINEL=1")
+        for i: u64 in 3u64..argv.len() {
+            base_argv.push(argv[i].clone())
+        }
+        let bout: et_bin.sys.CaptureOutput = match try et_bin.sys.run_command_capture(
+            base_argv,
+            .None,
+            SSH_CONFIG_TIMEOUT_NS,
+            524288u64,
+        ) {
+            .Ok(o) => move o,
+            .Err(_) => fail et_bin.sys.msg_err("ambiguous or changed SetEnv output"),
+        }
+        if bout.exit_code != 0i32 {
+            fail et_bin.sys.msg_err("ambiguous or changed SetEnv output")
+        }
+        verify_setenv_block(stdout_str, et_bin.sys.bytes_to_str_lossy(bout.stdout))?
+    }
+
+    if has_line_prefix(stdout_str, "remotecommand ") {
+        let base_argv: Vec<str> = Vec.with_capacity<str>(argv.len() + 1u64)
+        base_argv.push(argv[0u64].clone())
+        base_argv.push(argv[1u64].clone())
+        base_argv.push(argv[2u64].clone())
+        base_argv.push("-oRemoteCommand=ET_RS_CONFIG_SENTINEL")
+        for i: u64 in 3u64..argv.len() {
+            base_argv.push(argv[i].clone())
+        }
+        let bout: et_bin.sys.CaptureOutput = match try et_bin.sys.run_command_capture(
+            base_argv,
+            .None,
+            SSH_CONFIG_TIMEOUT_NS,
+            524288u64,
+        ) {
+            .Ok(o) => move o,
+            .Err(_) => fail et_bin.sys.msg_err("ambiguous RemoteCommand output"),
+        }
+        if bout.exit_code != 0i32 {
+            fail et_bin.sys.msg_err("ambiguous RemoteCommand output")
+        }
+        verify_remotecommand_block(stdout_str, et_bin.sys.bytes_to_str_lossy(bout.stdout))?
+    }
+
+    parse_ssh_config_text(stdout_str, parse_session_rows)?
+}
+
+/// Build the merged environment map for `InitialPayload`: `SetEnv` (highest priority) +
+/// `SendEnv` matched from the live process environment + default locale variables (`LANG`,
+/// `LC_ALL`, `LC_CTYPE`, `COLORTERM`), bounded to `MAX_ENVIRONMENT` entries and `MAX_ENV_VALUE`.
+pub fn collect_session_env(
+    set_env: [(str, str)],
+    send_env: [str],
+    reserved_names: [str],
+) -> Vec<(str, str)> needs { std.sys.Env, et_bin.sys.EtBinSys } {
+    let out: Vec<(str, str)> = Vec.new<(str, str)>()
+    let seen: Vec<str> = Vec.new<str>()
+    for i: u64 in 0u64..reserved_names.len {
+        seen.push(reserved_names[i].clone())
+    }
+    // 1. Explicit SetEnv first (highest priority).
+    for i: u64 in 0u64..set_env.len {
+        if out.len() >= MAX_ENVIRONMENT {
+            break
+        }
+        let k: str = set_env[i].0.clone()
+        let v: str = set_env[i].1.clone()
+        if portable_environment_name(k) && v.len() <= MAX_ENV_VALUE && !seen.contains(k) {
+            seen.push(k.clone())
+            out.push((k, v))
+        }
+    }
+    // 2. SendEnv globs matched against process environment.
+    if send_env.len > 0u64 {
+        let all_env: Vec<(str, str)> = et_bin.sys.environ_pairs()
+        for ei: u64 in 0u64..all_env.len() {
+            if out.len() >= MAX_ENVIRONMENT {
+                break
+            }
+            let k: str = all_env[ei].0.clone()
+            let v: str = all_env[ei].1.clone()
+            if !portable_environment_name(k) || v.len() > MAX_ENV_VALUE || seen.contains(k) {
+                continue
+            }
+            let matched: bool = for pi: u64 in 0u64..send_env.len {
+                if environment_pattern_matches(send_env[pi], k) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if matched {
+                seen.push(k.clone())
+                out.push((k, v))
+            }
+        }
+    }
+    // 3. Default locale/colorterm variables if not already set.
+    let defaults: Vec<str> = ["LC_ALL", "LC_CTYPE", "LANG", "COLORTERM"]
+    for i: u64 in 0u64..defaults.len() {
+        if out.len() >= MAX_ENVIRONMENT {
+            break
+        }
+        let k: str = defaults[i].clone()
+        if !seen.contains(k) {
+            if std.sys.Env.var(k) is .Some(v) {
+                if !v.is_empty() && v.len() <= MAX_ENV_VALUE {
+                    seen.push(k.clone())
+                    out.push((k, v))
+                }
+            }
+        }
+    }
+    out
+}

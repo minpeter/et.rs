@@ -1,0 +1,246 @@
+/// Minimal, exact protobuf wire-format (proto2) encoder and decoder for EternalTerminal.
+namespace et_core.wire
+
+pub const MAX_SKIP_DEPTH: u32 = 100u32
+
+@derive(std.Eq, std.Show, Copy)
+pub enum WireType {
+    Varint,
+    Fixed64,
+    LengthDelimited,
+    StartGroup,
+    EndGroup,
+    Fixed32,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum WireError {
+    Truncated,
+    VarintOverflow,
+    InvalidWireType,
+    InvalidFieldNumber,
+    WireTypeMismatch,
+    InvalidUtf8,
+    GroupMismatch,
+    RecursionLimit,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct WireCursor {
+    pub pos: u64 = 0u64,
+}
+
+pub fn WireCursor.new() -> WireCursor {
+    WireCursor { pos: 0u64 }
+}
+
+pub fn WireCursor.is_empty(c: WireCursor, buf: [u8]) -> bool {
+    c.pos >= buf.len
+}
+
+pub fn WireType.to_u8(wt: WireType) -> u8 {
+    match wt {
+        .Varint => 0u8,
+        .Fixed64 => 1u8,
+        .LengthDelimited => 2u8,
+        .StartGroup => 3u8,
+        .EndGroup => 4u8,
+        .Fixed32 => 5u8,
+    }
+}
+
+pub fn WireType.from_u8(raw: u8) -> WireType fails { WireError } {
+    match raw {
+        0u8 => WireType.Varint,
+        1u8 => WireType.Fixed64,
+        2u8 => WireType.LengthDelimited,
+        3u8 => WireType.StartGroup,
+        4u8 => WireType.EndGroup,
+        5u8 => WireType.Fixed32,
+        _ => fail WireError.InvalidWireType,
+    }
+}
+
+pub fn encode_varint_u64(mut out: Vec<u8>, value: u64) {
+    let v: u64 = value
+    while v >= 0x80u64 {
+        out.push(((v & 0x7fu64) | 0x80u64).to_u8())
+        v = v >> 7u64
+    }
+    out.push(v.to_u8())
+}
+
+/// Encode a protobuf `int32` (negative values sign-extend to 64-bit 10-byte varints).
+pub fn encode_varint_i32(mut out: Vec<u8>, value: i32) {
+    encode_varint_u64(mut out, value.to_i64().to_u64())
+}
+
+/// Encode a protobuf `int64` (two's-complement 64-bit varint).
+pub fn encode_varint_i64(mut out: Vec<u8>, value: i64) {
+    encode_varint_u64(mut out, value.to_u64())
+}
+
+pub fn encode_key(mut out: Vec<u8>, field_number: u32, wire_type: WireType) {
+    let tag: u64 = (field_number.to_u64() << 3u64) | wire_type.to_u8().to_u64()
+    encode_varint_u64(mut out, tag)
+}
+
+pub fn encode_bool_field(mut out: Vec<u8>, field_number: u32, value: bool) {
+    encode_key(mut out, field_number, WireType.Varint)
+    out.push(if value { 1u8 } else { 0u8 })
+}
+
+pub fn encode_i32_field(mut out: Vec<u8>, field_number: u32, value: i32) {
+    encode_key(mut out, field_number, WireType.Varint)
+    encode_varint_i32(mut out, value)
+}
+
+pub fn encode_i64_field(mut out: Vec<u8>, field_number: u32, value: i64) {
+    encode_key(mut out, field_number, WireType.Varint)
+    encode_varint_i64(mut out, value)
+}
+
+pub fn encode_bytes_field(mut out: Vec<u8>, field_number: u32, value: [u8]) {
+    encode_key(mut out, field_number, WireType.LengthDelimited)
+    encode_varint_u64(mut out, value.len)
+    out.push_bytes(value)
+}
+
+pub fn encode_str_field(mut out: Vec<u8>, field_number: u32, value: str) {
+    let raw: Vec<u8> = std.bytes.of_str(value)
+    encode_bytes_field(mut out, field_number, raw)
+}
+
+pub fn read_varint(buf: [u8], mut cur: WireCursor) -> u64 fails { WireError } {
+    let val: u64 = 0u64
+    let shift: u64 = 0u64
+    while true {
+        if cur.pos >= buf.len {
+            fail WireError.Truncated
+        }
+        let b: u8 = buf[cur.pos]
+        cur.pos += 1u64
+        if shift == 63u64 {
+            if b >= 0x80u8 {
+                fail WireError.VarintOverflow
+            }
+            val = val | ((b & 0x01u8).to_u64() << 63u64)
+            return val
+        }
+        val = val | ((b & 0x7fu8).to_u64() << shift)
+        if (b & 0x80u8) == 0u8 {
+            return val
+        }
+        shift += 7u64
+    }
+    fail WireError.VarintOverflow
+}
+
+pub fn read_key(buf: [u8], mut cur: WireCursor) -> (u32, WireType) fails { WireError } {
+    let key: u64 = read_varint(buf, mut cur)?
+    let field_u64: u64 = key >> 3u64
+    if field_u64 == 0u64 || field_u64 > std.u32.MAX.to_u64() {
+        fail WireError.InvalidFieldNumber
+    }
+    let wt: WireType = WireType.from_u8((key & 7u64).to_u8())?
+    (field_u64.to_u32(), wt)
+}
+
+pub fn expect_wire_type(actual: WireType, expected: WireType) fails { WireError } {
+    if actual != expected {
+        fail WireError.WireTypeMismatch
+    }
+}
+
+pub fn read_i32(buf: [u8], mut cur: WireCursor, wt: WireType) -> i32 fails { WireError } {
+    expect_wire_type(wt, WireType.Varint)?
+    read_varint(buf, mut cur)?.to_i32()
+}
+
+pub fn read_i64(buf: [u8], mut cur: WireCursor, wt: WireType) -> i64 fails { WireError } {
+    expect_wire_type(wt, WireType.Varint)?
+    read_varint(buf, mut cur)?.to_i64()
+}
+
+pub fn read_bool(buf: [u8], mut cur: WireCursor, wt: WireType) -> bool fails { WireError } {
+    expect_wire_type(wt, WireType.Varint)?
+    read_varint(buf, mut cur)? != 0u64
+}
+
+pub fn read_len_range(buf: [u8], mut cur: WireCursor, wt: WireType) -> (u64, u64) fails { WireError } {
+    expect_wire_type(wt, WireType.LengthDelimited)?
+    let len: u64 = read_varint(buf, mut cur)?
+    let start: u64 = cur.pos
+    if len > buf.len - start {
+        fail WireError.Truncated
+    }
+    let end: u64 = start + len
+    cur.pos = end
+    (start, end)
+}
+
+pub fn read_bytes(buf: [u8], mut cur: WireCursor, wt: WireType) -> Vec<u8> fails { WireError } {
+    let (start, end) = read_len_range(buf, mut cur, wt)?
+    let out: Vec<u8> = Vec.with_capacity<u8>(end - start)
+    out.push_bytes(buf[start..end])
+    out
+}
+
+pub fn read_str(buf: [u8], mut cur: WireCursor, wt: WireType) -> str fails { WireError } {
+    let (start, end) = read_len_range(buf, mut cur, wt)?
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end - start)
+    b.push_bytes(buf[start..end])
+    try {
+        b.into_str()?
+    } catch {
+        _ => fail WireError.InvalidUtf8
+    }
+}
+
+pub fn skip_field(
+    buf: [u8],
+    mut cur: WireCursor,
+    field_number: u32,
+    wt: WireType,
+    depth: u32,
+) fails { WireError } {
+    if depth >= MAX_SKIP_DEPTH {
+        fail WireError.RecursionLimit
+    }
+    match wt {
+        .Varint => {
+            let _v: u64 = read_varint(buf, mut cur)?
+        }
+        .Fixed64 => {
+            if buf.len - cur.pos < 8u64 {
+                fail WireError.Truncated
+            }
+            cur.pos += 8u64
+        }
+        .LengthDelimited => {
+            let (_s, _e) = read_len_range(buf, mut cur, WireType.LengthDelimited)?
+        }
+        .StartGroup => {
+            while true {
+                if cur.pos >= buf.len {
+                    fail WireError.Truncated
+                }
+                let (inner_field, inner_wt) = read_key(buf, mut cur)?
+                if inner_wt == WireType.EndGroup {
+                    if inner_field != field_number {
+                        fail WireError.GroupMismatch
+                    }
+                    return
+                }
+                skip_field(buf, mut cur, inner_field, inner_wt, depth + 1u32)?
+            }
+        }
+        .EndGroup => fail WireError.GroupMismatch,
+        .Fixed32 => {
+            if buf.len - cur.pos < 4u64 {
+                fail WireError.Truncated
+            }
+            cur.pos += 4u64
+        }
+    }
+}

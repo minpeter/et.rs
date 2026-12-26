@@ -1,0 +1,1253 @@
+/// Persistent ET transport owner for OpenSSH ControlMaster mux listeners (`-M`/`-S`/
+/// `ControlMaster`/`ControlPersist`), `-N` forward-only sessions, and `#819` `--ctl`
+/// control sessions.
+namespace et_bin.local_session
+
+priv const MAX_CLIENTS: u64 = 16u64
+priv const MAX_PENDING_PKTS: u64 = 64u64
+priv const PASSENGER_BUF_SIZE: u64 = 16384u64
+
+pub fn enabled(args: et_cli.client.ClientArgs) -> bool {
+    args.ctl || et_bin.local_mux.is_master(args) || args.no_remote_command
+}
+
+pub struct Prepared {
+    pub mux: Option<et_bin.local_ipc.Listener>,
+    pub ctl: Option<et_bin.local_ipc.Listener>,
+}
+
+pub fn Prepared.close(mut prep: Prepared) needs { et_bin.sys.EtBinSys, et_sys.posix.EtSys } {
+    let m_opt: Option<et_bin.local_ipc.Listener> =
+        std.mem.take<Option<et_bin.local_ipc.Listener>>(mut prep.mux)
+    if move m_opt is .Some(m) {
+        m.close()
+    }
+    let c_opt: Option<et_bin.local_ipc.Listener> =
+        std.mem.take<Option<et_bin.local_ipc.Listener>>(mut prep.ctl)
+    if move c_opt is .Some(c) {
+        c.close()
+    }
+}
+
+/// Bind mux and/or `--ctl` Unix listeners before SSH bootstrap can start a remote session.
+pub fn prepare(
+    args: et_cli.client.ClientArgs,
+) -> Option<Prepared> needs {
+    std.sys.Env,
+    et_bin.sys.EtBinSys,
+    et_sys.posix.EtSys,
+} fails { et_bin.sys.MsgError } {
+    if !enabled(args) {
+        return .None
+    }
+    let needs_posix: bool = args.ctl || et_bin.local_mux.is_master(args)
+    if (args.no_pty && !args.no_remote_command)
+        || args.stdio_forward.is_some()
+        || (needs_posix && args.remote_is_windows())
+    {
+        fail et_bin.sys.msg_err("local mux/control sessions require a POSIX shell (no -T/-W)")
+    }
+
+    let mux_l: Option<et_bin.local_ipc.Listener> = if et_bin.local_mux.is_master(args) {
+        let .Some(cp) = args.control_path else {
+            fail et_bin.sys.msg_err("ControlMaster requires ControlPath/-S")
+        }
+        .Some(et_bin.local_ipc.Listener.bind(cp)?)
+    } else {
+        .None
+    }
+
+    let ctl_l: Option<et_bin.local_ipc.Listener> = if args.ctl {
+        let .Some(name) = args.session_name else {
+            if move mux_l is .Some(m) { m.close() }
+            fail et_bin.sys.msg_err("control session requires a generated or explicit name")
+        }
+        if !et_bin.local_control.valid_name(name) {
+            if move mux_l is .Some(m) { m.close() }
+            fail et_bin.sys.msg_err("invalid control session name")
+        }
+        let path: str = match args.ctl_socket {
+            .Some(p) => p.clone(),
+            .None => {
+                let cdir: str = match try et_bin.local_control.control_dir() {
+                    .Ok(d) => d,
+                    .Err(e) => {
+                        if move mux_l is .Some(m) { m.close() }
+                        fail e
+                    }
+                }
+                "$cdir/$name.sock"
+            }
+        }
+        let listener: et_bin.local_ipc.Listener = match try et_bin.local_ipc.Listener.bind(path) {
+            .Ok(l) => move l,
+            .Err(e) => {
+                if move mux_l is .Some(m) { m.close() }
+                fail e
+            }
+        }
+        let _tb: Result<(), et_bin.sys.MsgError> = try et_bin.local_control.tombstone(name, .None)
+        .Some(move listener)
+    } else {
+        .None
+    }
+
+    .Some(Prepared { mux: move mux_l, ctl: move ctl_l })
+}
+
+struct Peer {
+    pub id: u32,
+    pub fd: i32,
+    pub reader: et_bin.local_ipc.FrameReader,
+    pub control: bool,
+    pub hello: bool,
+    pub output: Vec<u8>,
+    pub closing: bool,
+    pub started_ns: u64,
+    pub has_pending_session: bool,
+    pub pending_req_id: u32,
+    pub pending_cmd: str,
+    pub fds: Vec<i32>,
+    pub attached: bool,
+    pub alive: bool,
+}
+
+priv fn Peer.new(id: u32, fd: i32, control: bool) -> Peer {
+    let init_out: Vec<u8> = if control {
+        Vec.new<u8>()
+    } else {
+        et_bin.local_mux.words_frame([et_bin.local_mux.HELLO, 4u32])
+    }
+    Peer {
+        id,
+        fd,
+        reader: et_bin.local_ipc.FrameReader.new(control),
+        control,
+        hello: control,
+        output: move init_out,
+        closing: false,
+        started_ns: std.perf.now_ns(),
+        has_pending_session: false,
+        pending_req_id: 0u32,
+        pending_cmd: "",
+        fds: Vec.new<i32>(),
+        attached: false,
+        alive: true,
+    }
+}
+
+priv fn Peer.queue_reply(mut peer: Peer, bytes: [u8]) -> bool {
+    if peer.output.len() + bytes.len > et_bin.local_ipc.MAX_REPLY {
+        return false
+    }
+    peer.output.push_bytes(bytes)
+    true
+}
+
+priv fn Peer.close_fds(mut peer: Peer) needs { et_sys.posix.EtSys } {
+    if peer.fd >= 0i32 {
+        et_sys.posix.close_quiet(peer.fd)
+        peer.fd = -1i32
+    }
+    for i: u64 in 0u64..peer.fds.len() {
+        et_sys.posix.close_quiet(peer.fds[i])
+    }
+    peer.fds.clear()
+    peer.alive = false
+}
+
+struct Passenger {
+    pub peer_id: Option<u32>,
+    pub stdin_fd: i32,
+    pub stdout_fd: i32,
+    pub stderr_fd: i32,
+    pub read_from_stdout: bool,
+    pub read_input: bool,
+    pub orphaned: bool,
+    pub failed: bool,
+    pub queued: Vec<u8>,
+    pub has_marker: bool,
+    pub marker: et_bin.local_mux.ExitMarker,
+    pub status: Option<u32>,
+    pub last_rows: u16,
+    pub last_cols: u16,
+    pub has_size: bool,
+}
+
+priv fn Passenger.new(
+    peer_id: Option<u32>,
+    in_fd: i32,
+    out_fd: i32,
+    err_fd: i32,
+    with_marker: bool,
+) -> Passenger needs { std.sys.Random, et_bin.sys.EtBinSys, et_sys.posix.EtSys } {
+    let _nb1: Result<(), et_sys.posix.SysError> = try et_sys.posix.set_nonblock_raw(in_fd, true)
+    let _nb2: Result<(), et_sys.posix.SysError> = try et_sys.posix.set_nonblock_raw(out_fd, true)
+    let in_nval: bool = match try et_sys.posix.poll_nval_probe(in_fd) {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+    let read_from_stdout: bool = in_nval
+        && et_sys.posix.isatty(out_fd)
+        && et_sys.posix.fd_is_readable(out_fd)
+    let marker: et_bin.local_mux.ExitMarker = if with_marker {
+        et_bin.local_mux.ExitMarker.new()
+    } else {
+        et_bin.local_mux.ExitMarker.empty()
+    }
+    Passenger {
+        peer_id,
+        stdin_fd: in_fd,
+        stdout_fd: out_fd,
+        stderr_fd: err_fd,
+        read_from_stdout,
+        read_input: !in_nval || read_from_stdout,
+        orphaned: false,
+        failed: false,
+        queued: Vec.new<u8>(),
+        has_marker: with_marker,
+        marker: move marker,
+        status: .None,
+        last_rows: 0u16,
+        last_cols: 0u16,
+        has_size: false,
+    }
+}
+
+priv fn Passenger.input_fd(p: Passenger) -> i32 {
+    if p.read_from_stdout { p.stdout_fd } else { p.stdin_fd }
+}
+
+priv fn Passenger.close(mut p: Passenger) needs { et_sys.posix.EtSys } {
+    if p.stdin_fd >= 0i32 { et_sys.posix.close_quiet(p.stdin_fd); p.stdin_fd = -1i32 }
+    if p.stdout_fd >= 0i32 { et_sys.posix.close_quiet(p.stdout_fd); p.stdout_fd = -1i32 }
+    if p.stderr_fd >= 0i32 { et_sys.posix.close_quiet(p.stderr_fd); p.stderr_fd = -1i32 }
+}
+
+priv fn Passenger.receive(mut p: Passenger, bytes: [u8]) -> bool {
+    let emit: Vec<u8> = Vec.new<u8>()
+    if p.has_marker {
+        let (vis, st): (Vec<u8>, Option<u32>) = p.marker.consume(bytes)
+        if st.is_some() && p.status.is_none() {
+            p.status = st
+        }
+        emit = move vis
+    } else {
+        emit.push_bytes(bytes)
+    }
+    if p.orphaned {
+        return true
+    }
+    if p.queued.len() + emit.len() > et_bin.local_ipc.MAX_REPLY {
+        return false
+    }
+    p.queued.push_bytes(emit)
+    true
+}
+
+priv fn Passenger.fail_closed(mut p: Passenger) {
+    p.failed = true
+    p.orphaned = true
+    p.read_input = false
+    p.queued.clear()
+    if !p.has_marker {
+        p.status = .Some(255u32)
+    }
+}
+
+priv struct OutboundPkt {
+    pub header: u8,
+    pub payload: Vec<u8>,
+}
+
+priv fn queue_input_chunks(mut pending: Vec<OutboundPkt>, bytes: [u8]) {
+    let off: u64 = 0u64
+    while off < bytes.len {
+        let end: u64 = std.num.min<u64>(off + PASSENGER_BUF_SIZE, bytes.len)
+        let chunk: Vec<u8> = Vec.with_capacity<u8>(end - off)
+        chunk.push_bytes(bytes[off..end])
+        let tb: et_core.proto.TerminalBuffer = et_core.proto.TerminalBuffer {
+            buffer: .Some(move chunk),
+            is_stderr: .None,
+        }
+        pending.push(OutboundPkt {
+            header: et_core.proto.TerminalPacketType.TerminalBuffer.to_u8(),
+            payload: tb.encode(),
+        })
+        off = end
+    }
+}
+
+priv fn attempt_reconnect_short(
+    mut conn: et_net.connection.Connection,
+    host: str,
+    port: u16,
+    id: str,
+    key: [u8; 32],
+    agent_fwd: et_bin.agent_forward.AgentForward,
+) -> i32 needs {
+    std.sys.Env,
+    std.sys.Random,
+    std.os.Libc,
+    et_sys.posix.EtSys,
+    et_sys.sodium.Sodium,
+    et_bin.sys.EtBinSys,
+} {
+    // Return 1 = recovered, 0 = transient fail, -1 = remote ended permanently.
+    let fd: i32 = match try et_bin.sys.tcp_connect(host, port, 2000i32) {
+        .Ok(f) => f,
+        .Err(_) => return 0i32,
+    }
+    let dl: u64 = et_net.deadline_after(std.perf.now_ns(), 3_000_000_000u64)
+    let hs: Result<et_core.proto.ConnectResponse, et_net.handshake.HandshakeError> =
+        try et_net.handshake.client_handshake(fd, id, key, false, dl)
+    match move hs {
+        .Ok(resp) => {
+            let st: i32 = match resp.status {
+                .Some(s) => s,
+                .None => 0i32,
+            }
+            if st == et_core.proto.ConnectStatus.InvalidKey.to_i32()
+                || st == et_core.proto.ConnectStatus.MismatchedProtocol.to_i32()
+                || st == et_core.proto.ConnectStatus.NewClient.to_i32()
+            {
+                et_sys.posix.close_quiet(fd)
+                return -1i32
+            }
+            if st == et_core.proto.ConnectStatus.ReturningClient.to_i32() {
+                let owned: std.os.Fd = std.os.from_raw(fd)
+                if (try conn.recover_with_exchange(
+                    move owned,
+                    5_000_000_000u64,
+                    et_net.connection.RecoveryExchange.client(.None),
+                )).is_ok() {
+                    let _ar: Result<(), et_bin.sys.MsgError> = try agent_fwd.refresh()
+                    return 1i32
+                }
+            } else {
+                et_sys.posix.close_quiet(fd)
+            }
+            0i32
+        }
+        .Err(_) => {
+            et_sys.posix.close_quiet(fd)
+            0i32
+        }
+    }
+}
+
+/// Run the persistent local mux / `--ctl` / `-N` session loop.
+/// Takes ownership of `conn`, `forwarder`, and `prepared` and closes them cleanly on return.
+pub fn run(
+    move conn: et_net.connection.Connection,
+    move forwarder: et_net.forward.ForwardEngine,
+    mut prepared: Prepared,
+    args: et_cli.client.ClientArgs,
+    host: str,
+    port: u16,
+    id: str,
+    key: [u8; 32],
+    agent_fwd: et_bin.agent_forward.AgentForward,
+    saved_name: Option<str>,
+    saved_dir: str,
+    escape_byte: Option<u8>,
+) -> i32 needs {
+    std.sys.Net,
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Env,
+    std.os.Libc,
+    et_sys.posix.EtSys,
+    et_sys.sodium.Sodium,
+    et_bin.sys.EtBinSys,
+} {
+    let control: et_bin.local_control.Control = et_bin.local_control.Control.new(host)
+    let peers: Vec<Peer> = Vec.new<Peer>()
+    let next_peer_id: u32 = 1u32
+    let pending: Vec<OutboundPkt> = Vec.new<OutboundPkt>()
+    let passenger: Option<Passenger> = .None
+    let stopping_ns: Option<u64> = .None
+    let idle_ns: u64 = std.perf.now_ns()
+    let primary_finished: bool = args.ctl
+        || args.no_remote_command
+        || (args.background && args.command.is_none())
+        || args.no_terminal
+    let primary_status: i32 = 0i32
+
+    if !primary_finished {
+        let d_in: i32 = match try et_sys.posix.dup(0i32) {
+            .Ok(f) => f,
+            .Err(_) => -1i32,
+        }
+        let d_out: i32 = match try et_sys.posix.dup(1i32) {
+            .Ok(f) => f,
+            .Err(_) => -1i32,
+        }
+        let d_err: i32 = match try et_sys.posix.dup(2i32) {
+            .Ok(f) => f,
+            .Err(_) => -1i32,
+        }
+        if d_in >= 0i32 && d_out >= 0i32 && d_err >= 0i32 {
+            passenger = .Some(Passenger.new(.None, d_in, d_out, d_err, false))
+        } else {
+            if d_in >= 0i32 { et_sys.posix.close_quiet(d_in) }
+            if d_out >= 0i32 { et_sys.posix.close_quiet(d_out) }
+            if d_err >= 0i32 { et_sys.posix.close_quiet(d_err) }
+            primary_finished = true
+        }
+    }
+
+    if args.ctl {
+        pending.push(OutboundPkt {
+            header: et_core.proto.TerminalPacketType.TerminalInfo.to_u8(),
+            payload: control.size.encode(),
+        })
+        if args.command is .Some(c) {
+            if !c.is_empty() {
+                queue_input_chunks(mut pending, std.bytes.of_str("$c\n"))
+            }
+        }
+    } else if args.command is .Some(c) {
+        if !c.is_empty() {
+            let line: str = if args.no_exit { "$c\n" } else { "$c; exit\n" }
+            queue_input_chunks(mut pending, std.bytes.of_str(line))
+        }
+    }
+
+    let raw_tty: bool = passenger.is_some() && et_sys.posix.isatty(0i32)
+    let raw_state: et_bin.sys.RawTermState = if raw_tty {
+        et_bin.sys.tty_enter_raw(0i32)
+    } else {
+        et_bin.sys.RawTermState { fd: 0i32, active: false, saved: Vec.new<u8>() }
+    }
+    let sig_fd: i32 = match try et_bin.sys.signals_init(et_bin.sys.SignalMask {
+        int_term: true,
+        winch: raw_tty,
+        hup: true,
+    }) {
+        .Ok(sfd) => sfd,
+        .Err(_) => -1i32,
+    }
+
+    let has_tracker: bool = saved_name.is_some()
+    let tracker_name: str = match saved_name {
+        .Some(sn) => sn.clone(),
+        .None => "",
+    }
+    let tracker: et_bin.session_store.TitleTracker =
+        et_bin.session_store.TitleTracker.new(saved_dir, tracker_name, id)
+
+    // Notify `-f` / `--ctl` parent that listeners & session are live!
+    let _rd: Result<(), et_bin.sys.MsgError> = try et_bin.local_daemon.ready()
+
+    let clock: et_bin.keepalive_clock.KeepaliveClock =
+        et_bin.keepalive_clock.KeepaliveClock.new(args.keepalive, std.perf.now_ns())
+    let retry_ns: u64 = 0u64
+    let backoff_attempt: u32 = 0u32
+    let remote_ended: bool = false
+    let result_code: i32 = 0i32
+    let running: bool = true
+    let scratch: Vec<u8> = Vec.filled<u8>(PASSENGER_BUF_SIZE, 0u8)
+    let esc_at_bol: bool = true
+    let esc_pending: bool = false
+
+    while running {
+        let now_ns: u64 = std.perf.now_ns()
+
+        // 1. Check signals.
+        let sflags: i32 = et_bin.sys.signals_take_flags()
+        if (sflags & (et_bin.sys.SIG_FLAG_INT | et_bin.sys.SIG_FLAG_TERM | et_bin.sys.SIG_FLAG_HUP)) != 0i32 {
+            if stopping_ns.is_none() {
+                stopping_ns = .Some(now_ns)
+                pending.clear()
+                if args.close_on_hangup {
+                    pending.push(OutboundPkt {
+                        header: et_core.proto.TerminalPacketType.TerminalClose.to_u8(),
+                        payload: Vec.new<u8>(),
+                    })
+                }
+                passenger = match move passenger {
+                    .Some(p) => {
+                        p.read_input = false
+                        .Some(move p)
+                    }
+                    .None => .None,
+                }
+            }
+        }
+
+        // 2. Accept new mux / ctl peers.
+        if prepared.mux is .Some(m) {
+            while peers.len() < MAX_CLIENTS {
+                match try m.accept() {
+                    .Ok(.Some(cfd)) => {
+                        let pid: u32 = next_peer_id
+                        next_peer_id += 1u32
+                        peers.push(Peer.new(pid, cfd, false))
+                    }
+                    _ => break,
+                }
+            }
+        }
+        if prepared.ctl is .Some(c) {
+            while peers.len() < MAX_CLIENTS {
+                match try c.accept() {
+                    .Ok(.Some(cfd)) => {
+                        let pid: u32 = next_peer_id
+                        next_peer_id += 1u32
+                        peers.push(Peer.new(pid, cfd, true))
+                    }
+                    _ => break,
+                }
+            }
+        }
+
+        // 3. Service connected local peers (flush replies, decode frames, receive SCM_RIGHTS fds).
+        let pi: u64 = 0u64
+        while pi < peers.len() {
+            let p_alive: bool = peers[pi].alive
+            if !p_alive {
+                pi += 1u64
+                continue
+            }
+            let pfd: i32 = peers[pi].fd
+            let flush_res: Result<u64, et_bin.sys.MsgError> =
+                try et_bin.local_ipc.flush_nonblock(pfd, mut peers[pi].output)
+            if flush_res.is_err() {
+                peers[pi].close_fds()
+                pi += 1u64
+                continue
+            }
+
+            if peers[pi].closing {
+                let expired: bool = now_ns >= peers[pi].started_ns
+                    && (now_ns - peers[pi].started_ns) > et_bin.local_ipc.TIMEOUT_NS
+                if peers[pi].output.len() == 0u64 || expired {
+                    peers[pi].close_fds()
+                }
+                pi += 1u64
+                continue
+            }
+
+            if !peers[pi].attached
+                && now_ns >= peers[pi].started_ns
+                && (now_ns - peers[pi].started_ns) > et_bin.local_ipc.TIMEOUT_NS
+            {
+                peers[pi].close_fds()
+                pi += 1u64
+                continue
+            }
+
+            if peers[pi].attached {
+                // Detect passenger control socket EOF.
+                let one: Vec<u8> = [0u8]
+                match try et_sys.posix.read_raw(pfd, mut one.items.slice_mut(0u64, 1u64)) {
+                    .Ok(0u64) => {
+                        let dead_pid: u32 = peers[pi].id
+                        peers[pi].close_fds()
+                        passenger = match move passenger {
+                            .Some(pass) => {
+                                if pass.peer_id == .Some(dead_pid) {
+                                    if pass.has_marker {
+                                        pass.orphaned = true
+                                        pass.read_input = false
+                                        pass.queued.clear()
+                                        .Some(move pass)
+                                    } else {
+                                        pass.close()
+                                        idle_ns = now_ns
+                                        .None
+                                    }
+                                } else {
+                                    .Some(move pass)
+                                }
+                            }
+                            .None => .None,
+                        }
+                    }
+                    .Ok(_) => {
+                        peers[pi].close_fds()
+                    }
+                    .Err(e) => {
+                        if e.errno_code != 11i32 && e.errno_code != 35i32 && e.errno_code != 4i32 {
+                            peers[pi].close_fds()
+                        }
+                    }
+                }
+                pi += 1u64
+                continue
+            }
+
+            if peers[pi].has_pending_session {
+                let got_err: bool = false
+                while peers[pi].fds.len() < 3u64 {
+                    match try et_bin.sys.recv_fd_mux(pfd) {
+                        .Ok(rfd) => peers[pi].fds.push(rfd),
+                        .Err(e) => {
+                            if e.errno_code == 11i32 || e.errno_code == 35i32 {
+                                break
+                            }
+                            got_err = true
+                            break
+                        }
+                    }
+                }
+                if got_err {
+                    peers[pi].close_fds()
+                    pi += 1u64
+                    continue
+                }
+                if peers[pi].fds.len() == 3u64 {
+                    let req_id: u32 = peers[pi].pending_req_id
+                    let cmd_str: str = peers[pi].pending_cmd.clone()
+                    peers[pi].has_pending_session = false
+                    if passenger.is_some()
+                        || args.no_remote_command
+                        || pending.len() + 16u64 > MAX_PENDING_PKTS
+                    {
+                        for fi: u64 in 0u64..peers[pi].fds.len() {
+                            et_sys.posix.close_quiet(peers[pi].fds[fi])
+                        }
+                        peers[pi].fds.clear()
+                        let _q: bool = peers[pi].queue_reply(
+                            et_bin.local_mux.failure_frame(req_id, "shared shell unavailable or busy"),
+                        )
+                    } else {
+                        let f0: i32 = peers[pi].fds[0u64]
+                        let f1: i32 = peers[pi].fds[1u64]
+                        let f2: i32 = peers[pi].fds[2u64]
+                        peers[pi].fds.clear()
+                        let pid: u32 = peers[pi].id
+                        let pass: Passenger = Passenger.new(.Some(pid), f0, f1, f2, !cmd_str.is_empty())
+                        let _q: bool = peers[pi].queue_reply(
+                            et_bin.local_mux.words_frame([et_bin.local_mux.OPENED, req_id, pid]),
+                        )
+                        peers[pi].attached = true
+                        if pass.has_marker {
+                            let wrapped: str = pass.marker.command(cmd_str)
+                            queue_input_chunks(mut pending, std.bytes.of_str(wrapped))
+                        }
+                        passenger = .Some(move pass)
+                        idle_ns = now_ns
+                    }
+                }
+                pi += 1u64
+                continue
+            }
+
+            // Try reading one complete frame from this peer.
+            match try peers[pi].reader.poll_frame(pfd) {
+                .Ok(.Some(frame)) => {
+                    peers[pi].started_ns = now_ns
+                    if peers[pi].control {
+                        let opcode: u8 = frame[0u64]
+                        let fv: [u8] = frame.view_of()
+                        let body: [u8] = fv[5u64..fv.len]
+                        if (opcode == 1u8 || opcode == 2u8 || opcode == 7u8)
+                            && pending.len() + 16u64 > MAX_PENDING_PKTS
+                        {
+                            let _q: bool = peers[pi].queue_reply(
+                                et_bin.local_ipc.control_frame(65u8, std.bytes.of_str("input queue full; retry later")),
+                            )
+                        } else {
+                            match try control.handle_request(opcode, body, conn.connected()) {
+                                .Ok((reply, action)) => {
+                                    let _q: bool = peers[pi].queue_reply(reply)
+                                    match move action {
+                                        .None => {}
+                                        .Input { bytes } => queue_input_chunks(mut pending, bytes),
+                                        .Resize { encoded_info } => pending.push(OutboundPkt {
+                                            header: et_core.proto.TerminalPacketType.TerminalInfo.to_u8(),
+                                            payload: move encoded_info,
+                                        }),
+                                        .Kill => {
+                                            if stopping_ns.is_none() {
+                                                stopping_ns = .Some(now_ns)
+                                                pending.clear()
+                                            }
+                                        }
+                                    }
+                                }
+                                .Err(e) => {
+                                    let _q: bool = peers[pi].queue_reply(
+                                        et_bin.local_ipc.control_frame(65u8, std.bytes.of_str(e.message)),
+                                    )
+                                }
+                            }
+                        }
+                        peers[pi].closing = true
+                    } else {
+                        // OpenSSH mux frame (skip 4-byte length prefix).
+                        let body_vec: Vec<u8> = Vec.with_capacity<u8>(frame.len() - 4u64)
+                        let fv: [u8] = frame.view_of()
+                        body_vec.push_bytes(fv[4u64..fv.len])
+                        let dec: et_bin.local_ipc.MuxDecoder = et_bin.local_ipc.MuxDecoder.new(move body_vec)
+                        match try dec.next_u32() {
+                            .Ok(kind) => {
+                                if !peers[pi].hello {
+                                    let ver_ok: bool = match try dec.next_u32() {
+                                        .Ok(4u32) => kind == et_bin.local_mux.HELLO,
+                                        _ => false,
+                                    }
+                                    if !ver_ok {
+                                        peers[pi].close_fds()
+                                    } else {
+                                        peers[pi].hello = true
+                                    }
+                                } else {
+                                    match try dec.next_u32() {
+                                        .Ok(req_id) => {
+                                            if kind == et_bin.local_mux.ALIVE {
+                                                let _q: bool = peers[pi].queue_reply(
+                                                    et_bin.local_mux.words_frame([
+                                                        et_bin.local_mux.ALIVE_REPLY,
+                                                        req_id,
+                                                        et_bin.sys.getpid().to_u32(),
+                                                    ]),
+                                                )
+                                            } else if kind == et_bin.local_mux.TERMINATE {
+                                                let _q: bool = peers[pi].queue_reply(
+                                                    et_bin.local_mux.words_frame([et_bin.local_mux.OK, req_id]),
+                                                )
+                                                if stopping_ns.is_none() {
+                                                    stopping_ns = .Some(now_ns)
+                                                    pending.clear()
+                                                }
+                                            } else if kind == et_bin.local_mux.STOP {
+                                                let _q: bool = peers[pi].queue_reply(
+                                                    et_bin.local_mux.words_frame([et_bin.local_mux.OK, req_id]),
+                                                )
+                                                let m_opt: Option<et_bin.local_ipc.Listener> =
+                                                    std.mem.take<Option<et_bin.local_ipc.Listener>>(mut prepared.mux)
+                                                if move m_opt is .Some(m) {
+                                                    m.close()
+                                                }
+                                            } else if kind == et_bin.local_mux.OPEN_FWD
+                                                || kind == et_bin.local_mux.CLOSE_FWD
+                                            {
+                                                match try et_bin.local_mux.decode_forward(mut dec) {
+                                                    .Ok(fwd_req) => {
+                                                        let ok_fwd: bool = if kind == et_bin.local_mux.OPEN_FWD {
+                                                            match (fwd_req.source, fwd_req.destination) {
+                                                                (.Some(s), .Some(d)) =>
+                                                                    (try forwarder.add_listener(s, d)).is_ok(),
+                                                                _ => false,
+                                                            }
+                                                        } else {
+                                                            match fwd_req.source {
+                                                                .Some(s) => forwarder.cancel_listener(s, fwd_req.destination),
+                                                                .None => false,
+                                                            }
+                                                        }
+                                                        if ok_fwd {
+                                                            let _q: bool = peers[pi].queue_reply(
+                                                                et_bin.local_mux.words_frame([et_bin.local_mux.OK, req_id]),
+                                                            )
+                                                        } else {
+                                                            let emsg: str = if kind == et_bin.local_mux.OPEN_FWD {
+                                                                "failed to open local forward"
+                                                            } else {
+                                                                "no matching local forward to cancel"
+                                                            }
+                                                            let _q: bool = peers[pi].queue_reply(
+                                                                et_bin.local_mux.failure_frame(req_id, emsg),
+                                                            )
+                                                        }
+                                                    }
+                                                    .Err(e) => {
+                                                        let _q: bool = peers[pi].queue_reply(
+                                                            et_bin.local_mux.failure_frame(req_id, e.message),
+                                                        )
+                                                    }
+                                                }
+                                            } else if kind == et_bin.local_mux.NEW_SESSION {
+                                                let parse_ok: Result<(u32, u32, u32, u32, str), et_bin.sys.MsgError> = try {
+                                                    let _reserved: Vec<u8> = dec.next_bytes()?
+                                                    let tty_f: u32 = dec.next_u32()?
+                                                    let x11_f: u32 = dec.next_u32()?
+                                                    let agent_f: u32 = dec.next_u32()?
+                                                    let sub_f: u32 = dec.next_u32()?
+                                                    let _esc_f: u32 = dec.next_u32()?
+                                                    let _term_s: Vec<u8> = dec.next_bytes()?
+                                                    let cmd_s: str = dec.next_str()?
+                                                    (tty_f, x11_f, agent_f, sub_f, cmd_s)
+                                                }
+                                                match parse_ok {
+                                                    .Ok((tty_f, x11_f, agent_f, sub_f, cmd_s)) => {
+                                                        if tty_f == 0u32 {
+                                                            let _q: bool = peers[pi].queue_reply(
+                                                                et_bin.local_mux.failure_frame(req_id, "raw no-PTY mux passengers are unsupported"),
+                                                            )
+                                                        } else if x11_f != 0u32 || agent_f != 0u32 || sub_f != 0u32 {
+                                                            let _q: bool = peers[pi].queue_reply(
+                                                                et_bin.local_mux.failure_frame(req_id, "mux X11/agent/subsystem requests are unsupported"),
+                                                            )
+                                                        } else {
+                                                            peers[pi].has_pending_session = true
+                                                            peers[pi].pending_req_id = req_id
+                                                            peers[pi].pending_cmd = cmd_s
+                                                        }
+                                                    }
+                                                    .Err(e) => {
+                                                        let _q: bool = peers[pi].queue_reply(
+                                                            et_bin.local_mux.failure_frame(req_id, e.message),
+                                                        )
+                                                    }
+                                                }
+                                            } else {
+                                                let _q: bool = peers[pi].queue_reply(
+                                                    et_bin.local_mux.failure_frame(req_id, "unsupported mux request"),
+                                                )
+                                            }
+                                        }
+                                        .Err(_) => peers[pi].close_fds(),
+                                    }
+                                }
+                            }
+                            .Err(_) => peers[pi].close_fds(),
+                        }
+                    }
+                }
+                .Ok(.None) => {}
+                .Err(_) => peers[pi].close_fds(),
+            }
+            pi += 1u64
+        }
+
+        // Compact closed peers.
+        let any_dead: bool = for ci: u64 in 0u64..peers.len() {
+            if !peers[ci].alive {
+                break true
+            }
+        } else {
+            false
+        }
+        if any_dead {
+            let live_peers: Vec<Peer> = Vec.new<Peer>()
+            while peers.len() > 0u64 {
+                if (try peers.pop()) is .Ok(p) {
+                    if p.alive {
+                        live_peers.push(move p)
+                    }
+                }
+            }
+            peers = move live_peers
+        }
+
+        // 4. Pump active passenger (stdout flush, TTY winsize check, stdin read, completion).
+        passenger = match move passenger {
+            .Some(pass) => {
+                if (try et_bin.local_ipc.flush_nonblock(pass.stdout_fd, mut pass.queued)).is_err() {
+                    pass.fail_closed()
+                }
+                if pending.len() < MAX_PENDING_PKTS && stopping_ns.is_none() {
+                    if et_bin.sys.tty_winsize(pass.input_fd()) is .Some(ws) {
+                        if !pass.has_size || pass.last_rows != ws.rows || pass.last_cols != ws.cols {
+                            pass.has_size = true
+                            pass.last_rows = ws.rows
+                            pass.last_cols = ws.cols
+                            let ti: et_core.proto.TerminalInfo = et_core.proto.TerminalInfo {
+                                id: .Some(id.clone()),
+                                row: .Some(ws.rows.to_i32()),
+                                column: .Some(ws.cols.to_i32()),
+                                width: .Some(ws.xpixel.to_i32()),
+                                height: .Some(ws.ypixel.to_i32()),
+                                command: .None,
+                                commandversion: .None,
+                            }
+                            pending.push(OutboundPkt {
+                                header: et_core.proto.TerminalPacketType.TerminalInfo.to_u8(),
+                                payload: ti.encode(),
+                            })
+                        }
+                    }
+                }
+                if pass.read_input && pass.status.is_none() && pending.len() < MAX_PENDING_PKTS {
+                    let ifd: i32 = pass.input_fd()
+                    match try et_sys.posix.read_raw(ifd, mut scratch.items.slice_mut(0u64, PASSENGER_BUF_SIZE)) {
+                        .Ok(0u64) => pass.read_input = false,
+                        .Ok(n) => {
+                            let v: [u8] = scratch.view_of()
+                            let filtered: Vec<u8> = Vec.with_capacity<u8>(n)
+                            let esc_disconnect: bool = false
+                            if escape_byte is .Some(eb) {
+                                if pass.peer_id.is_none() && raw_tty {
+                                    for k: u64 in 0u64..n {
+                                        let b: u8 = v[k]
+                                        if esc_pending {
+                                            esc_pending = false
+                                            if b == 46u8 {
+                                                esc_disconnect = true
+                                                break
+                                            } else if b == eb {
+                                                filtered.push(eb)
+                                                esc_at_bol = false
+                                            } else {
+                                                filtered.push(eb)
+                                                filtered.push(b)
+                                                esc_at_bol = b == 13u8 || b == 10u8
+                                            }
+                                        } else if esc_at_bol && b == eb {
+                                            esc_pending = true
+                                        } else {
+                                            filtered.push(b)
+                                            esc_at_bol = b == 13u8 || b == 10u8
+                                        }
+                                    }
+                                } else {
+                                    filtered.push_bytes(v[0u64..n])
+                                }
+                            } else {
+                                filtered.push_bytes(v[0u64..n])
+                            }
+                            if filtered.len() > 0u64 {
+                                queue_input_chunks(mut pending, filtered)
+                            }
+                            if esc_disconnect {
+                                stopping_ns = .Some(now_ns)
+                                pass.read_input = false
+                            }
+                        }
+                        .Err(e) => {
+                            if e.errno_code != 11i32 && e.errno_code != 35i32 && e.errno_code != 4i32 {
+                                pass.fail_closed()
+                            }
+                        }
+                    }
+                }
+                let done: bool = pass.status.is_some() && pass.queued.len() == 0u64
+                if done {
+                    let st_code: u32 = if pass.failed {
+                        255u32
+                    } else {
+                        match pass.status {
+                            .Some(c) => c,
+                            .None => 255u32,
+                        }
+                    }
+                    let p_peer: Option<u32> = pass.peer_id
+                    pass.close()
+                    if p_peer is .Some(pid) {
+                        for j: u64 in 0u64..peers.len() {
+                            if peers[j].id == pid && peers[j].alive {
+                                let _q: bool = peers[j].queue_reply(
+                                    et_bin.local_mux.words_frame([et_bin.local_mux.EXIT, pid, st_code]),
+                                )
+                                peers[j].closing = true
+                                break
+                            }
+                        }
+                    } else {
+                        primary_finished = true
+                        primary_status = st_code.to_i32()
+                    }
+                    idle_ns = now_ns
+                    .None
+                } else {
+                    .Some(move pass)
+                }
+            }
+            .None => .None,
+        }
+
+        // 5. Exit & ControlPersist checks.
+        if stopping_ns is .Some(st_ns) {
+            let all_flushed: bool = for j: u64 in 0u64..peers.len() {
+                if peers[j].alive && peers[j].output.len() > 0u64 {
+                    break false
+                }
+            } else {
+                true
+            }
+            let timed_out: bool = now_ns >= st_ns && (now_ns - st_ns) > et_bin.local_ipc.TIMEOUT_NS
+            if (pending.len() == 0u64 && !conn.write_pending() && all_flushed) || timed_out {
+                result_code = 0i32
+                running = false
+                break
+            }
+        } else if !args.ctl && et_bin.local_mux.is_master(args) && prepared.mux.is_none() && passenger.is_none() {
+            result_code = primary_status
+            running = false
+            break
+        } else if !args.ctl && et_bin.local_mux.is_master(args) && primary_finished && passenger.is_none() && !args.no_remote_command && !args.background {
+            match args.control_persist {
+                .Some(cp) => {
+                    if !cp.enabled {
+                        result_code = primary_status
+                        running = false
+                        break
+                    }
+                    if cp.seconds > 0u64 && now_ns >= idle_ns && (now_ns - idle_ns) >= cp.seconds * 1_000_000_000u64 {
+                        result_code = primary_status
+                        running = false
+                        break
+                    }
+                }
+                .None => {
+                    result_code = primary_status
+                    running = false
+                    break
+                }
+            }
+        } else if !args.ctl && et_bin.local_mux.is_master(args) && passenger.is_none() {
+            if args.control_persist is .Some(cp) {
+                if cp.enabled && cp.seconds > 0u64 && now_ns >= idle_ns && (now_ns - idle_ns) >= cp.seconds * 1_000_000_000u64 {
+                    result_code = primary_status
+                    running = false
+                    break
+                }
+            }
+        }
+
+        // 6. Forwarder & transport connect/reconnect + packet I/O.
+        forwarder.set_peer_connected(conn.connected())
+        if !conn.connected() {
+            if stopping_ns.is_none() && now_ns >= retry_ns {
+                let rec: i32 = attempt_reconnect_short(mut conn, host, port, id, key, agent_fwd)
+                if rec == 1i32 {
+                    backoff_attempt = 0u32
+                    forwarder.set_peer_connected(true)
+                    clock.alive(std.perf.now_ns())
+                    if saved_name is .Some(sn) {
+                        et_bin.session_store.touch_in_dir(saved_dir, sn, id, et_bin.sys.unix_secs())
+                    }
+                } else if rec < 0i32 {
+                    remote_ended = true
+                    result_code = 0i32
+                    running = false
+                    break
+                } else {
+                    let delay_ms: u32 = et_bin.client.reconnect_backoff_ms(backoff_attempt)
+                    backoff_attempt += 1u32
+                    retry_ns = et_net.deadline_after(std.perf.now_ns(), delay_ms.to_u64() * 1_000_000u64)
+                }
+            }
+        } else {
+            let _fp: Result<u64, et_net.forward.ForwardError> = try forwarder.poll_once(.Some(0u64))
+            while forwarder.pop_outbound() is .Some(fpkt) {
+                let _fw: Result<(), et_net.connection.ConnError> =
+                    try conn.write_packet(fpkt.header(), fpkt.payload())
+            }
+            // Flush queued local input/control packets.
+            let flush_idx: u64 = 0u64
+            while flush_idx < pending.len() {
+                match try conn.write_packet_owned(pending[flush_idx].header, pending[flush_idx].payload) {
+                    .Ok(_) => flush_idx += 1u64,
+                    .Err(.ReplayOwned { err: _ }) => {
+                        // Already admitted to BackedWriter replay history; advance to avoid duplication on reconnect.
+                        flush_idx += 1u64
+                        break
+                    }
+                    .Err(.BeforeReplay { err: _ }) => break,
+                }
+            }
+            if flush_idx > 0u64 {
+                let rest: Vec<OutboundPkt> = Vec.new<OutboundPkt>()
+                for rj: u64 in flush_idx..pending.len() {
+                    let h: u8 = pending[rj].header
+                    let pcopy: Vec<u8> = Vec.with_capacity<u8>(pending[rj].payload.len())
+                    let pv: [u8] = pending[rj].payload.view_of()
+                    pcopy.push_bytes(pv)
+                    rest.push(OutboundPkt { header: h, payload: move pcopy })
+                }
+                pending = move rest
+            }
+
+            // Keepalive ACK / 2-step probe & dead-link verdict.
+            if conn.next_keepalive_ack(et_core.keepalive.AckSide.Initiator, false) is .Some(ack_bytes) {
+                let _ka: Result<(), et_net.connection.ConnError> = try conn.write_packet(
+                    et_core.proto.TerminalPacketType.KeepAlive.to_u8(),
+                    ack_bytes,
+                )
+            } else if clock.probe_due(now_ns) {
+                let ack: [u8; 8] = conn.keepalive_ack()
+                let _ka: Result<(), et_net.connection.ConnError> = try conn.write_packet(
+                    et_core.proto.TerminalPacketType.KeepAlive.to_u8(),
+                    ack,
+                )
+                clock.probe_sent(now_ns)
+            }
+            if clock.dead(now_ns, true) {
+                conn.disconnect()
+                continue
+            }
+
+            // Drain inbound packets from ET transport.
+            let rx_count: u64 = 0u64
+            while rx_count < 128u64 {
+                rx_count += 1u64
+                match try conn.try_read_packet() {
+                    .Ok(.Some(pkt)) => {
+                        clock.alive(std.perf.now_ns())
+                        let hdr: u8 = pkt.header()
+                        if hdr == et_core.proto.TerminalPacketType.TerminalBuffer.to_u8() {
+                            if (try et_core.proto.TerminalBuffer.decode(pkt.payload())) is .Ok(tb) {
+                                if tb.buffer is .Some(data) {
+                                    control.observe_output(data)
+                                    if has_tracker {
+                                        tracker.observe(data, std.perf.now_ns(), et_bin.sys.unix_secs())
+                                    }
+                                    passenger = match move passenger {
+                                        .Some(pass) => {
+                                            if !pass.receive(data) {
+                                                pass.fail_closed()
+                                            }
+                                            .Some(move pass)
+                                        }
+                                        .None => .None,
+                                    }
+                                }
+                            }
+                        } else if hdr == et_core.proto.TerminalPacketType.TerminalExitStatus.to_u8() {
+                            if (try et_core.proto.TerminalExitStatus.decode(pkt.payload())) is .Ok(es) {
+                                result_code = match es.exitcode {
+                                    .Some(c) => c,
+                                    .None => 0i32,
+                                }
+                            }
+                            remote_ended = true
+                        } else if hdr == et_core.proto.TerminalPacketType.TerminalClose.to_u8() {
+                            remote_ended = true
+                            running = false
+                            break
+                        } else if hdr == et_core.proto.TerminalPacketType.KeepAlive.to_u8() {
+                            if et_core.keepalive.decode_ack(pkt.payload()) is .Some(seq) {
+                                conn.acknowledge_delivery(seq)
+                            }
+                        } else if hdr == et_core.proto.TerminalPacketType.PortForwardDestinationRequest.to_u8()
+                            || hdr == et_core.proto.TerminalPacketType.PortForwardDestinationResponse.to_u8()
+                            || hdr == et_core.proto.TerminalPacketType.PortForwardData.to_u8()
+                        {
+                            let _hp: Result<bool, et_net.forward.ForwardError> =
+                                try forwarder.handle_packet(pkt)
+                        }
+                    }
+                    .Ok(.None) => break,
+                    .Err(_) => {
+                        if remote_ended {
+                            running = false
+                        } else {
+                            conn.disconnect()
+                        }
+                        break
+                    }
+                }
+            }
+        }
+
+        if !running {
+            break
+        }
+
+        // 7. Build unified poll set for transport, listeners, peers, passenger, signals.
+        let pfds: Vec<i32> = Vec.new<i32>()
+        let pevs: Vec<i16> = Vec.new<i16>()
+        if conn.connected() && conn.raw_fd() >= 0i32 {
+            pfds.push(conn.raw_fd())
+            pevs.push(et_bin.sys.POLL_IN)
+        }
+        if prepared.mux is .Some(m) {
+            if m.fd >= 0i32 {
+                pfds.push(m.fd)
+                pevs.push(et_bin.sys.POLL_IN)
+            }
+        }
+        if prepared.ctl is .Some(c) {
+            if c.fd >= 0i32 {
+                pfds.push(c.fd)
+                pevs.push(et_bin.sys.POLL_IN)
+            }
+        }
+        for j: u64 in 0u64..peers.len() {
+            if peers[j].alive && peers[j].fd >= 0i32 {
+                let ev: i16 = 0i16
+                if !peers[j].closing {
+                    ev = ev | et_bin.sys.POLL_IN
+                }
+                if peers[j].output.len() > 0u64 {
+                    ev = ev | et_bin.sys.POLL_OUT
+                }
+                if ev != 0i16 {
+                    pfds.push(peers[j].fd)
+                    pevs.push(ev)
+                }
+            }
+        }
+        if passenger is .Some(p) {
+            if p.read_input && p.status.is_none() && pending.len() < MAX_PENDING_PKTS {
+                pfds.push(p.input_fd())
+                pevs.push(et_bin.sys.POLL_IN)
+            }
+            if p.queued.len() > 0u64 {
+                pfds.push(p.stdout_fd)
+                pevs.push(et_bin.sys.POLL_OUT)
+            }
+        }
+        if sig_fd >= 0i32 {
+            pfds.push(sig_fd)
+            pevs.push(et_bin.sys.POLL_IN)
+        }
+        let prevs: Vec<i16> = Vec.filled<i16>(pfds.len(), 0i16)
+        let wait_ms: i32 = if conn.has_buffered_read() || forwarder.has_outbound() || pending.len() > 0u64 {
+            0i32
+        } else if passenger.is_some() {
+            5i32
+        } else {
+            15i32
+        }
+        let _pm: Result<i32, et_bin.sys.BinSysError> =
+            try et_bin.sys.poll_many(pfds, pevs, mut prevs, wait_ms)
+    }
+
+    // Drain any remaining passenger output & peer replies before exit.
+    if has_tracker {
+        tracker.flush(et_bin.sys.unix_secs())
+    }
+    if move passenger is .Some(pass) {
+        let _fl: Result<u64, et_bin.sys.MsgError> =
+            try et_bin.local_ipc.flush_nonblock(pass.stdout_fd, mut pass.queued)
+        if pass.peer_id is .Some(pid) {
+            let st_code: u32 = if result_code < 0i32 { 255u32 } else { result_code.to_u32() }
+            for j: u64 in 0u64..peers.len() {
+                if peers[j].id == pid && peers[j].alive {
+                    let _q: bool = peers[j].queue_reply(
+                        et_bin.local_mux.words_frame([et_bin.local_mux.EXIT, pid, st_code]),
+                    )
+                    break
+                }
+            }
+        }
+        pass.close()
+    }
+    for j: u64 in 0u64..peers.len() {
+        if peers[j].alive {
+            let _fl: Result<u64, et_bin.sys.MsgError> =
+                try et_bin.local_ipc.flush_nonblock(peers[j].fd, mut peers[j].output)
+            peers[j].close_fds()
+        }
+    }
+    raw_state.restore()
+    prepared.close()
+    if args.ctl {
+        let reason: str = if stopping_ns.is_some() {
+            "shutdown was requested"
+        } else if remote_ended {
+            "the remote session ended (server no longer has it)"
+        } else {
+            "the connection closed"
+        }
+        if args.session_name is .Some(sname) {
+            if remote_ended && stopping_ns.is_none() && !args.no_persist {
+                let _rm: bool = et_bin.session_store.remove_if_matches_in_dir(saved_dir, sname, id)
+            }
+            let _tb: Result<(), et_bin.sys.MsgError> =
+                try et_bin.local_control.tombstone(sname, .Some(reason))
+        }
+    }
+    forwarder.close()
+    conn.close()
+    result_code
+}

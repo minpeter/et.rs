@@ -1,0 +1,279 @@
+/// Reconnectable X11 forwarding primitives (EternalTerminal #935):
+/// synthetic `MIT-MAGIC-COOKIE-1` generation, untrusted timeout, incremental
+/// setup header auth-cookie rewriting (LE & BE), request validation, and
+/// `Xauthority` `FamilyWild` wire encoding.
+namespace et_net.x11
+
+pub const X11_FORWARD_PREFIX: str = "et-x11:"
+pub const X11_FORWARD_TOKEN_SIZE: u64 = 32u64
+pub const X11_AUTH_PROTOCOL: str = "MIT-MAGIC-COOKIE-1"
+pub const X11_COOKIE_SIZE: u64 = 16u64
+pub const X11_UNTRUSTED_TIMEOUT_NS: u64 = 20u64 * 60u64 * 1_000_000_000u64
+
+priv const X11_PROTOCOL_MAJOR_VERSION: u16 = 11u16
+priv const X11_SETUP_HEADER_LEN: u64 = 12u64
+priv const X11_AUTH_PROTOCOL_LEN: u64 = 18u64
+priv const X11_COOKIE_OFFSET: u64 = 32u64
+
+@derive(std.Eq, std.Show, Copy)
+pub struct X11SetupRejected {}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct X11RequestError {}
+
+@derive(std.Eq)
+pub struct X11Forward {
+    pub endpoint: et_core.proto.SocketEndpoint,
+    pub destination: str,
+    pub local_cookie: [u8; 16],
+    pub proxy_cookie: [u8; 16],
+    pub screen: i32,
+    /// `.None` for trusted (`-Y`); `.Some(deadline_ns)` for untrusted (`-X`).
+    pub expires_ns: Option<u64>,
+}
+
+@derive(std.Eq)
+pub struct ValidatedX11Request {
+    pub destination: str,
+    pub cookie: [u8; 16],
+    pub screen: i32,
+}
+
+/// Incremental rewriter that authenticates the remote X11 setup packet's synthetic
+/// proxy cookie in constant time and rewrites it in place to `local_cookie` before
+/// any bytes reach the local X server.
+pub struct X11Setup {
+    priv proxy_cookie: [u8; 16],
+    priv local_cookie: [u8; 16],
+    priv expires_ns: Option<u64>,
+    priv pending: Vec<u8>,
+    priv complete: bool,
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+}
+
+/// Generate a random 16-byte `MIT-MAGIC-COOKIE-1` value via `std.sys.Random`.
+pub fn generate_cookie() -> [u8; 16] needs { std.sys.Random } fails { std.os.Errno } {
+    let raw: Vec<u8> = std.sys.Random.bytes(X11_COOKIE_SIZE)?
+    let out: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < X11_COOKIE_SIZE {
+        out[i] = raw[i]
+        i += 1u64
+    }
+    out
+}
+
+/// Generate a synthetic `et-x11:<32 alnum>` destination identifier.
+pub fn generate_destination() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let alphabet: [u8] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+    let raw: Vec<u8> = std.sys.Random.bytes(X11_FORWARD_TOKEN_SIZE)?
+    let out: Vec<u8> = std.bytes.of_str(X11_FORWARD_PREFIX)
+    let i: u64 = 0u64
+    while i < X11_FORWARD_TOKEN_SIZE {
+        let idx: u64 = raw[i].to_u64() % alphabet.len
+        out.push(alphabet[idx])
+        i += 1u64
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(out.len())
+    b.push_bytes(out)
+    b.into_str_lossy()
+}
+
+/// Construct a new `X11Forward` with a fresh synthetic destination token and proxy cookie.
+pub fn X11Forward.generate(
+    endpoint: et_core.proto.SocketEndpoint,
+    local_cookie: [u8; 16],
+    screen: i32,
+    trusted: bool,
+) -> X11Forward needs { std.sys.Random } fails { std.os.Errno } {
+    let destination: str = generate_destination()?
+    let proxy_cookie: [u8; 16] = generate_cookie()?
+    let expires_ns: Option<u64> = if trusted {
+        .None
+    } else {
+        .Some(et_net.deadline_after(std.perf.now_ns(), X11_UNTRUSTED_TIMEOUT_NS))
+    }
+    X11Forward {
+        endpoint: endpoint.clone(),
+        destination,
+        local_cookie,
+        proxy_cookie,
+        screen,
+        expires_ns,
+    }
+}
+
+pub fn X11Forward.is_expired(f: X11Forward, now_ns: u64) -> bool {
+    match f.expires_ns {
+        .Some(exp) => now_ns >= exp,
+        .None => false,
+    }
+}
+
+pub fn is_valid_x11_destination(destination: str) -> bool {
+    let bytes: [u8] = destination
+    let prefix: [u8] = X11_FORWARD_PREFIX
+    if bytes.len != prefix.len + X11_FORWARD_TOKEN_SIZE {
+        return false
+    }
+    if !std.slice.eq<u8>(bytes[0u64..prefix.len], prefix) {
+        return false
+    }
+    let i: u64 = prefix.len
+    while i < bytes.len {
+        if !is_ascii_alnum(bytes[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Validate a client's `X11ForwardRequest` on the server, matching upstream rules.
+pub fn validate_x11_request(
+    request: et_core.proto.X11ForwardRequest,
+    no_shell: bool,
+) -> ValidatedX11Request fails { X11RequestError } {
+    if no_shell {
+        fail X11RequestError {}
+    }
+    let destination: str = match request.destination {
+        .Some(d) => d.clone(),
+        .None => fail X11RequestError {},
+    }
+    let cookie_vec: Vec<u8> = match request.cookie {
+        .Some(c) => c.clone(),
+        .None => fail X11RequestError {},
+    }
+    let screen: i32 = match request.screen {
+        .Some(s) => s,
+        .None => 0i32,
+    }
+    if cookie_vec.len() != X11_COOKIE_SIZE
+        || screen < 0i32
+        || screen > 65535i32
+        || !is_valid_x11_destination(destination)
+    {
+        fail X11RequestError {}
+    }
+    let cookie: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < X11_COOKIE_SIZE {
+        cookie[i] = cookie_vec[i]
+        i += 1u64
+    }
+    ValidatedX11Request {
+        destination,
+        cookie,
+        screen,
+    }
+}
+
+pub fn X11Setup.new(forward: X11Forward) -> X11Setup {
+    X11Setup {
+        proxy_cookie: forward.proxy_cookie,
+        local_cookie: forward.local_cookie,
+        expires_ns: forward.expires_ns,
+        pending: Vec.new<u8>(),
+        complete: false,
+    }
+}
+
+pub fn X11Setup.is_complete(s: X11Setup) -> bool {
+    s.complete
+}
+
+priv fn read_u16_order(buf: [u8], offset: u64, little: bool) -> u16 {
+    if little {
+        buf[offset].to_u16() | (buf[offset + 1u64].to_u16() << 8u16)
+    } else {
+        (buf[offset].to_u16() << 8u16) | buf[offset + 1u64].to_u16()
+    }
+}
+
+/// Feed inbound bytes from a remote X11 client.
+/// - `Ok(.None)`: still buffering the X11 setup header/auth.
+/// - `Ok(.Some(bytes))`: authenticated bytes (with proxy cookie rewritten in place to `local_cookie`).
+/// - `Err(X11SetupRejected)`: invalid header, bad cookie, or expired untrusted tunnel.
+pub fn X11Setup.rewrite(
+    mut s: X11Setup,
+    data: [u8],
+) -> Option<Vec<u8>> fails { X11SetupRejected } {
+    if s.complete {
+        let out: Vec<u8> = Vec.with_capacity<u8>(data.len)
+        out.push_bytes(data)
+        return .Some(move out)
+    }
+    s.pending.push_bytes(data)
+    if s.pending.len() < X11_SETUP_HEADER_LEN {
+        return .None
+    }
+    let order: u8 = s.pending[0]
+    let little: bool = if order == 108u8 { // 'l'
+        true
+    } else if order == 66u8 { // 'B'
+        false
+    } else {
+        fail X11SetupRejected {}
+    }
+    let pview: [u8] = s.pending.view_of()
+    if read_u16_order(pview, 2u64, little) != X11_PROTOCOL_MAJOR_VERSION
+        || read_u16_order(pview, 6u64, little).to_u64() != X11_AUTH_PROTOCOL_LEN
+        || read_u16_order(pview, 8u64, little).to_u64() != X11_COOKIE_SIZE
+    {
+        fail X11SetupRejected {}
+    }
+    if s.pending.len() < X11_COOKIE_OFFSET + X11_COOKIE_SIZE {
+        return .None
+    }
+    let proto_slice: [u8] =
+        s.pending.view_range(X11_SETUP_HEADER_LEN, X11_SETUP_HEADER_LEN + X11_AUTH_PROTOCOL_LEN)
+    let expected_proto: [u8] = X11_AUTH_PROTOCOL
+    let cookie_slice: [u8] =
+        s.pending.view_range(X11_COOKIE_OFFSET, X11_COOKIE_OFFSET + X11_COOKIE_SIZE)
+    let expired: bool = match s.expires_ns {
+        .Some(exp) => std.perf.now_ns() >= exp,
+        .None => false,
+    }
+    if !std.slice.eq<u8>(proto_slice, expected_proto)
+        || !et_core.crypto.constant_time_eq(cookie_slice, s.proxy_cookie)
+        || expired
+    {
+        fail X11SetupRejected {}
+    }
+    let i: u64 = 0u64
+    while i < X11_COOKIE_SIZE {
+        s.pending[X11_COOKIE_OFFSET + i] = s.local_cookie[i]
+        i += 1u64
+    }
+    s.complete = true
+    .Some(std.mem.take<Vec<u8>>(mut s.pending))
+}
+
+priv fn push_xauth_field(mut out: Vec<u8>, bytes: [u8]) {
+    let len: u16 = bytes.len.to_u16()
+    out.push(((len >> 8u16) & 0xffu16).to_u8())
+    out.push((len & 0xffu16).to_u8())
+    out.push_bytes(bytes)
+}
+
+/// Encode one `Xauthority` `FamilyWild` (`0xffff`) wire entry for `display` and `cookie`.
+pub fn encode_xauthority_entry(display: str, cookie: [u8]) -> Vec<u8> {
+    let disp_bytes: [u8] = display
+    let proto_bytes: [u8] = X11_AUTH_PROTOCOL
+    let out: Vec<u8> =
+        Vec.with_capacity<u8>(2u64 + 8u64 + disp_bytes.len + proto_bytes.len + cookie.len)
+    out.push(0xffu8)
+    out.push(0xffu8)
+    let empty: [u8] = ""
+    push_xauth_field(mut out, empty)
+    push_xauth_field(mut out, disp_bytes)
+    push_xauth_field(mut out, proto_bytes)
+    push_xauth_field(mut out, cookie)
+    out
+}

@@ -1,0 +1,273 @@
+/// Safe re-exec daemonization for `-f` (background) and `--ctl` (detached control session)
+/// using a private same-user Unix readiness socket (`ET_RS_LOCAL_DAEMON_STATUS`).
+namespace et_bin.local_daemon
+
+priv const CHILD_ENV: str = "ET_RS_LOCAL_DAEMON_STATUS"
+priv const STARTUP_TIMEOUT_NS: u64 = 45_000_000_000u64
+
+priv fn hex_nonce() -> str needs { std.sys.Random, et_bin.sys.EtBinSys } {
+    let raw: Vec<u8> = match try et_core.crypto.random_bytes(8u64) {
+        .Ok(b) => move b,
+        .Err(_) => {
+            let p: i32 = et_bin.sys.getpid()
+            return "pid$p"
+        }
+    }
+    let hex: str = "0123456789abcdef"
+    let out: Vec<u8> = Vec.with_capacity<u8>(16u64)
+    for i: u64 in 0u64..8u64 {
+        let b: u8 = raw[i]
+        out.push(hex.byte((b >> 4u8).to_u64() & 15u64))
+        out.push(hex.byte(b.to_u64() & 15u64))
+    }
+    et_bin.sys.bytes_to_str_lossy(out)
+}
+
+priv fn temp_root() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("TMPDIR") is .Some(t) {
+        if !t.is_empty() {
+            if t.ends_with("/") && t.len() > 1u64 {
+                return t[0u64..t.len() - 1u64].clone()
+            }
+            return t
+        }
+    }
+    "/tmp"
+}
+
+priv fn default_ctl_name(host_raw: str) -> str needs { std.sys.Random, et_bin.sys.EtBinSys } {
+    let parsed: et_cli.host.ParsedHostString = et_cli.host.parse_host_string(host_raw)
+    let clean: Vec<u8> = Vec.new<u8>()
+    let limit: u64 = std.num.min<u64>(parsed.host.len(), 40u64)
+    for i: u64 in 0u64..limit {
+        let b: u8 = parsed.host.byte(i)
+        let ok: bool = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 46u8
+            || b == 95u8
+            || b == 45u8
+        clean.push(if ok { b } else { 45u8 })
+    }
+    // Trim non-alphanumeric edges.
+    let start: u64 = 0u64
+    let end: u64 = clean.len()
+    while start < end {
+        let b: u8 = clean[start]
+        let alnum: bool = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+        if alnum { break }
+        start += 1u64
+    }
+    while end > start {
+        let b: u8 = clean[end - 1u64]
+        let alnum: bool = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+        if alnum { break }
+        end -= 1u64
+    }
+    let prefix: str = if start < end {
+        let v: [u8] = clean.view_of()
+        et_bin.sys.bytes_to_str_lossy(v[start..end])
+    } else {
+        "anonymous"
+    }
+    "$prefix-${hex_nonce()}"
+}
+
+/// If `-f` or `--ctl` is active in the parent process, re-exec ourselves in the background
+/// and wait for the readiness status byte before exiting.
+/// Returns `.Some(exit_code)` in the parent, `.None` to continue execution in the child or foreground.
+pub fn prepare(
+    mut parsed: et_cli.client.ClientArgs,
+    raw_args: [str],
+) -> Option<i32> needs {
+    std.sys.Env,
+    std.sys.Random,
+    et_bin.sys.EtBinSys,
+    et_sys.posix.EtSys,
+} fails { et_bin.sys.MsgError } {
+    if parsed.print_config
+        || parsed.ssh_version
+        || parsed.list_sessions
+        || parsed.kill_named.is_some()
+    {
+        return .None
+    }
+    if parsed.ctl && parsed.session_name.is_none() {
+        let chosen: str = match parsed.attach {
+            .Some(att) => att.clone(),
+            .None => {
+                let h: str = match parsed.host {
+                    .Some(hr) => hr.clone(),
+                    .None => "anonymous",
+                }
+                default_ctl_name(h)
+            }
+        }
+        parsed.session_name = .Some(chosen)
+    }
+    if !(parsed.ctl || parsed.background) || parsed.control_command.is_some() {
+        return .None
+    }
+    if std.sys.Env.var(CHILD_ENV).is_some() {
+        et_bin.sys.close_inherited_fds(2i32)
+        return .None
+    }
+
+    let dir: str = "${temp_root()}/et-ready-${hex_nonce()}"
+    et_bin.local_ipc.private_dir(dir)?
+    let sock_path: str = "$dir/status"
+    let listener: et_bin.local_ipc.Listener = et_bin.local_ipc.Listener.bind(sock_path)?
+
+    let exe_path: str = match try et_bin.sys.self_exe() {
+        .Ok(p) => p,
+        .Err(e) => {
+            listener.close()
+            et_bin.sys.unlink_path("$dir/.et-lock")
+            et_bin.sys.rmdir_path(dir)
+            fail et_bin.sys.msg_err("failed locating current executable (errno ${e.errno_code})")
+        }
+    }
+
+    let argv: Vec<str> = Vec.new<str>()
+    argv.push(exe_path)
+    argv.push("client")
+    if parsed.ctl && parsed.attach.is_none() {
+        if parsed.session_name is .Some(sn) {
+            argv.push("--name")
+            argv.push(sn.clone())
+        }
+    }
+    for i: u64 in 0u64..raw_args.len {
+        argv.push(raw_args[i].clone())
+    }
+
+    let _se: Result<(), et_bin.sys.BinSysError> = try et_bin.sys.setenv_str(CHILD_ENV, sock_path)
+    let spawn_res: Result<et_bin.sys.SpawnedProc, et_bin.sys.BinSysError> = try et_bin.sys.spawn_exec(
+        argv,
+        et_bin.sys.STDIO_INHERIT,
+        et_bin.sys.STDIO_INHERIT,
+        et_bin.sys.STDIO_INHERIT,
+        false,
+    )
+    et_bin.sys.unsetenv_str(CHILD_ENV)
+
+    let child: et_bin.sys.SpawnedProc = match spawn_res {
+        .Ok(p) => p,
+        .Err(e) => {
+            listener.close()
+            et_bin.sys.unlink_path("$dir/.et-lock")
+            et_bin.sys.rmdir_path(dir)
+            fail et_bin.sys.msg_err("spawning background client failed (errno ${e.errno_code})")
+        }
+    }
+
+    let deadline: u64 = et_net.deadline_after(std.perf.now_ns(), STARTUP_TIMEOUT_NS)
+    let startup_err: Option<str> = .None
+    while true {
+        match try listener.accept() {
+            .Ok(.Some(cfd)) => {
+                let status_dl: u64 = et_net.deadline_after(std.perf.now_ns(), et_bin.local_ipc.TIMEOUT_NS)
+                let bytes: Vec<u8> = et_bin.sys.read_all_fd_limited(cfd, 8192u64, .Some(status_dl))
+                et_sys.posix.close_quiet(cfd)
+                if bytes.len() == 0u64 {
+                    startup_err = .Some("empty daemon startup response")
+                } else if bytes[0u64] == 0u8 {
+                    startup_err = .None
+                } else {
+                    let v: [u8] = bytes.view_of()
+                    let msg: str = et_bin.sys.bytes_to_str_lossy(v[1u64..bytes.len()])
+                    startup_err = .Some("background client startup failed: $msg")
+                }
+                break
+            }
+            .Ok(.None) => {}
+            .Err(e) => {
+                startup_err = .Some("accepting daemon readiness connection: ${e.message}")
+                break
+            }
+        }
+        if et_bin.sys.waitpid_nohang(child.pid).is_some() {
+            startup_err = .Some("background client exited before readiness")
+            break
+        }
+        if std.perf.now_ns() >= deadline {
+            startup_err = .Some("background client startup timed out")
+            break
+        }
+        et_bin.sys.sleep_ms(10u32)
+    }
+
+    if startup_err.is_some() {
+        et_bin.sys.kill_pid(child.pid, et_bin.sys.SIG_KILL)
+        let _w: Result<i32, et_bin.sys.BinSysError> = try et_bin.sys.waitpid_blocking(child.pid)
+    }
+
+    listener.close()
+    et_bin.sys.unlink_path("$dir/.et-lock")
+    et_bin.sys.rmdir_path(dir)
+
+    if startup_err is .Some(msg) {
+        fail et_bin.sys.msg_err(msg)
+    }
+
+    if parsed.ctl {
+        let name: str = match parsed.session_name {
+            .Some(n) => n.clone(),
+            .None => "anonymous",
+        }
+        let sock: str = match parsed.ctl_socket {
+            .Some(p) => p.clone(),
+            .None => {
+                let cdir: str = et_bin.local_control.control_dir()?
+                "$cdir/$name.sock"
+            }
+        }
+        et_bin.sys.write_stdout_str("et control session: $name\ncontrol socket: $sock\n")
+    }
+    .Some(0i32)
+}
+
+/// Detach the re-exec child into its own session and redirect stdio to `/dev/null`
+/// after SSH authentication completes.
+pub fn detach() needs { std.sys.Env, et_bin.sys.EtBinSys } {
+    if std.sys.Env.var(CHILD_ENV).is_some() {
+        let _ss: Result<(), et_bin.sys.BinSysError> = try et_bin.sys.setsid()
+        et_bin.sys.redirect_stdio_devnull()
+    }
+}
+
+/// Notify the parent `-f`/`--ctl` process that the session is ready and clear the env marker.
+pub fn ready() needs { std.sys.Env, et_bin.sys.EtBinSys, et_sys.posix.EtSys } fails { et_bin.sys.MsgError } {
+    if std.sys.Env.var(CHILD_ENV) is .Some(path) {
+        if !path.is_empty() {
+            let fd: i32 = et_bin.local_ipc.connect(path)?
+            let ok_byte: Vec<u8> = [0u8]
+            let _w: Result<(), et_sys.posix.SysError> = try et_bin.sys.write_all_fd(fd, ok_byte)
+            et_sys.posix.close_quiet(fd)
+        }
+        et_bin.sys.unsetenv_str(CHILD_ENV)
+    }
+}
+
+/// Best-effort error report back to the parent `-f`/`--ctl` process.
+pub fn failed(message: str) needs { std.sys.Env, et_bin.sys.EtBinSys, et_sys.posix.EtSys } {
+    if std.sys.Env.var(CHILD_ENV) is .Some(path) {
+        if !path.is_empty() {
+            if et_bin.local_ipc.connect_raw(path) is .Ok(fd) {
+                let raw_msg: Vec<u8> = std.bytes.of_str(message)
+                let keep: u64 = std.num.min<u64>(raw_msg.len(), 8191u64)
+                let out: Vec<u8> = Vec.with_capacity<u8>(1u64 + keep)
+                out.push(1u8)
+                let v: [u8] = raw_msg.view_of()
+                out.push_bytes(v[0u64..keep])
+                let _w: Result<(), et_sys.posix.SysError> = try et_bin.sys.write_all_fd(fd, out)
+                et_sys.posix.close_quiet(fd)
+            }
+        }
+        et_bin.sys.unsetenv_str(CHILD_ENV)
+    }
+}

@@ -1,0 +1,219 @@
+/// `etterminal` argument parser, matching `et-bin/src/terminal.rs` and upstream `TerminalMain.cpp`.
+namespace et_cli.terminal
+
+pub const DEFAULT_DST_PORT: u16 = 2022u16
+
+pub const TERMINAL_HELP: str = "Usage: etterminal [OPTIONS]\n\nStart an Eternal Terminal session process.\n\nOptions:\n      --serverfifo <PATH>      Unix router socket path\n  -v, --verbose [LEVEL]        Verbosity level [default: 0]\n      --idpasskey <KEY>        Session id/passkey pair\n      --idpasskeyfile <PATH>   Read id/passkey pair from file\n  -l, --logdir <DIR>           Base directory for log files\n      --logtostdout            Write log to stdout\n      --jump                   Run as a jumphost relay to --dsthost/--dstport\n      --dsthost <HOST>         Destination host when --jump is set\n      --dstport <PORT>         Destination port when --jump is set [default: 2022]\n  -V, --version                Print version\n  -h, --help                   Print help\n"
+
+@derive(std.Eq)
+pub struct TerminalArgs {
+    pub serverfifo: Option<str>,
+    pub verbose: u8,
+    pub idpasskey: Option<str>,
+    pub idpasskeyfile: Option<str>,
+    pub session_child: bool,
+    pub ready_socket: Option<str>,
+    pub logdir: Option<str>,
+    pub logtostdout: bool,
+    pub jump: bool,
+    pub dsthost: Option<str>,
+    pub dstport: u16,
+}
+
+priv fn default_terminal_args() -> TerminalArgs {
+    TerminalArgs {
+        serverfifo: .None,
+        verbose: 0u8,
+        idpasskey: .None,
+        idpasskeyfile: .None,
+        session_child: false,
+        ready_socket: .None,
+        logdir: .None,
+        logtostdout: false,
+        jump: false,
+        dsthost: .None,
+        dstport: DEFAULT_DST_PORT,
+    }
+}
+
+/// Parse `etterminal` arguments starting with `argv[0]`.
+pub fn TerminalArgs.try_parse_from(values: [str]) -> TerminalArgs fails { et_cli.CliError } {
+    if values.len() <= 1u64 {
+        let empty: Vec<str> = Vec.new<str>()
+        return TerminalArgs.parse_args(empty)?
+    }
+    let slice: Vec<str> = Vec.with_capacity<str>(values.len() - 1u64)
+    for i: u64 in 1u64..values.len() {
+        slice.push(values[i].clone())
+    }
+    TerminalArgs.parse_args(slice)?
+}
+
+/// Parse `etterminal` arguments without `argv[0]`.
+pub fn TerminalArgs.parse_args(args: [str]) -> TerminalArgs fails { et_cli.CliError } {
+    let out: TerminalArgs = default_terminal_args()
+    let argc: u64 = args.len()
+    let i: u64 = 0u64
+
+    while i < argc {
+        let tok: str = args[i].clone()
+        let tlen: u64 = tok.len()
+        if tlen < 2u64 || tok.byte(0u64) != 45u8 {
+            fail et_cli.CliError.UnexpectedArgument { argument: tok }
+        }
+        if tok == "--" {
+            if i + 1u64 < argc {
+                fail et_cli.CliError.UnexpectedArgument { argument: args[i + 1u64].clone() }
+            }
+            break
+        }
+
+        if tok.byte(1u64) == 45u8 {
+            let body: str = tok[2u64..tlen].clone()
+            let name: str = ""
+            let inline_val: Option<str> = .None
+            if et_cli.find_byte(body, 61u8) is .Some(eq) {
+                name = body[0u64..eq].clone()
+                inline_val = .Some(body[eq + 1u64..body.len()].clone())
+            } else {
+                name = body
+            }
+
+            if name == "help" {
+                fail et_cli.CliError.DisplayHelp { text: TERMINAL_HELP }
+            } else if name == "version" {
+                fail et_cli.CliError.DisplayVersion { text: et_cli.LONG_VERSION }
+            } else if name == "session-child" {
+                if inline_val is .Some(_) {
+                    fail et_cli.CliError.InvalidValue {
+                        message: "--session-child does not take a value",
+                    }
+                }
+                out.session_child = true
+            } else if name == "logtostdout" {
+                if inline_val is .Some(_) {
+                    fail et_cli.CliError.InvalidValue {
+                        message: "--logtostdout does not take a value",
+                    }
+                }
+                out.logtostdout = true
+            } else if name == "jump" {
+                if inline_val is .Some(_) {
+                    fail et_cli.CliError.InvalidValue { message: "--jump does not take a value" }
+                }
+                out.jump = true
+            } else if name == "serverfifo"
+                || name == "verbose"
+                || name == "idpasskey"
+                || name == "idpasskeyfile"
+                || name == "ready-socket"
+                || name == "logdir"
+                || name == "dsthost"
+                || name == "dstport"
+            {
+                let v: str = match inline_val {
+                    .Some(s) => s,
+                    .None => {
+                        if i + 1u64 >= argc {
+                            fail et_cli.CliError.MissingValue { option: "--$name" }
+                        }
+                        i += 1u64
+                        args[i].clone()
+                    },
+                }
+                if name == "serverfifo" {
+                    out.serverfifo = .Some(v)
+                } else if name == "verbose" {
+                    let .Some(lv) = et_cli.parse_u8_exact(v) else {
+                        fail et_cli.CliError.InvalidValue { message: "invalid --verbose: $v" }
+                    }
+                    out.verbose = lv
+                } else if name == "idpasskey" {
+                    out.idpasskey = .Some(v)
+                } else if name == "idpasskeyfile" {
+                    out.idpasskeyfile = .Some(v)
+                } else if name == "ready-socket" {
+                    out.ready_socket = .Some(v)
+                } else if name == "logdir" {
+                    out.logdir = .Some(v)
+                } else if name == "dsthost" {
+                    out.dsthost = .Some(v)
+                } else if name == "dstport" {
+                    let .Some(p) = et_cli.parse_u16_exact(v) else {
+                        fail et_cli.CliError.InvalidValue { message: "invalid --dstport: $v" }
+                    }
+                    out.dstport = p
+                }
+            } else {
+                fail et_cli.CliError.UnknownOption { option: "--$name" }
+            }
+        } else {
+            let b: u8 = tok.byte(1u64)
+            let rest: Option<str> = if tlen > 2u64 {
+                .Some(tok[2u64..tlen].clone())
+            } else {
+                .None
+            }
+            if b == 104u8 && rest is .None {
+                fail et_cli.CliError.DisplayHelp { text: TERMINAL_HELP }
+            } else if b == 86u8 && rest is .None {
+                fail et_cli.CliError.DisplayVersion { text: et_cli.VERSION }
+            } else if b == 108u8 {
+                let v: str = match rest {
+                    .Some(s) => s,
+                    .None => {
+                        if i + 1u64 >= argc {
+                            fail et_cli.CliError.MissingValue { option: "-l" }
+                        }
+                        i += 1u64
+                        args[i].clone()
+                    },
+                }
+                out.logdir = .Some(v)
+            } else if b == 118u8 {
+                // Accept `-v 2`, `-v2`, or repeatable `-v` / `-vvv`.
+                if rest is .Some(r) {
+                    if et_cli.parse_u8_exact(r) is .Some(lv) {
+                        out.verbose = lv
+                    } else {
+                        let all_v: bool = for j: u64 in 0u64..r.len() {
+                            if r.byte(j) != 118u8 {
+                                break false
+                            }
+                        } else {
+                            true
+                        }
+                        if all_v {
+                            let added: u64 = out.verbose.to_u64() + 1u64 + r.len()
+                            out.verbose = if added > 255u64 { 255u8 } else { added.to_u8() }
+                        } else {
+                            fail et_cli.CliError.InvalidValue { message: "invalid -v: $r" }
+                        }
+                    }
+                } else if i + 1u64 < argc && et_cli.parse_u8_exact(args[i + 1u64]) is .Some(lv) {
+                    i += 1u64
+                    out.verbose = lv
+                } else {
+                    if out.verbose < 255u8 {
+                        out.verbose += 1u8
+                    }
+                }
+            } else {
+                fail et_cli.CliError.UnknownOption { option: tok }
+            }
+        }
+        i += 1u64
+    }
+
+    if out.idpasskey is .Some(_) && out.idpasskeyfile is .Some(_) {
+        fail et_cli.CliError.Conflict {
+            message: "--idpasskey cannot be combined with --idpasskeyfile",
+        }
+    }
+    if out.ready_socket is .Some(_) && !out.session_child {
+        fail et_cli.CliError.Conflict {
+            message: "--ready-socket requires --session-child",
+        }
+    }
+    out
+}

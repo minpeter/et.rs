@@ -1,0 +1,2609 @@
+/// Server runtime for `etserver`:
+/// - TCP listener binding (IPv4/IPv6 + ephemeral port 0 discovery) and local Unix router
+/// - Single-flight coordinator loop on `PoolTasks` with immediate finished-handler reaping (`#946`)
+/// - Complete ET v6 server handshake (legacy + challenge/`ConnectAuth`, `reset_intent`/`resetProof`,
+///   `RETRY_LATER` within `recovery_grace_ns`, `ptyactive` resume, single-flight recovery)
+/// - Reverse port forwarding (`-R`), X11 forwarding (`#935`), `TERMINAL_SOCKET_CONNECT` (`#934`),
+///   superseded registration teardown (`#942`), and binary-safe jumphost `-T` pipe mode (`#944`)
+namespace et_server.runtime
+
+pub const MAX_PRE_AUTH_CONNECTIONS: u64 = 64u64
+pub const MAX_SESSION_LISTENERS: u64 = 64u64
+pub const INITIALIZATION_TIMEOUT_NS: u64 = 8_000_000_000u64
+
+priv const ACCEPT_WAKE_TOKEN: u64 = 1u64
+priv const ACCEPT_FIRST_LISTENER_TOKEN: u64 = 10u64
+priv const ACCEPT_POLL_TIMEOUT_NS: u64 = 250_000_000u64
+priv const WAIT_POLL_STEP_MS: u64 = 2u64
+
+/// Configuration for binding and running an `etserver` `Runtime`.
+@derive(std.Eq, std.Show)
+pub struct ServerConfig {
+    pub port: u16 = 2022u16,
+    pub bind_ip: Option<str> = .None,
+    pub router_path: Option<str> = .None,
+    pub backlog: i32 = et_net.DEFAULT_LISTEN_BACKLOG,
+    pub disconnect_timeout_seconds: i32 = 0i32,
+    pub recovery_grace_ns: u64 = et_core.RECOVERY_GRACE_NS,
+    pub xauthority_dir: Option<str> = .None,
+}
+
+/// Errors produced when binding or starting the server runtime.
+@derive(std.Eq, std.Show)
+pub enum ServerError {
+    Router { err: et_server.router.RouterError },
+    Registration { err: et_server.registry.RegistrationError },
+    Session { err: et_server.session.SessionError },
+    Io { kind: std.sys.IoKind, path: str },
+}
+
+/// Error produced during session initialization (`TermInit`, reverse tunnels, startup ACK).
+@derive(std.Eq, std.Show)
+pub struct InitError {
+    pub message: str,
+}
+
+priv enum LifecycleEvent {
+    Accepted { fd: i32 },
+    HandlerFinished { handler_id: u64 },
+    Router { event: et_server.router.RouterEvent },
+    SessionEnded { identity: et_server.registry.RegistrationIdentity },
+    Shutdown,
+}
+
+@derive(Copy)
+priv struct WakeFds {
+    router_wake_w: i32,
+    accept_wake_w: i32,
+}
+
+priv struct RawSocketTracker {
+    fds: Map<u64, i32>,
+}
+
+priv linear struct HandlerTaskEntry {
+    id: u64,
+    task: std.tasks.Task<(), std.tasks.NoError>,
+}
+
+priv linear struct RuntimeCore {
+    registry: std.sync.Shared<std.sync.Mutex<et_server.registry.Registry>>,
+    sessions: std.sync.Shared<std.sync.Mutex<et_server.session.SessionTable>>,
+    raw_sockets: std.sync.Shared<std.sync.Mutex<RawSocketTracker>>,
+    wake_fds: std.sync.Shared<std.sync.Mutex<WakeFds>>,
+    shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+    state_seq: std.sync.Shared<std.sync.Atomic<u64>>,
+    handler_count: std.sync.Shared<std.sync.Atomic<u64>>,
+    pre_auth_count: std.sync.Shared<std.sync.Atomic<u64>>,
+    router_cmd_sink: std.sync.Sink<et_server.router.RouterCommand>,
+    lifecycle_sink: std.sync.Sink<LifecycleEvent>,
+    started_ns: u64,
+    recovery_grace_ns: u64,
+    disconnect_timeout_seconds: i32,
+    xauthority_dir: Option<str>,
+    tcp_addrs: Vec<std.sys.SocketAddr>,
+    router_path: str,
+}
+
+/// Thread-safe handle to a bound/running `Runtime` (`linear`: call `release(move h)`).
+pub linear struct RuntimeHandle {
+    priv core: RuntimeCore,
+}
+
+/// Bound `etserver` runtime ready to execute via `Runtime.run(move rt)`.
+/// Linear: consume via `Runtime.run(move rt)` or `Runtime.close(move rt)`.
+pub linear struct Runtime {
+    priv core: RuntimeCore,
+    priv tcp_fds: Vec<i32>,
+    priv router: et_server.router.BoundRouter,
+    priv router_wake_r: i32,
+    priv accept_wake_r: i32,
+    priv router_cmd_ch: std.sync.Channel<et_server.router.RouterCommand>,
+    priv router_event_ch: std.sync.Channel<et_server.router.RouterEvent>,
+    priv router_event_sink: std.sync.Sink<et_server.router.RouterEvent>,
+    priv lifecycle_ch: std.sync.Channel<LifecycleEvent>,
+}
+
+priv struct ConnectDecision {
+    challenge: Vec<u8>,
+    key: [u8; 32],
+    rtt_ns: u64,
+}
+
+// ── Shared Core & Helper Primitives ──────────────────────────────────────────
+
+priv fn signal_wake(fd: i32) needs { std.os.Libc } {
+    if fd >= 0i32 {
+        let b: [u8; 1] = [1u8]
+        let _w: Result<u64, std.os.Errno> = try et_net.send_raw(fd, b)
+    }
+}
+
+priv fn drain_wake(fd: i32) needs { std.os.Libc } {
+    let buf: [u8; 64] = [0u8; 64]
+    while true {
+        let res: Result<u64, std.os.Errno> = try et_net.recv_raw(fd, mut buf)
+        match res {
+            .Ok(0u64) => break,
+            .Ok(_) => continue,
+            .Err(_) => break,
+        }
+    }
+}
+
+priv fn bump_state_seq(seq: view std.sync.Shared<std.sync.Atomic<u64>>) {
+    let _prev: u64 = std.sync.Shared.with(seq, { a =>
+        a.fetch_add(1u64, std.sync.Ordering.Release)
+    })
+}
+
+priv fn RuntimeCore.share(c: RuntimeCore) -> RuntimeCore {
+    let xa: Option<str> = match c.xauthority_dir {
+        .Some(d) => .Some(d.clone()),
+        .None => .None,
+    }
+    RuntimeCore {
+        registry: c.registry.share(),
+        sessions: c.sessions.share(),
+        raw_sockets: c.raw_sockets.share(),
+        wake_fds: c.wake_fds.share(),
+        shutdown: c.shutdown.share(),
+        state_seq: c.state_seq.share(),
+        handler_count: c.handler_count.share(),
+        pre_auth_count: c.pre_auth_count.share(),
+        router_cmd_sink: c.router_cmd_sink.share(),
+        lifecycle_sink: c.lifecycle_sink.share(),
+        started_ns: c.started_ns,
+        recovery_grace_ns: c.recovery_grace_ns,
+        disconnect_timeout_seconds: c.disconnect_timeout_seconds,
+        xauthority_dir: move xa,
+        tcp_addrs: c.tcp_addrs.clone(),
+        router_path: c.router_path.clone(),
+    }
+}
+
+priv fn wake_pair_raw() -> (i32, i32) needs { std.sys.Unix } fails { std.sys.IoError } {
+    let (r_fd, w_fd): (std.os.Fd, std.os.Fd) = et_net.local_ipc.wake_pair()?
+    (std.os.into_raw(move r_fd), std.os.into_raw(move w_fd))
+}
+
+priv fn RuntimeCore.release(
+    move c: RuntimeCore,
+) needs { std.os.Libc, et_sys.posix.EtSys } {
+    let RuntimeCore {
+        registry,
+        sessions,
+        raw_sockets,
+        wake_fds,
+        shutdown,
+        state_seq,
+        handler_count,
+        pre_auth_count,
+        router_cmd_sink,
+        lifecycle_sink,
+        started_ns: _,
+        recovery_grace_ns: _,
+        disconnect_timeout_seconds: _,
+        xauthority_dir: _,
+        tcp_addrs: _,
+        router_path: _,
+    } = move c
+    router_cmd_sink.release()
+    lifecycle_sink.release()
+    std.sync.Shared.release_atomic<u64>(move pre_auth_count)
+    std.sync.Shared.release_atomic<u64>(move handler_count)
+    std.sync.Shared.release_atomic<u64>(move state_seq)
+    std.sync.Shared.release_atomic<bool>(move shutdown)
+    std.sync.Shared.release_mutex_with(move wake_fds, { move w =>
+        if w.router_wake_w >= 0i32 {
+            et_sys.posix.close_quiet(w.router_wake_w)
+        }
+        if w.accept_wake_w >= 0i32 {
+            et_sys.posix.close_quiet(w.accept_wake_w)
+        }
+    })
+    std.sync.Shared.release_mutex(move raw_sockets)
+    std.sync.Shared.release_mutex_with(move sessions, { move s =>
+        s.close_all()
+    })
+    std.sync.Shared.release_mutex_with(move registry, { move r =>
+        r.close_all()
+    })
+}
+
+priv fn RuntimeCore.send_router_cmd(
+    c: RuntimeCore,
+    move cmd: et_server.router.RouterCommand,
+) needs { std.os.Libc } {
+    let _s: Result<(), std.sync.SendError<et_server.router.RouterCommand>> =
+        c.router_cmd_sink.try_send(move cmd)
+    let wake_w: i32 = std.sync.Shared.with_mutex(c.wake_fds, { mut w => w.router_wake_w })
+    signal_wake(wake_w)
+}
+
+priv fn RuntimeCore.wake_accept(c: RuntimeCore) needs { std.os.Libc } {
+    let wake_w: i32 = std.sync.Shared.with_mutex(c.wake_fds, { mut w => w.accept_wake_w })
+    signal_wake(wake_w)
+}
+
+priv fn RuntimeCore.shutdown_all_raw_sockets(c: RuntimeCore) needs { std.os.Libc } {
+    std.sync.Shared.with_mutex(c.raw_sockets, { mut tr =>
+        let ids: Vec<u64> = tr.fds.keys()
+        let i: u64 = 0u64
+        while i < ids.len() {
+            if tr.fds.get_view(ids[i]) is .Some(fd) {
+                if fd >= 0i32 {
+                    let _sd: Result<(), std.os.Errno> = try et_net.shutdown_both_raw(fd)
+                }
+            }
+            i += 1u64
+        }
+    })
+}
+
+priv fn RuntimeCore.trigger_shutdown(c: RuntimeCore) needs { std.os.Libc } {
+    let was_shut: bool = std.sync.Shared.with(c.shutdown, { a =>
+        a.swap(true, std.sync.Ordering.AcqRel)
+    })
+    if was_shut {
+        return
+    }
+    std.sync.Shared.with_mutex(c.sessions, { mut s =>
+        s.shutdown_all()
+    })
+    c.shutdown_all_raw_sockets()
+    c.send_router_cmd(et_server.router.RouterCommand.Shutdown)
+    c.wake_accept()
+    let _ls: Result<(), std.sync.SendError<LifecycleEvent>> =
+        c.lifecycle_sink.try_send(LifecycleEvent.Shutdown)
+    bump_state_seq(c.state_seq)
+}
+
+// ── TermInit Builder ─────────────────────────────────────────────────────────
+
+/// Build the local `TERMINAL_INIT` protobuf sent to `etterminal` from an authenticated
+/// client `InitialPayload` and merged environment key/value pairs.
+/// Rejects `no_pty && no_shell` and `no_pty` with an empty command.
+pub fn terminal_init_from_payload(
+    environment: [(str, str)],
+    payload: et_core.proto.InitialPayload,
+) -> et_core.proto.TermInit fails { InitError } {
+    let pipe_mode: bool = payload.no_pty == .Some(true)
+    let no_shell: bool = payload.no_shell == .Some(true)
+    if pipe_mode && no_shell {
+        fail InitError { message: "no_pty and no_shell cannot both be set" }
+    }
+    let cmd_str: str = match payload.command {
+        .Some(c) => c.clone(),
+        .None => "",
+    }
+    if pipe_mode && cmd_str.is_empty() {
+        fail InitError { message: "no_pty requires a non-empty command" }
+    }
+    let names: Vec<str> = Vec.with_capacity<str>(environment.len)
+    let values: Vec<str> = Vec.with_capacity<str>(environment.len)
+    let i: u64 = 0u64
+    while i < environment.len {
+        let pair: (str, str) = environment[i]
+        names.push(pair.0.clone())
+        values.push(pair.1.clone())
+        i += 1u64
+    }
+    let had_rev: Option<bool> =
+        if !payload.reversetunnels.is_empty() || payload.x11.is_some() {
+            .Some(true)
+        } else {
+            .None
+        }
+    et_core.proto.TermInit {
+        environmentnames: move names,
+        environmentvalues: move values,
+        no_pty: if pipe_mode { .Some(true) } else { .None },
+        command: if pipe_mode { .Some(cmd_str) } else { .None },
+        no_shell: if no_shell { .Some(true) } else { .None },
+        hadreversetunnels: had_rev,
+        disconnect_timeout_seconds: payload.disconnect_timeout_seconds,
+        flowcontrol: payload.flowcontrol,
+    }
+}
+
+// ── RuntimeHandle Public API ─────────────────────────────────────────────────
+
+pub fn RuntimeHandle.share(h: RuntimeHandle) -> RuntimeHandle {
+    RuntimeHandle { core: h.core.share() }
+}
+
+pub fn RuntimeHandle.release(
+    move h: RuntimeHandle,
+) needs { std.os.Libc, et_sys.posix.EtSys } {
+    let RuntimeHandle { core } = move h
+    core.release()
+}
+
+pub fn RuntimeHandle.local_addr(h: RuntimeHandle) -> std.sys.SocketAddr {
+    h.core.tcp_addrs[0]
+}
+
+pub fn RuntimeHandle.tcp_addresses(h: RuntimeHandle) -> Vec<std.sys.SocketAddr> {
+    h.core.tcp_addrs.clone()
+}
+
+pub fn RuntimeHandle.router_path(h: RuntimeHandle) -> str {
+    h.core.router_path.clone()
+}
+
+pub fn RuntimeHandle.is_registered(h: RuntimeHandle, id: str) -> bool {
+    std.sync.Shared.with_mutex(h.core.registry, { mut r =>
+        r.get(id).is_some()
+    })
+}
+
+pub fn RuntimeHandle.registration(
+    h: RuntimeHandle,
+    id: str,
+) -> Option<et_server.registry.Registration> {
+    std.sync.Shared.with_mutex(h.core.registry, { mut r =>
+        r.get(id)
+    })
+}
+
+pub fn RuntimeHandle.session_state(
+    h: RuntimeHandle,
+    id: str,
+) -> Option<et_server.session.SessionState> {
+    std.sync.Shared.with_mutex(h.core.sessions, { mut s =>
+        s.state(id)
+    })
+}
+
+pub fn RuntimeHandle.handler_count(h: RuntimeHandle) -> u64 {
+    std.sync.Shared.with(h.core.handler_count, { a =>
+        a.load(std.sync.Ordering.Acquire)
+    })
+}
+
+pub fn RuntimeHandle.send_packet(
+    h: RuntimeHandle,
+    id: str,
+    header: u8,
+    payload: [u8],
+) needs { std.os.Libc, et_sys.posix.EtSys } fails { et_server.session.SessionError } {
+    let active_opt: Option<et_server.session.ActiveSessionHandle> =
+        std.sync.Shared.with_mutex(h.core.sessions, { mut s =>
+            s.active(id)
+        })
+    let .Some(active) = move active_opt else {
+        fail et_server.session.SessionError.NotActive
+    }
+    let res: Result<(), et_server.session.SessionError> =
+        try active.send_packet(header, payload)
+    active.release()
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e,
+    }
+}
+
+pub fn RuntimeHandle.shutdown(h: RuntimeHandle) needs { std.os.Libc } {
+    h.core.trigger_shutdown()
+}
+
+priv fn sleep_poll_step() needs { std.tasks.Tasks } {
+    let _s: Result<(), std.tasks.Cancelled> =
+        try std.tasks.sleep(std.time.millis(WAIT_POLL_STEP_MS.to_i64()))
+}
+
+pub fn RuntimeHandle.wait_registered(
+    h: RuntimeHandle,
+    id: str,
+    timeout_ns: u64,
+) -> bool needs { std.tasks.Tasks } {
+    let deadline: u64 = et_net.deadline_after(std.perf.now_ns(), timeout_ns)
+    while true {
+        if h.is_registered(id) {
+            return true
+        }
+        if std.perf.now_ns() >= deadline {
+            return false
+        }
+        sleep_poll_step()
+    }
+    false
+}
+
+pub fn RuntimeHandle.wait_disconnected(
+    h: RuntimeHandle,
+    id: str,
+    timeout_ns: u64,
+) -> bool needs { std.tasks.Tasks } {
+    let deadline: u64 = et_net.deadline_after(std.perf.now_ns(), timeout_ns)
+    while true {
+        if !h.is_registered(id) && h.session_state(id).is_none() {
+            return true
+        }
+        if std.perf.now_ns() >= deadline {
+            return false
+        }
+        sleep_poll_step()
+    }
+    false
+}
+
+pub fn RuntimeHandle.wait_for_state(
+    h: RuntimeHandle,
+    id: str,
+    expected: et_server.session.SessionState,
+    timeout_ns: u64,
+) -> bool needs { std.tasks.Tasks } {
+    let deadline: u64 = et_net.deadline_after(std.perf.now_ns(), timeout_ns)
+    while true {
+        if h.session_state(id) == .Some(expected) {
+            return true
+        }
+        if std.perf.now_ns() >= deadline {
+            return false
+        }
+        sleep_poll_step()
+    }
+    false
+}
+
+pub fn RuntimeHandle.wait_handler_count(
+    h: RuntimeHandle,
+    expected: u64,
+    timeout_ns: u64,
+) -> bool needs { std.tasks.Tasks } {
+    let deadline: u64 = et_net.deadline_after(std.perf.now_ns(), timeout_ns)
+    while true {
+        if h.handler_count() == expected {
+            return true
+        }
+        if std.perf.now_ns() >= deadline {
+            return false
+        }
+        sleep_poll_step()
+    }
+    false
+}
+
+// ── Runtime Bind & Close ─────────────────────────────────────────────────────
+
+priv fn bind_tcp_listeners(
+    bind_ip: Option<str>,
+    port: u16,
+    backlog: i32,
+) -> (Vec<i32>, Vec<std.sys.SocketAddr>) needs { std.sys.Net, et_sys.posix.EtSys } fails { ServerError } {
+    let primary_addr: std.sys.SocketAddr = match bind_ip {
+        .Some(ip_text) => {
+            if ip_text.is_empty() || ip_text == "*" {
+                std.sys.SocketAddr.unspecified(port)
+            } else {
+                let effective_ip: str = if ip_text == "localhost" || ip_text == "LOCALHOST" {
+                    "127.0.0.1"
+                } else {
+                    ip_text
+                }
+                let parsed: Result<std.sys.SocketAddr, std.Malformed> =
+                    try std.sys.SocketAddr.parse_ip(effective_ip, port)
+                match parsed {
+                    .Ok(a) => a,
+                    .Err(_) => fail ServerError.Io { kind: .Invalid, path: ip_text.clone() },
+                }
+            }
+        }
+        .None => std.sys.SocketAddr.unspecified(port),
+    }
+
+    let primary_fd_obj: std.os.Fd = try {
+        et_net.bind_tcp_with_backlog(primary_addr, backlog)?
+    } catch {
+        e => fail ServerError.Io { kind: e.kind, path: primary_addr.text() }
+    }
+    let primary_fd: i32 = std.os.into_raw(move primary_fd_obj)
+    let nb_res: Result<(), std.sys.IoError> = try et_net.set_nonblocking_raw(primary_fd, true)
+    if nb_res is .Err(e) {
+        et_sys.posix.close_quiet(primary_fd)
+        fail ServerError.Io { kind: e.kind, path: primary_addr.text() }
+    }
+    let actual_port_res: Result<u16, std.sys.IoError> = try et_net.local_port_raw(primary_fd)
+    let actual_port: u16 = match actual_port_res {
+        .Ok(p) => p,
+        .Err(e) => {
+            et_sys.posix.close_quiet(primary_fd)
+            fail ServerError.Io { kind: e.kind, path: primary_addr.text() }
+        }
+    }
+
+    let fds: Vec<i32> = Vec.new<i32>()
+    let addrs: Vec<std.sys.SocketAddr> = Vec.new<std.sys.SocketAddr>()
+    fds.push(primary_fd)
+    addrs.push(primary_addr.with_port(actual_port))
+
+    // For wildcard binds, opportunistically also bind IPv6 on the resolved port.
+    let is_wildcard: bool = match bind_ip {
+        .None => true,
+        .Some(t) => t.is_empty() || t == "*",
+    }
+    if is_wildcard {
+        let v6_addr: std.sys.SocketAddr = std.sys.SocketAddr.unspecified_v6(actual_port)
+        let v6_res: Result<std.os.Fd, std.sys.IoError> =
+            try et_net.bind_tcp_with_backlog(v6_addr, backlog)
+        match move v6_res {
+            .Ok(v6_fd_obj) => {
+                let v6_fd: i32 = std.os.into_raw(move v6_fd_obj)
+                if (try et_net.set_nonblocking_raw(v6_fd, true)).is_ok() {
+                    fds.push(v6_fd)
+                    addrs.push(v6_addr)
+                } else {
+                    et_sys.posix.close_quiet(v6_fd)
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    (move fds, move addrs)
+}
+
+priv fn close_fd_vec(fds: Vec<i32>) needs { et_sys.posix.EtSys } {
+    let i: u64 = 0u64
+    while i < fds.len() {
+        if fds[i] >= 0i32 {
+            et_sys.posix.close_quiet(fds[i])
+        }
+        i += 1u64
+    }
+}
+
+/// Bind TCP listener(s) and the local Unix router socket, returning `(Runtime, RuntimeHandle)`.
+pub fn Runtime.bind(
+    config: ServerConfig,
+) -> (Runtime, RuntimeHandle) needs { std.sys.Net, std.sys.Fs, std.sys.Unix, std.sys.Env, std.sys.Random, std.os.Libc, et_sys.posix.EtSys } fails { ServerError } {
+    let (tcp_fds, tcp_addrs) = bind_tcp_listeners(config.bind_ip, config.port, config.backlog)?
+    let router_path: str = match config.router_path {
+        .Some(p) => {
+            if p.is_empty() { et_server.router.default_router_path() } else { p.clone() }
+        }
+        .None => et_server.router.default_router_path(),
+    }
+
+    let router_res: Result<et_server.router.BoundRouter, et_server.router.RouterError> =
+        try et_server.router.BoundRouter.bind(router_path)
+    let bound_router: et_server.router.BoundRouter = match move router_res {
+        .Ok(r) => move r,
+        .Err(err) => {
+            close_fd_vec(tcp_fds)
+            fail ServerError.Router { err }
+        }
+    }
+
+    let reg_res: Result<et_server.registry.Registry, et_server.registry.RegistrationError> =
+        try et_server.registry.Registry.new()
+    let registry_val: et_server.registry.Registry = match move reg_res {
+        .Ok(r) => move r,
+        .Err(err) => {
+            bound_router.retire()
+            close_fd_vec(tcp_fds)
+            fail ServerError.Registration { err }
+        }
+    }
+
+    let sess_res: Result<et_server.session.SessionTable, et_server.session.SessionError> =
+        try et_server.session.SessionTable.new()
+    let sessions_val: et_server.session.SessionTable = match move sess_res {
+        .Ok(s) => move s,
+        .Err(err) => {
+            registry_val.close_all()
+            bound_router.retire()
+            close_fd_vec(tcp_fds)
+            fail ServerError.Session { err }
+        }
+    }
+
+    let rw_res: Result<(i32, i32), std.sys.IoError> = try wake_pair_raw()
+    let (router_wake_r, router_wake_w): (i32, i32) = match rw_res {
+        .Ok(p) => p,
+        .Err(e) => {
+            sessions_val.close_all()
+            registry_val.close_all()
+            bound_router.retire()
+            close_fd_vec(tcp_fds)
+            fail ServerError.Io { kind: e.kind, path: "router_wake_pair" }
+        }
+    }
+
+    let aw_res: Result<(i32, i32), std.sys.IoError> = try wake_pair_raw()
+    let (accept_wake_r, accept_wake_w): (i32, i32) = match aw_res {
+        .Ok(p) => p,
+        .Err(e) => {
+            et_sys.posix.close_quiet(router_wake_r)
+            et_sys.posix.close_quiet(router_wake_w)
+            sessions_val.close_all()
+            registry_val.close_all()
+            bound_router.retire()
+            close_fd_vec(tcp_fds)
+            fail ServerError.Io { kind: e.kind, path: "accept_wake_pair" }
+        }
+    }
+
+    let router_cmd_ch: std.sync.Channel<et_server.router.RouterCommand> =
+        std.sync.Channel.unbounded<et_server.router.RouterCommand>()
+    let router_cmd_sink: std.sync.Sink<et_server.router.RouterCommand> = router_cmd_ch.sink()
+
+    let router_event_ch: std.sync.Channel<et_server.router.RouterEvent> =
+        std.sync.Channel.unbounded<et_server.router.RouterEvent>()
+    let router_event_sink: std.sync.Sink<et_server.router.RouterEvent> = router_event_ch.sink()
+
+    let lifecycle_ch: std.sync.Channel<LifecycleEvent> =
+        std.sync.Channel.unbounded<LifecycleEvent>()
+    let lifecycle_sink: std.sync.Sink<LifecycleEvent> = lifecycle_ch.sink()
+
+    let xauthority_dir: Option<str> = match config.xauthority_dir {
+        .Some(d) => .Some(d.clone()),
+        .None => .None,
+    }
+    let core: RuntimeCore = RuntimeCore {
+        registry: std.sync.Shared.new_mutex(move registry_val),
+        sessions: std.sync.Shared.new_mutex(move sessions_val),
+        raw_sockets: std.sync.Shared.new_mutex(RawSocketTracker { fds: Map.new<u64, i32>() }),
+        wake_fds: std.sync.Shared.new_mutex(WakeFds { router_wake_w, accept_wake_w }),
+        shutdown: std.sync.Shared.new_atomic<bool>(false),
+        state_seq: std.sync.Shared.new_atomic<u64>(0u64),
+        handler_count: std.sync.Shared.new_atomic<u64>(0u64),
+        pre_auth_count: std.sync.Shared.new_atomic<u64>(0u64),
+        router_cmd_sink: move router_cmd_sink,
+        lifecycle_sink: move lifecycle_sink,
+        started_ns: std.perf.now_ns(),
+        recovery_grace_ns: config.recovery_grace_ns,
+        disconnect_timeout_seconds: config.disconnect_timeout_seconds,
+        xauthority_dir: move xauthority_dir,
+        tcp_addrs: move tcp_addrs,
+        router_path,
+    }
+    let handle: RuntimeHandle = RuntimeHandle { core: core.share() }
+    let rt: Runtime = Runtime {
+        core: move core,
+        tcp_fds: move tcp_fds,
+        router: move bound_router,
+        router_wake_r,
+        accept_wake_r,
+        router_cmd_ch: move router_cmd_ch,
+        router_event_ch: move router_event_ch,
+        router_event_sink: move router_event_sink,
+        lifecycle_ch: move lifecycle_ch,
+    }
+    (move rt, move handle)
+}
+
+/// Tear down an unstarted `Runtime`, closing listeners and retiring the router socket.
+pub fn Runtime.close(
+    move rt: Runtime,
+) needs { std.sys.Fs, std.os.Libc, et_sys.posix.EtSys } {
+    let Runtime {
+        core,
+        tcp_fds,
+        router,
+        router_wake_r,
+        accept_wake_r,
+        router_cmd_ch,
+        router_event_ch,
+        router_event_sink,
+        lifecycle_ch,
+    } = move rt
+    core.trigger_shutdown()
+    close_fd_vec(tcp_fds)
+    et_sys.posix.close_quiet(router_wake_r)
+    et_sys.posix.close_quiet(accept_wake_r)
+    router.retire()
+    router_cmd_ch.release()
+    router_event_sink.release()
+    router_event_ch.release()
+    lifecycle_ch.release()
+    core.release()
+}
+
+// ── Background Accept & Router-Event Forwarder Loops ─────────────────────────
+
+priv fn accept_tcp_nonblock(listener_fd: i32) -> Option<i32> needs { std.sys.Net } {
+    let tmp: std.os.Fd = std.os.from_raw(listener_fd)
+    let res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept_nonblocking(tmp)
+    let _raw: i32 = std.os.into_raw(move tmp)
+    match move res {
+        .Ok(accepted) => .Some(std.os.into_raw(move accepted)),
+        .Err(_) => .None,
+    }
+}
+
+priv fn run_accept_loop(
+    tcp_fds: [i32],
+    wake_r: i32,
+    lifecycle_sink: view std.sync.Sink<LifecycleEvent>,
+    shutdown_flag: view std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Net, std.sys.Poll, std.os.Libc, et_sys.posix.EtSys } {
+    let poller_res: Result<std.sys.Poller, std.sys.IoError> = try std.sys.Poll.open()
+    let poller: std.sys.Poller = match move poller_res {
+        .Ok(p) => move p,
+        .Err(_) => return,
+    }
+    let _rw: Result<(), std.sys.IoError> = try std.sys.Poll.register(
+        mut poller,
+        wake_r,
+        std.sys.Token { raw: ACCEPT_WAKE_TOKEN },
+        std.sys.Interest.of(.Readable),
+    )
+    let i: u64 = 0u64
+    while i < tcp_fds.len {
+        let _rl: Result<(), std.sys.IoError> = try std.sys.Poll.register(
+            mut poller,
+            tcp_fds[i],
+            std.sys.Token { raw: ACCEPT_FIRST_LISTENER_TOKEN + i },
+            std.sys.Interest.of(.Readable),
+        )
+        i += 1u64
+    }
+
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(32u64)
+    let running: bool = true
+    while running {
+        let is_shut: bool = std.sync.Shared.with(shutdown_flag, { a =>
+            a.load(std.sync.Ordering.Acquire)
+        })
+        if is_shut {
+            break
+        }
+        let wait_res: Result<u64, std.sys.IoError> =
+            try std.sys.Poll.wait(mut poller, mut events, .Some(ACCEPT_POLL_TIMEOUT_NS))
+        let count: u64 = match wait_res {
+            .Ok(n) => n,
+            .Err(err) => {
+                if err.is_interrupted() {
+                    continue
+                }
+                break
+            }
+        }
+        let idx: u64 = 0u64
+        while idx < count {
+            let ev: std.sys.PollEvent = events[idx]
+            idx += 1u64
+            let tok: u64 = ev.token.raw
+            if tok == ACCEPT_WAKE_TOKEN {
+                drain_wake(wake_r)
+                let shut_now: bool = std.sync.Shared.with(shutdown_flag, { a =>
+                    a.load(std.sync.Ordering.Acquire)
+                })
+                if shut_now {
+                    running = false
+                    break
+                }
+            } else if tok >= ACCEPT_FIRST_LISTENER_TOKEN {
+                let l_idx: u64 = tok - ACCEPT_FIRST_LISTENER_TOKEN
+                if l_idx < tcp_fds.len {
+                    let lfd: i32 = tcp_fds[l_idx]
+                    let burst: u64 = 0u64
+                    while burst < 32u64 {
+                        let .Some(client_fd) = accept_tcp_nonblock(lfd) else { break }
+                        burst += 1u64
+                        let _nd: Result<(), std.os.Errno> = try et_net.set_sockopt_raw(
+                            client_fd,
+                            std.os.IPPROTO_TCP,
+                            std.os.TCP_NODELAY,
+                            1i32,
+                        )
+                        let _nb: Result<(), et_sys.posix.SysError> =
+                            try et_sys.posix.set_nonblock_raw(client_fd, true)
+                        if lifecycle_sink.try_send(LifecycleEvent.Accepted { fd: client_fd }).is_err()
+                        {
+                            et_sys.posix.close_quiet(client_fd)
+                            running = false
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let _pc: Result<(), std.sys.IoError> = try std.sys.Poll.close(mut poller)
+}
+
+priv fn forward_router_events(
+    router_event_ch: view std.sync.Channel<et_server.router.RouterEvent>,
+    lifecycle_sink: view std.sync.Sink<LifecycleEvent>,
+) {
+    while true {
+        let res: Result<et_server.router.RouterEvent, std.sync.ChannelClosed> =
+            try router_event_ch.recv()
+        match move res {
+            .Ok(event) => {
+                if lifecycle_sink.try_send(LifecycleEvent.Router { event: move event }).is_err() {
+                    break
+                }
+            }
+            .Err(_) => break,
+        }
+    }
+}
+
+// ── Client Handshake, Session Startup, Jumphost & Recovery Handlers ──────────
+
+priv fn reject_client(
+    fd: i32,
+    status: et_core.proto.ConnectStatus,
+    message: str,
+    deadline_ns: u64,
+) needs { std.os.Libc } {
+    let resp: et_core.proto.ConnectResponse = et_net.handshake.response_status_with_software(status)
+    resp.error = .Some(message.clone())
+    let _w: Result<(), et_net.handshake.HandshakeError> =
+        try et_net.handshake.write_response_deadline(fd, resp, deadline_ns)
+}
+
+priv fn send_decision(
+    fd: i32,
+    status: et_core.proto.ConnectStatus,
+    decision: Option<ConnectDecision>,
+    client_id: str,
+    reset_required: bool,
+    reset_salt: Option<Vec<u8>>,
+    deadline_ns: u64,
+) needs { std.os.Libc, et_sys.sodium.Sodium } fails { et_net.handshake.HandshakeError } {
+    let resp: et_core.proto.ConnectResponse = match decision {
+        .Some(dec) => et_net.handshake.server_build_accepted_response(
+            client_id,
+            dec.key,
+            dec.challenge,
+            status,
+            reset_required,
+            reset_salt,
+        )?,
+        .None => et_net.handshake.response_status_with_software(status),
+    }
+    et_net.handshake.write_response_deadline(fd, resp, deadline_ns)?
+}
+
+priv fn send_initial_error(
+    mut conn: et_net.connection.Connection,
+    message: str,
+) needs { std.os.Libc, et_sys.posix.EtSys, et_sys.sodium.Sodium } {
+    let resp: et_core.proto.InitialResponse = et_core.proto.InitialResponse {
+        error: .Some(message.clone()),
+        x11_ready: .None,
+    }
+    let _w: Result<(), et_net.connection.ConnError> = try conn.write_packet(
+        et_core.proto.EtPacketType.InitialResponse.to_u8(),
+        resp.encode(),
+    )
+}
+
+priv fn read_local_packet_with_decoder(
+    fd: i32,
+    mut decoder: et_net.local_ipc.BufferedLocalDecoder,
+    deadline_ns: u64,
+) -> et_core.packet.Packet needs { std.os.Libc } fails { et_net.local_ipc.LocalPacketError } {
+    while true {
+        if decoder.read_from_fd(fd)? is .Some(pkt) {
+            return move pkt
+        }
+        if std.perf.now_ns() >= deadline_ns {
+            fail et_net.local_ipc.LocalPacketError.TimedOut
+        }
+        let poll_res: Result<et_net.PollWaitResult, std.os.Errno> =
+            try et_net.poll_fd_until(fd, std.os.POLLIN, deadline_ns)
+        match poll_res {
+            .Ok(.Ready { revents: _ }) => {}
+            .Ok(.TimedOut) => fail et_net.local_ipc.LocalPacketError.TimedOut,
+            .Err(e) => fail et_net.local_ipc.LocalPacketError.Os { err: e },
+        }
+    }
+    fail et_net.local_ipc.LocalPacketError.Eof
+}
+
+priv fn wait_terminal_startup_ack(
+    term_fd: i32,
+    mut decoder: et_net.local_ipc.BufferedLocalDecoder,
+    core: RuntimeCore,
+    identity: et_server.registry.RegistrationIdentity,
+    deadline_ns: u64,
+) needs { std.os.Libc } fails { InitError } {
+    let pkt_res: Result<et_core.packet.Packet, et_net.local_ipc.LocalPacketError> =
+        try read_local_packet_with_decoder(term_fd, mut decoder, deadline_ns)
+    let pkt: et_core.packet.Packet = match move pkt_res {
+        .Ok(p) => move p,
+        .Err(_) => {
+            let _ok: bool = std.sync.Shared.with_mutex(core.registry, { mut r =>
+                r.set_startup_status(
+                    identity,
+                    et_server.registry.StartupStatus.Failed {
+                        message: "terminal disconnected before startup acknowledgement",
+                    },
+                )
+            })
+            fail InitError { message: "terminal disconnected before startup acknowledgement" }
+        }
+    }
+    let parse_res: Result<Option<str>, et_net.local_ipc.LocalPacketError> =
+        try et_net.local_ipc.parse_status(pkt, et_net.local_ipc.STARTUP_STATUS)
+    match move parse_res {
+        .Ok(.None) => {
+            let _ok: bool = std.sync.Shared.with_mutex(core.registry, { mut r =>
+                r.set_startup_status(identity, et_server.registry.StartupStatus.Ready)
+            })
+        }
+        .Ok(.Some(err_msg)) => {
+            let _ok: bool = std.sync.Shared.with_mutex(core.registry, { mut r =>
+                r.set_startup_status(
+                    identity,
+                    et_server.registry.StartupStatus.Failed { message: err_msg.clone() },
+                )
+            })
+            fail InitError { message: err_msg }
+        }
+        .Err(_) => {
+            let _ok: bool = std.sync.Shared.with_mutex(core.registry, { mut r =>
+                r.set_startup_status(
+                    identity,
+                    et_server.registry.StartupStatus.Failed {
+                        message: "malformed terminal startup status",
+                    },
+                )
+            })
+            fail InitError { message: "malformed terminal startup status" }
+        }
+    }
+}
+
+priv fn upsert_env_pair(mut list: Vec<(str, str)>, move key: str, move val: str) {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i].0 == key {
+            list[i] = (move key, move val)
+            return
+        }
+        i += 1u64
+    }
+    list.push((move key, move val))
+}
+
+priv fn retire_ended_session(
+    core: RuntimeCore,
+    identity: et_server.registry.RegistrationIdentity,
+) needs { std.os.Libc, et_sys.posix.EtSys } {
+    let now_ns: u64 = std.perf.now_ns()
+    let _rm_reg: bool = std.sync.Shared.with_mutex(core.registry, { mut r =>
+        r.remove_identity(identity.clone(), now_ns)
+    })
+    let removed_active: Option<et_server.session.ActiveSessionHandle> =
+        std.sync.Shared.with_mutex(core.sessions, { mut s =>
+            s.remove_identity(identity.clone())
+        })
+    if move removed_active is .Some(h) {
+        h.shutdown()
+        h.release()
+    }
+    bump_state_seq(core.state_seq)
+    let _ev: Result<(), std.sync.SendError<LifecycleEvent>> =
+        core.lifecycle_sink.try_send(LifecycleEvent.SessionEnded { identity: identity.clone() })
+}
+
+priv fn is_portable_env_name(name: str) -> bool {
+    let bytes: [u8] = name
+    if bytes.len == 0u64 {
+        return false
+    }
+    let b0: u8 = bytes[0u64]
+    let first_ok: bool = (b0 >= 65u8 && b0 <= 90u8)
+        || (b0 >= 97u8 && b0 <= 122u8)
+        || b0 == 95u8
+    if !first_ok {
+        return false
+    }
+    let i: u64 = 1u64
+    while i < bytes.len {
+        let b: u8 = bytes[i]
+        let ok: bool = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 95u8
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_unspecified_tcp_bind(ep: et_core.proto.SocketEndpoint) -> bool {
+    if ep.port.is_none() {
+        return false
+    }
+    match ep.name {
+        .Some(h) => h == "0.0.0.0" || h == "::" || h == "[::]" || h == "*",
+        .None => false,
+    }
+}
+
+priv fn random_hex_16() -> str needs { std.sys.Random } fails { InitError } {
+    let raw_res: Result<Vec<u8>, std.os.Errno> = try et_core.crypto.random_bytes(8u64)
+    let raw: Vec<u8> = match move raw_res {
+        .Ok(v) => move v,
+        .Err(_) => fail InitError { message: "failed to generate random directory suffix" },
+    }
+    let hex_chars: [u8] = "0123456789abcdef"
+    let out: Vec<u8> = Vec.with_capacity<u8>(16u64)
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let b: u8 = raw[i]
+        out.push(hex_chars[((b >> 4u8) & 0x0fu8).to_u64()])
+        out.push(hex_chars[(b & 0x0fu8).to_u64()])
+        i += 1u64
+    }
+    let bs: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    bs.push_bytes(out)
+    bs.into_str_lossy()
+}
+
+priv fn create_private_forward_dir(
+    base_dir: Option<str>,
+    owner_uid: u32,
+    owner_gid: u32,
+) -> str needs { std.sys.Random, std.os.Libc, et_sys.posix.EtSys } fails { InitError } {
+    let base: str = match base_dir {
+        .Some(d) => if d.is_empty() { "/tmp" } else { d.clone() },
+        .None => "/tmp",
+    }
+    let attempt: u64 = 0u64
+    while attempt < 16u64 {
+        let suffix: str = random_hex_16()?
+        let dir: str = "$base/et_forward_sock_$suffix"
+        let mk_res: Result<(), et_sys.posix.SysError> = try et_sys.posix.mkdir_mode(dir, 0o700u32)
+        match mk_res {
+            .Ok(_) => {
+                if std.os.current_euid() == .Some(0u32)
+                    && (owner_uid != 0u32 || owner_gid != 0u32)
+                {
+                    if (try et_sys.posix.chown_path(dir, owner_uid, owner_gid)).is_err() {
+                        et_sys.posix.rmdir_quiet(dir)
+                        fail InitError { message: "failed to chown reverse forward socket directory" }
+                    }
+                }
+                return dir
+            }
+            .Err(e) => {
+                if e.errno_code == std.os.EEXIST {
+                    attempt += 1u64
+                    continue
+                }
+                fail InitError { message: "failed to create private reverse forward socket directory" }
+            }
+        }
+    }
+    fail InitError { message: "failed to allocate unique reverse forward socket directory" }
+}
+
+priv fn cleanup_forward_dirs(dirs: [str]) needs { std.os.Libc, et_sys.posix.EtSys } {
+    let i: u64 = 0u64
+    while i < dirs.len {
+        let dir: str = dirs[i]
+        std.os.unlink_quiet("$dir/sock")
+        et_sys.posix.rmdir_quiet(dir)
+        i += 1u64
+    }
+}
+
+priv fn setup_reverse_tunnels(
+    mut forwarder: et_net.forward.ForwardEngine,
+    tunnels: [et_core.proto.PortForwardSourceRequest],
+    owner_uid: u32,
+    owner_gid: u32,
+    base_dir: Option<str>,
+    mut cleanup_dirs: Vec<str>,
+) -> Vec<(str, str)> needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.os.Libc, et_sys.posix.EtSys } fails { InitError } {
+    let env_out: Vec<(str, str)> = Vec.new<(str, str)>()
+    let is_root: bool = std.os.current_euid() == .Some(0u32)
+    let i: u64 = 0u64
+    while i < tunnels.len {
+        let req: et_core.proto.PortForwardSourceRequest = tunnels[i]
+        let .Some(dst) = req.destination else {
+            fail InitError { message: "reverse tunnel missing destination endpoint" }
+        }
+        if req.environmentvariable is .Some(env_name) {
+            if env_name.is_empty() {
+                fail InitError { message: "reverse tunnel environment variable name is empty" }
+            }
+            if req.source.is_some() {
+                fail InitError {
+                    message: "Do not set a source when forwarding named pipes with environment variables",
+                }
+            }
+            if !is_portable_env_name(env_name) {
+                fail InitError { message: "invalid reverse tunnel environment variable name" }
+            }
+            let dir: str = create_private_forward_dir(base_dir, owner_uid, owner_gid)?
+            let sock_path: str = "$dir/sock"
+            let auto_src: et_core.proto.SocketEndpoint = et_core.proto.SocketEndpoint {
+                name: .Some(sock_path.clone()),
+                port: .None,
+            }
+            let info_res: Result<et_net.forward.ListenerInfo, et_net.forward.ForwardError> =
+                try forwarder.add_listener(auto_src, dst)
+            if info_res.is_err() {
+                std.os.unlink_quiet(sock_path)
+                et_sys.posix.rmdir_quiet(dir)
+                fail InitError { message: "failed to bind reverse environment Unix listener" }
+            }
+            if is_root && (owner_uid != 0u32 || owner_gid != 0u32) {
+                if (try et_sys.posix.chown_path(sock_path, owner_uid, owner_gid)).is_err() {
+                    std.os.unlink_quiet(sock_path)
+                    et_sys.posix.rmdir_quiet(dir)
+                    fail InitError { message: "failed to chown reverse environment Unix socket" }
+                }
+            }
+            cleanup_dirs.push(dir)
+            upsert_env_pair(mut env_out, env_name.clone(), sock_path)
+        } else {
+            let .Some(src) = req.source else {
+                fail InitError { message: "A forward needs a source or an environment variable" }
+            }
+            if is_unspecified_tcp_bind(src) {
+                fail InitError { message: "authenticated reverse TCP wildcard bind is not permitted" }
+            }
+            let info_res: Result<et_net.forward.ListenerInfo, et_net.forward.ForwardError> =
+                try forwarder.add_listener(src, dst)
+            let info: et_net.forward.ListenerInfo = match move info_res {
+                .Ok(v) => move v,
+                .Err(_) => fail InitError { message: "failed to bind reverse tunnel listener" },
+            }
+            if is_root && (owner_uid != 0u32 || owner_gid != 0u32) {
+                if info.unix_path is .Some(p) {
+                    let _ch: Result<(), et_sys.posix.SysError> =
+                        try et_sys.posix.chown_path(p, owner_uid, owner_gid)
+                }
+            }
+        }
+        i += 1u64
+    }
+    env_out
+}
+
+priv fn run_jumphost(
+    move conn: et_net.connection.Connection,
+    registration: et_server.registry.Registration,
+    core: RuntimeCore,
+    payload: et_core.proto.InitialPayload,
+    initialization_deadline: u64,
+    rtt_ns: Option<u64>,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.os.Libc, et_sys.posix.EtSys, et_sys.sodium.Sodium } {
+    let identity: et_server.registry.RegistrationIdentity = registration.identity()
+    if std.perf.now_ns() >= initialization_deadline {
+        send_initial_error(mut conn, "jumphost initialization deadline elapsed")
+        conn.close()
+        retire_ended_session(core, identity)
+        return
+    }
+    let term_res: Result<i32, et_server.registry.RegistrationError> =
+        std.sync.Shared.with_mutex(core.registry, { mut r =>
+            try r.clone_stream(identity.clone())
+        })
+    let term_fd: i32 = match term_res {
+        .Ok(fd) => fd,
+        .Err(_) => {
+            send_initial_error(mut conn, "jumphost terminal unavailable")
+            conn.close()
+            retire_ended_session(core, identity)
+            return
+        }
+    }
+    let _nb: Result<(), std.sys.IoError> = try et_net.set_nonblocking_raw(term_fd, true)
+    let local_decoder: et_net.local_ipc.BufferedLocalDecoder =
+        et_net.local_ipc.BufferedLocalDecoder.new()
+    let init_pkt: et_core.packet.Packet = et_core.packet.Packet.new(
+        et_core.proto.TerminalPacketType.JumphostInit.to_u8(),
+        payload.encode(),
+    )
+
+    if registration.startup_ack {
+        let wr_res: Result<(), et_net.local_ipc.LocalPacketError> =
+            try et_net.local_ipc.write_local_packet_deadline(
+                term_fd,
+                init_pkt,
+                initialization_deadline,
+            )
+        if wr_res.is_err() {
+            let _sd: Result<(), std.os.Errno> = try et_net.shutdown_both_raw(term_fd)
+            et_sys.posix.close_quiet(term_fd)
+            send_initial_error(mut conn, "jumphost disconnected during initialization")
+            conn.close()
+            retire_ended_session(core, identity)
+            return
+        }
+        let ack_res: Result<(), InitError> = try wait_terminal_startup_ack(
+            term_fd,
+            mut local_decoder,
+            core,
+            identity,
+            initialization_deadline,
+        )
+        if ack_res is .Err(err) {
+            let _sd: Result<(), std.os.Errno> = try et_net.shutdown_both_raw(term_fd)
+            et_sys.posix.close_quiet(term_fd)
+            send_initial_error(mut conn, err.message)
+            conn.close()
+            retire_ended_session(core, identity)
+            return
+        }
+        let resp_pkt_res: Result<et_core.packet.Packet, et_net.local_ipc.LocalPacketError> =
+            try read_local_packet_with_decoder(term_fd, mut local_decoder, initialization_deadline)
+        let resp_pkt: et_core.packet.Packet = match move resp_pkt_res {
+            .Ok(p) => {
+                if !p.is_encrypted()
+                    && p.header() == et_core.proto.TerminalPacketType.JumphostInit.to_u8()
+                {
+                    move p
+                } else {
+                    et_sys.posix.close_quiet(term_fd)
+                    conn.close()
+                    retire_ended_session(core, identity)
+                    return
+                }
+            }
+            .Err(_) => {
+                et_sys.posix.close_quiet(term_fd)
+                conn.close()
+                retire_ended_session(core, identity)
+                return
+            }
+        }
+        let w_client: Result<(), et_net.connection.ConnError> = try conn.write_packet_live_until(
+            et_core.proto.EtPacketType.InitialResponse.to_u8(),
+            resp_pkt.payload(),
+            initialization_deadline,
+        )
+        if w_client.is_err() {
+            et_sys.posix.close_quiet(term_fd)
+            conn.close()
+            retire_ended_session(core, identity)
+            return
+        }
+        let dec_resp: Result<et_core.proto.InitialResponse, et_core.wire.WireError> =
+            try et_core.proto.InitialResponse.decode(resp_pkt.payload())
+        match move dec_resp {
+            .Ok(ir) => {
+                if ir.error.is_some() {
+                    let hb_dl: u64 = et_net.deadline_after(
+                        std.perf.now_ns(),
+                        et_net.handshake.HANDSHAKE_TIMEOUT_NS,
+                    )
+                    let hb_res: Result<et_core.packet.Packet, et_net.connection.ConnError> =
+                        try conn.read_packet_until(hb_dl)
+                    if hb_res is .Ok(hb) {
+                        if hb.header() == et_core.proto.EtPacketType.Heartbeat.to_u8()
+                            && hb.payload().len == 0u64
+                        {
+                            let _fw: Result<(), et_net.local_ipc.LocalPacketError> =
+                                try et_net.local_ipc.write_local_packet_deadline(
+                                    term_fd,
+                                    et_core.packet.Packet.new(
+                                        et_core.proto.EtPacketType.Heartbeat.to_u8(),
+                                        Vec.new<u8>(),
+                                    ),
+                                    hb_dl,
+                                )
+                        }
+                    }
+                    let _sd: Result<(), std.os.Errno> = try et_net.shutdown_both_raw(term_fd)
+                    et_sys.posix.close_quiet(term_fd)
+                    conn.close()
+                    retire_ended_session(core, identity)
+                    return
+                }
+            }
+            .Err(_) => {
+                let _sd: Result<(), std.os.Errno> = try et_net.shutdown_both_raw(term_fd)
+                et_sys.posix.close_quiet(term_fd)
+                conn.close()
+                retire_ended_session(core, identity)
+                return
+            }
+        }
+    } else {
+        let empty_resp: et_core.proto.InitialResponse = et_core.proto.InitialResponse {}
+        let w_client: Result<(), et_net.connection.ConnError> = try conn.write_packet_live_until(
+            et_core.proto.EtPacketType.InitialResponse.to_u8(),
+            empty_resp.encode(),
+            initialization_deadline,
+        )
+        if w_client.is_err() {
+            et_sys.posix.close_quiet(term_fd)
+            conn.close()
+            retire_ended_session(core, identity)
+            return
+        }
+        let wr_res: Result<(), et_net.local_ipc.LocalPacketError> =
+            try et_net.local_ipc.write_local_packet_deadline(
+                term_fd,
+                init_pkt,
+                initialization_deadline,
+            )
+        if wr_res.is_err() {
+            let _sd: Result<(), std.os.Errno> = try et_net.shutdown_both_raw(term_fd)
+            et_sys.posix.close_quiet(term_fd)
+            conn.close()
+            retire_ended_session(core, identity)
+            return
+        }
+    }
+
+    // EternalTerminal #944: pass `pipe_mode = payload.no_pty == Some(true)` so jumphost
+    // `-T` binary stdin never flushes queued output!
+    let pipe_mode: bool = payload.no_pty == .Some(true)
+    let active_res: Result<et_server.session.ActiveSessionHandle, et_server.session.SessionError> =
+        try et_server.session.ActiveSessionHandle.new(move conn, payload.flowcontrol, pipe_mode)
+    let active: et_server.session.ActiveSessionHandle = match move active_res {
+        .Ok(h) => move h,
+        .Err(_) => {
+            et_sys.posix.close_quiet(term_fd)
+            retire_ended_session(core, identity)
+            return
+        }
+    }
+    if rtt_ns is .Some(r) {
+        active.seed_output_round_trip_ns(r)
+    }
+    active.set_supports_exit_status(payload.supports_exit_status == .Some(true))
+    let disc_secs: i32 = match payload.disconnect_timeout_seconds {
+        .Some(v) => v,
+        .None => core.disconnect_timeout_seconds,
+    }
+    active.set_disconnect_timeout_seconds(disc_secs)
+
+    let act_res: Result<bool, et_server.session.SessionError> =
+        std.sync.Shared.with_mutex(core.sessions, { mut s =>
+            try s.activate(identity.clone(), active.share())
+        })
+    if act_res.is_err() {
+        active.shutdown()
+        active.release()
+        et_sys.posix.close_quiet(term_fd)
+        retire_ended_session(core, identity)
+        return
+    }
+    bump_state_seq(core.state_seq)
+
+    let fwd_res: Result<et_net.forward.ForwardEngine, et_net.forward.ForwardError> =
+        try et_net.forward.ForwardEngine.new()
+    let forwarder: et_net.forward.ForwardEngine = match move fwd_res {
+        .Ok(f) => move f,
+        .Err(_) => {
+            active.shutdown()
+            active.release()
+            et_sys.posix.close_quiet(term_fd)
+            retire_ended_session(core, identity)
+            return
+        }
+    }
+    et_server.session.run_terminal_bridge(
+        active,
+        term_fd,
+        mut forwarder,
+        et_server.session.BridgeMode.Jumphost,
+        move local_decoder,
+    )
+    active.release()
+    retire_ended_session(core, identity)
+}
+
+priv fn handle_new(
+    fd: i32,
+    handler_id: u64,
+    registration: et_server.registry.Registration,
+    core: RuntimeCore,
+    mut pre_auth_held: bool,
+    initialization_deadline: u64,
+    decision: Option<ConnectDecision>,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Random, std.os.Libc, et_sys.posix.EtSys, et_sys.sodium.Sodium } {
+    let identity: et_server.registry.RegistrationIdentity = registration.identity()
+    let rtt_ns: Option<u64> = match decision {
+        .Some(d) => .Some(d.rtt_ns),
+        .None => .None,
+    }
+    let sd_res: Result<(), et_net.handshake.HandshakeError> = try send_decision(
+        fd,
+        et_core.proto.ConnectStatus.NewClient,
+        decision,
+        registration.id,
+        false,
+        .None,
+        initialization_deadline,
+    )
+    if sd_res.is_err() {
+        et_sys.posix.close_quiet(fd)
+        return
+    }
+
+    // Connection now owns `fd`.
+    let conn: et_net.connection.Connection =
+        et_net.connection.Connection.new_server_raw(fd, registration.key)
+    let pkt_res: Result<et_core.packet.Packet, et_net.connection.ConnError> =
+        try conn.read_packet_until(initialization_deadline)
+    let init_pkt: et_core.packet.Packet = match move pkt_res {
+        .Ok(p) => move p,
+        .Err(_) => {
+            conn.close()
+            return
+        }
+    }
+
+    // Decrypting InitialPayload proves key possession; release pre-auth admission slot.
+    if pre_auth_held {
+        pre_auth_held = false
+        let _prev: u64 = std.sync.Shared.with(core.pre_auth_count, { a =>
+            a.fetch_sub(1u64, std.sync.Ordering.Release)
+        })
+    }
+
+    let payload_res: Result<et_core.proto.InitialPayload, et_net.handshake.HandshakeError> =
+        try et_net.handshake.decode_initial_payload_packet(init_pkt)
+    let payload: et_core.proto.InitialPayload = match move payload_res {
+        .Ok(p) => move p,
+        .Err(_) => {
+            send_initial_error(mut conn, "malformed InitialPayload")
+            conn.close()
+            return
+        }
+    }
+
+    let reg_live: bool = std.sync.Shared.with_mutex(core.registry, { mut r =>
+        r.contains_identity(identity.clone())
+    })
+    let claim_res: Result<et_server.session.SessionClaim, et_server.session.SessionError> =
+        std.sync.Shared.with_mutex(core.sessions, { mut s =>
+            try s.claim(identity.clone(), conn.raw_fd(), reg_live)
+        })
+    match move claim_res {
+        .Ok(.New { identity: _, replaced }) => {
+            if move replaced is .Some(old_h) {
+                old_h.shutdown()
+                old_h.release()
+                send_initial_error(mut conn, "session changed during authentication")
+                conn.close()
+                return
+            }
+        }
+        .Ok(.Returning { session }) => {
+            session.release()
+            send_initial_error(mut conn, "session became active during authentication")
+            conn.close()
+            return
+        }
+        .Err(_) => {
+            send_initial_error(mut conn, "session claim failed")
+            conn.close()
+            return
+        }
+    }
+    // Untrack raw fd now that SessionTable/ActiveSession owns lifecycle teardown.
+    std.sync.Shared.with_mutex(core.raw_sockets, { mut tr =>
+        let _rm: Option<i32> = tr.fds.remove(handler_id)
+    })
+    core.send_router_cmd(et_server.router.RouterCommand.DetachWatcher {
+        identity: identity.clone(),
+    })
+    bump_state_seq(core.state_seq)
+
+    if payload.jumphost == .Some(true) {
+        run_jumphost(
+            move conn,
+            registration,
+            core,
+            payload,
+            initialization_deadline,
+            rtt_ns,
+        )
+        return
+    }
+
+    let x11_count: u64 = if payload.x11.is_some() { 1u64 } else { 0u64 }
+    if payload.reversetunnels.len() + x11_count > MAX_SESSION_LISTENERS {
+        send_initial_error(mut conn, "reverse listener limit exceeded")
+        conn.close()
+        retire_ended_session(core, identity)
+        return
+    }
+
+    let no_shell: bool = payload.no_shell == .Some(true)
+    let validated_x11: Option<et_net.x11.ValidatedX11Request> = match payload.x11 {
+        .Some(xreq) => {
+            let vres: Result<et_net.x11.ValidatedX11Request, et_net.x11.X11RequestError> =
+                try et_net.x11.validate_x11_request(xreq, no_shell)
+            match move vres {
+                .Ok(v) => .Some(move v),
+                .Err(_) => {
+                    send_initial_error(mut conn, "invalid X11 forwarding request")
+                    conn.close()
+                    retire_ended_session(core, identity)
+                    return
+                }
+            }
+        }
+        .None => .None,
+    }
+
+    let fwd_res: Result<et_net.forward.ForwardEngine, et_net.forward.ForwardError> =
+        try et_net.forward.ForwardEngine.new()
+    let forwarder: et_net.forward.ForwardEngine = match move fwd_res {
+        .Ok(f) => move f,
+        .Err(_) => {
+            send_initial_error(mut conn, "failed to initialize forwarding engine")
+            conn.close()
+            retire_ended_session(core, identity)
+            return
+        }
+    }
+
+    let rev_cleanup_dirs: Vec<str> = Vec.new<str>()
+    let rev_env_res: Result<Vec<(str, str)>, InitError> = try setup_reverse_tunnels(
+        mut forwarder,
+        payload.reversetunnels,
+        registration.uid,
+        registration.gid,
+        core.xauthority_dir,
+        mut rev_cleanup_dirs,
+    )
+    let forward_env: Vec<(str, str)> = match move rev_env_res {
+        .Ok(v) => move v,
+        .Err(err) => {
+            forwarder.close()
+            cleanup_forward_dirs(rev_cleanup_dirs)
+            send_initial_error(mut conn, err.message)
+            conn.close()
+            retire_ended_session(core, identity)
+            return
+        }
+    }
+
+    let xauth_path: str = ""
+    let x11_env: Vec<(str, str)> = Vec.new<(str, str)>()
+    let x11_ready: Option<bool> = .None
+    if validated_x11 is .Some(vx) {
+        let disp_res: Result<u16, et_server.x11_authority.X11AuthorityError> =
+            try et_server.x11_authority.bind_x11_display(mut forwarder, vx.destination)
+        let disp_num: u16 = match disp_res {
+            .Ok(d) => d,
+            .Err(_) => {
+                forwarder.close()
+                cleanup_forward_dirs(rev_cleanup_dirs)
+                send_initial_error(mut conn, "no free X11 display available")
+                conn.close()
+                retire_ended_session(core, identity)
+                return
+            }
+        }
+        let xa_res: Result<et_server.x11_authority.X11Authority, et_server.x11_authority.X11AuthorityError> =
+            try et_server.x11_authority.X11Authority.create(
+                registration.id,
+                disp_num,
+                vx.screen,
+                vx.cookie,
+                core.xauthority_dir,
+            )
+        match move xa_res {
+            .Ok(xa) => {
+                xauth_path = xa.path.clone()
+                x11_env.push(("DISPLAY", xa.display_env))
+                x11_env.push(("XAUTHORITY", xa.path))
+                x11_ready = .Some(true)
+            }
+            .Err(_) => {
+                forwarder.close()
+                cleanup_forward_dirs(rev_cleanup_dirs)
+                send_initial_error(mut conn, "failed to create Xauthority file")
+                conn.close()
+                retire_ended_session(core, identity)
+                return
+            }
+        }
+    }
+
+    if std.perf.now_ns() >= initialization_deadline {
+        et_server.x11_authority.remove_xauthority_quiet(xauth_path)
+        forwarder.close()
+        cleanup_forward_dirs(rev_cleanup_dirs)
+        send_initial_error(mut conn, "initialization deadline elapsed during forwarding")
+        conn.close()
+        retire_ended_session(core, identity)
+        return
+    }
+
+    let term_res: Result<i32, et_server.registry.RegistrationError> =
+        std.sync.Shared.with_mutex(core.registry, { mut r =>
+            try r.clone_stream(identity.clone())
+        })
+    let term_fd: i32 = match term_res {
+        .Ok(tfd) => tfd,
+        .Err(_) => {
+            et_server.x11_authority.remove_xauthority_quiet(xauth_path)
+            forwarder.close()
+            cleanup_forward_dirs(rev_cleanup_dirs)
+            send_initial_error(mut conn, "terminal disconnected before startup")
+            conn.close()
+            retire_ended_session(core, identity)
+            return
+        }
+    }
+    let _nb: Result<(), std.sys.IoError> = try et_net.set_nonblocking_raw(term_fd, true)
+
+    // Merge env: client vars -> reverse tunnel vars -> X11 DISPLAY/XAUTHORITY LAST.
+    let merged_env: Vec<(str, str)> = Vec.new<(str, str)>()
+    let ei: u64 = 0u64
+    while ei < payload.environmentvariables.len() {
+        let pair: (str, str) = payload.environmentvariables[ei]
+        upsert_env_pair(mut merged_env, pair.0.clone(), pair.1.clone())
+        ei += 1u64
+    }
+    let fi: u64 = 0u64
+    while fi < forward_env.len() {
+        let pair: (str, str) = forward_env[fi]
+        upsert_env_pair(mut merged_env, pair.0.clone(), pair.1.clone())
+        fi += 1u64
+    }
+    let xi: u64 = 0u64
+    while xi < x11_env.len() {
+        let pair: (str, str) = x11_env[xi]
+        upsert_env_pair(mut merged_env, pair.0.clone(), pair.1.clone())
+        xi += 1u64
+    }
+
+    let ti_res: Result<et_core.proto.TermInit, InitError> =
+        try terminal_init_from_payload(merged_env, payload)
+    let term_init: et_core.proto.TermInit = match move ti_res {
+        .Ok(ti) => move ti,
+        .Err(err) => {
+            et_sys.posix.close_quiet(term_fd)
+            et_server.x11_authority.remove_xauthority_quiet(xauth_path)
+            forwarder.close()
+            cleanup_forward_dirs(rev_cleanup_dirs)
+            send_initial_error(mut conn, err.message)
+            conn.close()
+            retire_ended_session(core, identity)
+            return
+        }
+    }
+
+    let term_init_pkt: et_core.packet.Packet = et_core.packet.Packet.new(
+        et_core.proto.TerminalPacketType.TerminalInit.to_u8(),
+        term_init.encode(),
+    )
+    let wr_ti: Result<(), et_net.local_ipc.LocalPacketError> =
+        try et_net.local_ipc.write_local_packet_deadline(
+            term_fd,
+            term_init_pkt,
+            initialization_deadline,
+        )
+    if wr_ti.is_err() {
+        let _sd: Result<(), std.os.Errno> = try et_net.shutdown_both_raw(term_fd)
+        et_sys.posix.close_quiet(term_fd)
+        et_server.x11_authority.remove_xauthority_quiet(xauth_path)
+        forwarder.close()
+        cleanup_forward_dirs(rev_cleanup_dirs)
+        send_initial_error(mut conn, "terminal disconnected during initialization")
+        conn.close()
+        retire_ended_session(core, identity)
+        return
+    }
+
+    let local_decoder: et_net.local_ipc.BufferedLocalDecoder =
+        et_net.local_ipc.BufferedLocalDecoder.new()
+    if registration.startup_ack {
+        let ack_res: Result<(), InitError> = try wait_terminal_startup_ack(
+            term_fd,
+            mut local_decoder,
+            core,
+            identity,
+            initialization_deadline,
+        )
+        if ack_res is .Err(err) {
+            let _sd: Result<(), std.os.Errno> = try et_net.shutdown_both_raw(term_fd)
+            et_sys.posix.close_quiet(term_fd)
+            et_server.x11_authority.remove_xauthority_quiet(xauth_path)
+            forwarder.close()
+            cleanup_forward_dirs(rev_cleanup_dirs)
+            send_initial_error(mut conn, err.message)
+            conn.close()
+            retire_ended_session(core, identity)
+            return
+        }
+    }
+
+    if std.perf.now_ns() >= initialization_deadline {
+        et_sys.posix.close_quiet(term_fd)
+        et_server.x11_authority.remove_xauthority_quiet(xauth_path)
+        forwarder.close()
+        cleanup_forward_dirs(rev_cleanup_dirs)
+        send_initial_error(mut conn, "initialization deadline elapsed before response")
+        conn.close()
+        retire_ended_session(core, identity)
+        return
+    }
+
+    let ok_resp: et_core.proto.InitialResponse = et_core.proto.InitialResponse {
+        error: .None,
+        x11_ready,
+    }
+    let w_ok: Result<(), et_net.connection.ConnError> = try conn.write_packet_live_until(
+        et_core.proto.EtPacketType.InitialResponse.to_u8(),
+        ok_resp.encode(),
+        initialization_deadline,
+    )
+    if w_ok.is_err() {
+        et_sys.posix.close_quiet(term_fd)
+        et_server.x11_authority.remove_xauthority_quiet(xauth_path)
+        forwarder.close()
+        cleanup_forward_dirs(rev_cleanup_dirs)
+        conn.close()
+        retire_ended_session(core, identity)
+        return
+    }
+
+    let pipe_mode: bool = payload.no_pty == .Some(true)
+    let active_res: Result<et_server.session.ActiveSessionHandle, et_server.session.SessionError> =
+        try et_server.session.ActiveSessionHandle.new(move conn, payload.flowcontrol, pipe_mode)
+    let active: et_server.session.ActiveSessionHandle = match move active_res {
+        .Ok(h) => move h,
+        .Err(_) => {
+            et_sys.posix.close_quiet(term_fd)
+            et_server.x11_authority.remove_xauthority_quiet(xauth_path)
+            forwarder.close()
+            cleanup_forward_dirs(rev_cleanup_dirs)
+            retire_ended_session(core, identity)
+            return
+        }
+    }
+    if rtt_ns is .Some(r) {
+        active.seed_output_round_trip_ns(r)
+    }
+    active.set_supports_exit_status(payload.supports_exit_status == .Some(true))
+    let disc_secs: i32 = match payload.disconnect_timeout_seconds {
+        .Some(v) => v,
+        .None => core.disconnect_timeout_seconds,
+    }
+    active.set_disconnect_timeout_seconds(disc_secs)
+
+    let act_res: Result<bool, et_server.session.SessionError> =
+        std.sync.Shared.with_mutex(core.sessions, { mut s =>
+            try s.activate(identity.clone(), active.share())
+        })
+    if act_res.is_err() {
+        active.shutdown()
+        active.release()
+        et_sys.posix.close_quiet(term_fd)
+        et_server.x11_authority.remove_xauthority_quiet(xauth_path)
+        forwarder.close()
+        cleanup_forward_dirs(rev_cleanup_dirs)
+        retire_ended_session(core, identity)
+        return
+    }
+    bump_state_seq(core.state_seq)
+
+    et_server.session.run_terminal_bridge(
+        active,
+        term_fd,
+        mut forwarder,
+        et_server.session.BridgeMode.Terminal {
+            framing: registration.router_framing,
+            socket_connect: registration.socket_connect,
+        },
+        move local_decoder,
+    )
+    et_server.x11_authority.remove_xauthority_quiet(xauth_path)
+    cleanup_forward_dirs(rev_cleanup_dirs)
+    active.release()
+    retire_ended_session(core, identity)
+}
+
+priv fn vec_to_arr32(v: Vec<u8>) -> Option<[u8; 32]> {
+    if v.len() != 32u64 {
+        return .None
+    }
+    let arr: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        arr[i] = v[i]
+        i += 1u64
+    }
+    .Some(arr)
+}
+
+priv fn resume_pty_session(
+    fd: i32,
+    handler_id: u64,
+    registration: et_server.registry.Registration,
+    core: RuntimeCore,
+    mut pre_auth_held: bool,
+    decision: Option<ConnectDecision>,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Random, std.os.Libc, et_sys.posix.EtSys, et_sys.sodium.Sodium } {
+    let identity: et_server.registry.RegistrationIdentity = registration.identity()
+    let rtt_ns: Option<u64> = match decision {
+        .Some(d) => .Some(d.rtt_ns),
+        .None => .None,
+    }
+    let salt_res: Result<Vec<u8>, std.os.Errno> =
+        try et_core.crypto.random_bytes(et_core.crypto.EPOCH_SALT_BYTES)
+    let salt_vec: Vec<u8> = match move salt_res {
+        .Ok(v) => move v,
+        .Err(_) => {
+            et_sys.posix.close_quiet(fd)
+            return
+        }
+    }
+    let .Some(salt_arr) = vec_to_arr32(salt_vec) else {
+        et_sys.posix.close_quiet(fd)
+        return
+    }
+    let hs_dl: u64 = et_net.deadline_after(
+        std.perf.now_ns(),
+        et_net.handshake.HANDSHAKE_TIMEOUT_NS,
+    )
+    let sd_res: Result<(), et_net.handshake.HandshakeError> = try send_decision(
+        fd,
+        et_core.proto.ConnectStatus.ReturningClient,
+        decision,
+        registration.id,
+        true,
+        .Some(move salt_vec),
+        hs_dl,
+    )
+    if sd_res.is_err() {
+        et_sys.posix.close_quiet(fd)
+        return
+    }
+    if pre_auth_held {
+        pre_auth_held = false
+        let _prev: u64 = std.sync.Shared.with(core.pre_auth_count, { a =>
+            a.fetch_sub(1u64, std.sync.Ordering.Release)
+        })
+    }
+
+    let conn: et_net.connection.Connection =
+        et_net.connection.Connection.new_server_raw(fd, registration.key)
+    let reset_res: Result<(), et_net.connection.ConnError> = try conn.establish_reset(
+        et_net.connection.DEFAULT_RECOVERY_TIMEOUT_NS,
+        et_net.connection.RecoveryExchange.server(.Some(salt_arr)),
+    )
+    if reset_res.is_err() {
+        conn.close()
+        return
+    }
+    if registration.had_reverse_tunnels {
+        let notice: et_core.proto.TerminalBuffer = et_core.proto.TerminalBuffer {
+            buffer: .Some(std.bytes.of_str(
+                "et: port forwards were not restored across the server restart; reconnect to re-establish\r\n",
+            )),
+            is_stderr: .None,
+        }
+        let _w: Result<(), et_net.connection.ConnError> = try conn.write_packet(
+            et_core.proto.TerminalPacketType.TerminalBuffer.to_u8(),
+            notice.encode(),
+        )
+    }
+
+    let reg_live: bool = std.sync.Shared.with_mutex(core.registry, { mut r =>
+        r.contains_identity(identity.clone())
+    })
+    let claim_res: Result<et_server.session.SessionClaim, et_server.session.SessionError> =
+        std.sync.Shared.with_mutex(core.sessions, { mut s =>
+            try s.claim(identity.clone(), conn.raw_fd(), reg_live)
+        })
+    match move claim_res {
+        .Ok(.New { identity: _, replaced }) => {
+            if move replaced is .Some(old_h) {
+                old_h.shutdown()
+                old_h.release()
+                conn.close()
+                return
+            }
+        }
+        .Ok(.Returning { session }) => {
+            session.release()
+            conn.close()
+            return
+        }
+        .Err(_) => {
+            conn.close()
+            return
+        }
+    }
+    std.sync.Shared.with_mutex(core.raw_sockets, { mut tr =>
+        let _rm: Option<i32> = tr.fds.remove(handler_id)
+    })
+    core.send_router_cmd(et_server.router.RouterCommand.DetachWatcher {
+        identity: identity.clone(),
+    })
+
+    let term_res: Result<i32, et_server.registry.RegistrationError> =
+        std.sync.Shared.with_mutex(core.registry, { mut r =>
+            try r.clone_stream(identity.clone())
+        })
+    let term_fd: i32 = match term_res {
+        .Ok(tfd) => tfd,
+        .Err(_) => {
+            conn.close()
+            retire_ended_session(core, identity)
+            return
+        }
+    }
+
+    let active_res: Result<et_server.session.ActiveSessionHandle, et_server.session.SessionError> =
+        try et_server.session.ActiveSessionHandle.new(move conn, .None, false)
+    let active: et_server.session.ActiveSessionHandle = match move active_res {
+        .Ok(h) => move h,
+        .Err(_) => {
+            et_sys.posix.close_quiet(term_fd)
+            retire_ended_session(core, identity)
+            return
+        }
+    }
+    if rtt_ns is .Some(r) {
+        active.seed_output_round_trip_ns(r)
+    }
+    let disc_secs: i32 = match registration.disconnect_timeout_seconds {
+        .Some(v) => v,
+        .None => core.disconnect_timeout_seconds,
+    }
+    active.set_disconnect_timeout_seconds(disc_secs)
+
+    let act_res: Result<bool, et_server.session.SessionError> =
+        std.sync.Shared.with_mutex(core.sessions, { mut s =>
+            try s.activate(identity.clone(), active.share())
+        })
+    if act_res.is_err() {
+        active.shutdown()
+        active.release()
+        et_sys.posix.close_quiet(term_fd)
+        retire_ended_session(core, identity)
+        return
+    }
+    bump_state_seq(core.state_seq)
+
+    let fwd_res: Result<et_net.forward.ForwardEngine, et_net.forward.ForwardError> =
+        try et_net.forward.ForwardEngine.new()
+    let forwarder: et_net.forward.ForwardEngine = match move fwd_res {
+        .Ok(f) => move f,
+        .Err(_) => {
+            active.shutdown()
+            active.release()
+            et_sys.posix.close_quiet(term_fd)
+            retire_ended_session(core, identity)
+            return
+        }
+    }
+    et_server.session.run_terminal_bridge(
+        active,
+        term_fd,
+        mut forwarder,
+        et_server.session.BridgeMode.Terminal {
+            framing: registration.router_framing,
+            socket_connect: registration.socket_connect,
+        },
+        et_net.local_ipc.BufferedLocalDecoder.new(),
+    )
+    active.release()
+    retire_ended_session(core, identity)
+}
+
+priv fn handle_client(
+    fd: i32,
+    handler_id: u64,
+    core: RuntimeCore,
+    mut pre_auth_held: bool,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Random, std.os.Libc, et_sys.posix.EtSys, et_sys.sodium.Sodium } {
+    let now_ns: u64 = std.perf.now_ns()
+    let init_dl: u64 = et_net.deadline_after(now_ns, INITIALIZATION_TIMEOUT_NS)
+    let hs_dl: u64 = std.num.min<u64>(
+        et_net.deadline_after(now_ns, et_net.handshake.HANDSHAKE_TIMEOUT_NS),
+        init_dl,
+    )
+
+    let req_res: Result<et_core.proto.ConnectRequest, et_net.handshake.HandshakeError> =
+        try et_net.handshake.read_request_deadline(fd, hs_dl)
+    let req: et_core.proto.ConnectRequest = match move req_res {
+        .Ok(r) => move r,
+        .Err(_) => {
+            reject_client(fd, et_core.proto.ConnectStatus.InvalidKey, "malformed ConnectRequest", hs_dl)
+            et_sys.posix.close_quiet(fd)
+            return
+        }
+    }
+
+    if !et_net.handshake.protocol_matches(req) {
+        reject_client(
+            fd,
+            et_core.proto.ConnectStatus.MismatchedProtocol,
+            "protocol version does not match server version 6",
+            hs_dl,
+        )
+        et_sys.posix.close_quiet(fd)
+        return
+    }
+
+    let legacy: bool = !et_net.handshake.supports_challenge(req)
+    let wants_reset: bool = et_net.handshake.reset_intent(req)
+    let client_id: str = match req.client_id {
+        .Some(id) => {
+            if et_server.registry.valid_client_id(id) {
+                id.clone()
+            } else {
+                reject_client(fd, et_core.proto.ConnectStatus.InvalidKey, "invalid client id", hs_dl)
+                et_sys.posix.close_quiet(fd)
+                return
+            }
+        }
+        .None => {
+            reject_client(fd, et_core.proto.ConnectStatus.InvalidKey, "invalid client id", hs_dl)
+            et_sys.posix.close_quiet(fd)
+            return
+        }
+    }
+
+    let reg_opt: Option<et_server.registry.Registration> =
+        std.sync.Shared.with_mutex(core.registry, { mut r => r.get(client_id) })
+    let registration: et_server.registry.Registration = match move reg_opt {
+        .Some(r) => move r,
+        .None => {
+            let check_now: u64 = std.perf.now_ns()
+            let was_rm: bool = std.sync.Shared.with_mutex(core.registry, { mut r =>
+                r.was_removed(client_id, check_now)
+            })
+            let within_grace: bool =
+                check_now >= core.started_ns && (check_now - core.started_ns) < core.recovery_grace_ns
+            let status: et_core.proto.ConnectStatus =
+                if !legacy && within_grace && !was_rm {
+                    et_core.proto.ConnectStatus.RetryLater
+                } else {
+                    et_core.proto.ConnectStatus.InvalidKey
+                }
+            reject_client(fd, status, "client is not registered", hs_dl)
+            et_sys.posix.close_quiet(fd)
+            return
+        }
+    }
+
+    let decision: Option<ConnectDecision> = .None
+    if !legacy {
+        let sent_ns: u64 = std.perf.now_ns()
+        let ch_res: Result<(Vec<u8>, bool), et_net.handshake.HandshakeError> =
+            try et_net.handshake.server_run_challenge(
+                fd,
+                client_id,
+                registration.key,
+                wants_reset,
+                hs_dl,
+            )
+        let rtt_ns: u64 = {
+            let done_ns: u64 = std.perf.now_ns()
+            if done_ns > sent_ns { done_ns - sent_ns } else { 0u64 }
+        }
+        let (challenge, valid): (Vec<u8>, bool) = match move ch_res {
+            .Ok(pair) => move pair,
+            .Err(_) => {
+                et_sys.posix.close_quiet(fd)
+                return
+            }
+        }
+        if !valid {
+            reject_client(
+                fd,
+                et_core.proto.ConnectStatus.InvalidKey,
+                "Client authentication failed",
+                hs_dl,
+            )
+            et_sys.posix.close_quiet(fd)
+            return
+        }
+        let cur_opt: Option<et_server.registry.Registration> =
+            std.sync.Shared.with_mutex(core.registry, { mut r => r.get(client_id) })
+        match move cur_opt {
+            .Some(cur) => {
+                if !et_core.crypto.constant_time_eq(cur.key, registration.key) {
+                    reject_client(
+                        fd,
+                        et_core.proto.ConnectStatus.InvalidKey,
+                        "Client authentication failed",
+                        hs_dl,
+                    )
+                    et_sys.posix.close_quiet(fd)
+                    return
+                }
+                registration = move cur
+            }
+            .None => {
+                reject_client(
+                    fd,
+                    et_core.proto.ConnectStatus.InvalidKey,
+                    "client is not registered",
+                    hs_dl,
+                )
+                et_sys.posix.close_quiet(fd)
+                return
+            }
+        }
+        decision = .Some(ConnectDecision {
+            challenge: move challenge,
+            key: registration.key,
+            rtt_ns,
+        })
+    }
+
+    let is_active: bool = std.sync.Shared.with_mutex(core.sessions, { mut s =>
+        s.state(client_id) == .Some(et_server.session.SessionState.Active)
+    })
+    if !is_active {
+        if registration.pty_active {
+            if legacy {
+                reject_client(
+                    fd,
+                    et_core.proto.ConnectStatus.InvalidKey,
+                    "Client is not registered",
+                    hs_dl,
+                )
+                et_sys.posix.close_quiet(fd)
+                return
+            }
+            resume_pty_session(
+                fd,
+                handler_id,
+                registration,
+                core,
+                mut pre_auth_held,
+                decision,
+            )
+            return
+        }
+        handle_new(
+            fd,
+            handler_id,
+            registration,
+            core,
+            mut pre_auth_held,
+            init_dl,
+            decision,
+        )
+        return
+    }
+
+    // Active session exists -> returning client reconnect!
+    let identity: et_server.registry.RegistrationIdentity = registration.identity()
+    let reg_live: bool = std.sync.Shared.with_mutex(core.registry, { mut r =>
+        r.contains_identity(identity.clone())
+    })
+    let claim_res: Result<et_server.session.SessionClaim, et_server.session.SessionError> =
+        std.sync.Shared.with_mutex(core.sessions, { mut s =>
+            try s.claim(identity, fd, reg_live)
+        })
+    match move claim_res {
+        .Ok(.New { identity: _, replaced }) => {
+            if move replaced is .Some(old_h) {
+                old_h.shutdown()
+                old_h.release()
+            }
+            et_sys.posix.close_quiet(fd)
+        }
+        .Ok(.Returning { session }) => {
+            let permit_res: Result<et_server.session.RecoveryPermit, et_server.session.SessionError> =
+                try session.try_begin_recover(fd)
+            let permit: et_server.session.RecoveryPermit = match move permit_res {
+                .Ok(p) => move p,
+                .Err(_) => {
+                    session.release()
+                    et_sys.posix.close_quiet(fd)
+                    return
+                }
+            }
+            // Untrack raw fd: RecoveryPermit now owns `fd`.
+            std.sync.Shared.with_mutex(core.raw_sockets, { mut tr =>
+                let _rm: Option<i32> = tr.fds.remove(handler_id)
+            })
+            if pre_auth_held && decision.is_some() {
+                pre_auth_held = false
+                let _prev: u64 = std.sync.Shared.with(core.pre_auth_count, { a =>
+                    a.fetch_sub(1u64, std.sync.Ordering.Release)
+                })
+            }
+
+            let salt_vec_opt: Option<Vec<u8>> = .None
+            let salt_arr_opt: Option<[u8; 32]> = .None
+            if wants_reset {
+                let sres: Result<Vec<u8>, std.os.Errno> =
+                    try et_core.crypto.random_bytes(et_core.crypto.EPOCH_SALT_BYTES)
+                match move sres {
+                    .Ok(sv) => {
+                        let .Some(sarr) = vec_to_arr32(sv) else {
+                            permit.abort()
+                            session.release()
+                            return
+                        }
+                        salt_arr_opt = .Some(sarr)
+                        salt_vec_opt = .Some(move sv)
+                    }
+                    .Err(_) => {
+                        permit.abort()
+                        session.release()
+                        return
+                    }
+                }
+            }
+
+            let has_challenge: bool = decision.is_some()
+            let rtt_opt: Option<u64> = match decision {
+                .Some(d) => .Some(d.rtt_ns),
+                .None => .None,
+            }
+            let send_res: Result<(), et_net.handshake.HandshakeError> = try send_decision(
+                fd,
+                et_core.proto.ConnectStatus.ReturningClient,
+                decision,
+                client_id,
+                salt_arr_opt.is_some(),
+                salt_vec_opt,
+                hs_dl,
+            )
+            if send_res.is_err() {
+                permit.abort()
+                session.release()
+                return
+            }
+
+            let proof: et_server.session.PeerProof = if has_challenge {
+                et_server.session.PeerProof.Handshake
+            } else {
+                et_server.session.PeerProof.Required
+            }
+            let comp_res: Result<(), et_server.session.SessionError> = try permit.complete(
+                et_net.connection.DEFAULT_RECOVERY_TIMEOUT_NS,
+                et_net.connection.RecoveryExchange.server(salt_arr_opt),
+                proof,
+            )
+            if comp_res.is_ok() {
+                if rtt_opt is .Some(rtt) {
+                    session.seed_output_round_trip_ns(rtt)
+                }
+            }
+            session.release()
+        }
+        .Err(_) => {
+            reject_client(
+                fd,
+                et_core.proto.ConnectStatus.InvalidKey,
+                "client registration disconnected",
+                hs_dl,
+            )
+            et_sys.posix.close_quiet(fd)
+        }
+    }
+}
+
+priv fn run_client_handler(
+    fd: i32,
+    handler_id: u64,
+    move core: RuntimeCore,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Random, std.os.Libc, et_sys.posix.EtSys, et_sys.sodium.Sodium } {
+    std.sync.Shared.with_mutex(core.raw_sockets, { mut tr =>
+        tr.fds.insert(handler_id, fd)
+    })
+    let pre_auth_held: bool = true
+    handle_client(fd, handler_id, core, mut pre_auth_held)
+    std.sync.Shared.with_mutex(core.raw_sockets, { mut tr =>
+        let _rm: Option<i32> = tr.fds.remove(handler_id)
+    })
+    if pre_auth_held {
+        let _prev: u64 = std.sync.Shared.with(core.pre_auth_count, { a =>
+            a.fetch_sub(1u64, std.sync.Ordering.Release)
+        })
+    }
+    let _sent: Result<(), std.sync.SendError<LifecycleEvent>> =
+        core.lifecycle_sink.try_send(LifecycleEvent.HandlerFinished { handler_id })
+    core.release()
+}
+
+// ── Runtime Coordinator & Public Entry Points ────────────────────────────────
+
+priv fn find_handler_index(v: Vec<HandlerTaskEntry>, handler_id: u64) -> Option<u64> {
+    let view: [HandlerTaskEntry] = std.Vec.view_linear<HandlerTaskEntry>(v)
+    let i: u64 = 0u64
+    while i < view.len {
+        if view[i].id == handler_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn try_acquire_pre_auth(counter: view std.sync.Shared<std.sync.Atomic<u64>>) -> bool {
+    let cur: u64 = std.sync.Shared.with(counter, { a =>
+        a.load(std.sync.Ordering.Acquire)
+    })
+    while cur < MAX_PRE_AUTH_CONNECTIONS {
+        let (prev, ok): (u64, bool) = std.sync.Shared.with(counter, { a =>
+            a.compare_exchange(
+                cur,
+                cur + 1u64,
+                std.sync.Ordering.AcqRel,
+                std.sync.Ordering.Acquire,
+            )
+        })
+        if ok {
+            return true
+        }
+        cur = prev
+    }
+    false
+}
+
+/// Run the server runtime until `RuntimeHandle.shutdown()` is called.
+/// Reaps finished client handlers immediately in the coordinator loop (`#946`),
+/// tears down superseded registrations (`#942`), and retires the Unix router socket on exit.
+pub fn Runtime.run(
+    move rt: Runtime,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.Random, std.os.Libc, std.tasks.Tasks, et_sys.posix.EtSys, et_sys.sodium.Sodium } {
+    let Runtime {
+        core,
+        tcp_fds,
+        router,
+        router_wake_r,
+        accept_wake_r,
+        router_cmd_ch,
+        router_event_ch,
+        router_event_sink,
+        lifecycle_ch,
+    } = move rt
+
+    let router_listener_fd: i32 = router.listener_fd
+    let router_euid: u32 = router.server_euid
+    let active_handlers: Vec<HandlerTaskEntry> = Vec.new_linear<HandlerTaskEntry>()
+    let next_handler_id: u64 = 1u64
+
+    let shared_registry: std.sync.Shared<std.sync.Mutex<et_server.registry.Registry>> =
+        core.registry.share()
+    let shared_sessions: std.sync.Shared<std.sync.Mutex<et_server.session.SessionTable>> =
+        core.sessions.share()
+    let shared_raw_sockets: std.sync.Shared<std.sync.Mutex<RawSocketTracker>> =
+        core.raw_sockets.share()
+    let shared_wake_fds: std.sync.Shared<std.sync.Mutex<WakeFds>> = core.wake_fds.share()
+    let shared_shutdown: std.sync.Shared<std.sync.Atomic<bool>> = core.shutdown.share()
+    let shared_state_seq: std.sync.Shared<std.sync.Atomic<u64>> = core.state_seq.share()
+    let shared_handler_count: std.sync.Shared<std.sync.Atomic<u64>> = core.handler_count.share()
+    let shared_pre_auth_count: std.sync.Shared<std.sync.Atomic<u64>> = core.pre_auth_count.share()
+    let shared_router_cmd_sink: std.sync.Sink<et_server.router.RouterCommand> =
+        core.router_cmd_sink.share()
+    let shared_lifecycle_sink: std.sync.Sink<LifecycleEvent> = core.lifecycle_sink.share()
+    let core_started_ns: u64 = core.started_ns
+    let core_recovery_grace_ns: u64 = core.recovery_grace_ns
+    let core_disconnect_timeout_seconds: i32 = core.disconnect_timeout_seconds
+    let core_xauthority_dir: Option<str> = match core.xauthority_dir {
+        .Some(d) => .Some(d.clone()),
+        .None => .None,
+    }
+    let core_tcp_addrs: Vec<std.sys.SocketAddr> = core.tcp_addrs.clone()
+    let core_router_path: str = core.router_path.clone()
+
+    scope {
+        let router_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+            provide { std.sys.Unix.Live } {
+                et_server.router.run_router_loop(
+                    router_listener_fd,
+                    router_euid,
+                    router_wake_r,
+                    shared_registry,
+                    router_cmd_ch,
+                    router_event_sink,
+                    shared_state_seq,
+                    shared_shutdown,
+                )
+            }
+        }
+
+        let router_fwd_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+            forward_router_events(router_event_ch, shared_lifecycle_sink)
+        }
+
+        let accept_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+            run_accept_loop(
+                tcp_fds,
+                accept_wake_r,
+                shared_lifecycle_sink,
+                shared_shutdown,
+            )
+        }
+
+        let running: bool = true
+        while running {
+            let ev_res: Result<LifecycleEvent, std.sync.ChannelClosed> =
+                try lifecycle_ch.recv()
+            let ev: LifecycleEvent = match move ev_res {
+                .Ok(e) => move e,
+                .Err(_) => break,
+            }
+            match move ev {
+                .Accepted { fd } => {
+                    let is_shut: bool = std.sync.Shared.with(core.shutdown, { a =>
+                        a.load(std.sync.Ordering.Acquire)
+                    })
+                    if is_shut || !try_acquire_pre_auth(core.pre_auth_count) {
+                        et_sys.posix.close_quiet(fd)
+                    } else {
+                        let hid: u64 = next_handler_id
+                        next_handler_id += 1u64
+                        let _hc: u64 = std.sync.Shared.with(core.handler_count, { a =>
+                            a.fetch_add(1u64, std.sync.Ordering.Release)
+                        })
+                        bump_state_seq(core.state_seq)
+                        let h_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                            let h_xa: Option<str> = match core_xauthority_dir {
+                                .Some(d) => .Some(d.clone()),
+                                .None => .None,
+                            }
+                            let h_core: RuntimeCore = RuntimeCore {
+                                registry: shared_registry.share(),
+                                sessions: shared_sessions.share(),
+                                raw_sockets: shared_raw_sockets.share(),
+                                wake_fds: shared_wake_fds.share(),
+                                shutdown: shared_shutdown.share(),
+                                state_seq: shared_state_seq.share(),
+                                handler_count: shared_handler_count.share(),
+                                pre_auth_count: shared_pre_auth_count.share(),
+                                router_cmd_sink: shared_router_cmd_sink.share(),
+                                lifecycle_sink: shared_lifecycle_sink.share(),
+                                started_ns: core_started_ns,
+                                recovery_grace_ns: core_recovery_grace_ns,
+                                disconnect_timeout_seconds: core_disconnect_timeout_seconds,
+                                xauthority_dir: move h_xa,
+                                tcp_addrs: core_tcp_addrs.clone(),
+                                router_path: core_router_path.clone(),
+                            }
+                            provide { std.sys.Unix.Live } {
+                                run_client_handler(fd, hid, move h_core)
+                            }
+                        }
+                        std.Vec.push_linear<HandlerTaskEntry>(
+                            mut active_handlers,
+                            move HandlerTaskEntry { id: hid, task: move h_task },
+                        )
+                    }
+                }
+                .HandlerFinished { handler_id } => {
+                    if find_handler_index(active_handlers, handler_id) is .Some(idx) {
+                        let rem: Result<HandlerTaskEntry, std.NotFound> =
+                            try std.Vec.swap_remove<HandlerTaskEntry>(mut active_handlers, idx)
+                        if move rem is .Ok(entry) {
+                            let HandlerTaskEntry { id: _, task } = move entry
+                            let _u: () = std.tasks.Task.join_ok<()>(move task)
+                        }
+                    }
+                    let _hc: u64 = std.sync.Shared.with(core.handler_count, { a =>
+                        a.fetch_sub(1u64, std.sync.Ordering.Release)
+                    })
+                    bump_state_seq(core.state_seq)
+                }
+                .Router { event } => {
+                    match move event {
+                        .Registered { identity, pty_active: _ } => {
+                            let replaced: Option<et_server.session.ActiveSessionHandle> =
+                                std.sync.Shared.with_mutex(core.sessions, { mut s =>
+                                    s.note_registered(identity)
+                                })
+                            if move replaced is .Some(old_h) {
+                                old_h.shutdown()
+                                old_h.release()
+                            }
+                            bump_state_seq(core.state_seq)
+                        }
+                        .Superseded { old_identity, new_identity: _ } => {
+                            let removed: Option<et_server.session.ActiveSessionHandle> =
+                                std.sync.Shared.with_mutex(core.sessions, { mut s =>
+                                    s.remove_identity(old_identity)
+                                })
+                            if move removed is .Some(old_h) {
+                                old_h.shutdown()
+                                old_h.release()
+                            }
+                            bump_state_seq(core.state_seq)
+                        }
+                        .Disconnected { identity } => {
+                            let defer_starting: bool = std.sync.Shared.with_mutex(core.registry, { mut r =>
+                                r.startup_completed(identity.clone())
+                            })
+                            let removed: Option<et_server.session.ActiveSessionHandle> =
+                                std.sync.Shared.with_mutex(core.sessions, { mut s =>
+                                    s.disconnect_registration(identity, defer_starting)
+                                })
+                            if move removed is .Some(old_h) {
+                                old_h.shutdown()
+                                old_h.release()
+                            }
+                            bump_state_seq(core.state_seq)
+                        }
+                    }
+                }
+                .SessionEnded { identity } => {
+                    let now_ns: u64 = std.perf.now_ns()
+                    let _rm_reg: bool = std.sync.Shared.with_mutex(core.registry, { mut r =>
+                        r.remove_identity(identity.clone(), now_ns)
+                    })
+                    let removed: Option<et_server.session.ActiveSessionHandle> =
+                        std.sync.Shared.with_mutex(core.sessions, { mut s =>
+                            s.remove_identity(identity)
+                        })
+                    if move removed is .Some(h) {
+                        h.shutdown()
+                        h.release()
+                    }
+                    bump_state_seq(core.state_seq)
+                }
+                .Shutdown => {
+                    running = false
+                }
+            }
+        }
+
+        // Shutdown sequence: signal all loops, join control tasks and active handlers.
+        core.trigger_shutdown()
+        let _a: () = std.tasks.Task.join_ok<()>(move accept_task)
+        let _r: () = std.tasks.Task.join_ok<()>(move router_task)
+        let _f: () = std.tasks.Task.join_ok<()>(move router_fwd_task)
+
+        std.Vec.drain_with<HandlerTaskEntry>(move active_handlers, { move entry =>
+            let HandlerTaskEntry { id: _, task } = move entry
+            let _h: () = std.tasks.Task.join_ok<()>(move task)
+            let _hc: u64 = std.sync.Shared.with(core.handler_count, { a =>
+                a.fetch_sub(1u64, std.sync.Ordering.Release)
+            })
+        })
+        bump_state_seq(core.state_seq)
+    }
+
+    // Drain any unread Accepted fds still sitting in lifecycle_ch.
+    while true {
+        match lifecycle_ch.try_recv() {
+            .Ok(.Accepted { fd }) => et_sys.posix.close_quiet(fd),
+            .Ok(_) => continue,
+            .Err(_) => break,
+        }
+    }
+
+    close_fd_vec(tcp_fds)
+    et_sys.posix.close_quiet(router_wake_r)
+    et_sys.posix.close_quiet(accept_wake_r)
+    router.retire()
+    std.sync.Shared.with_mutex(core.registry, { mut r => r.close_all() })
+    std.sync.Shared.release_mutex_with(move shared_registry, { move r => r.close_all() })
+    std.sync.Shared.release_mutex_with(move shared_sessions, { move s => s.close_all() })
+    std.sync.Shared.release_mutex(move shared_raw_sockets)
+    std.sync.Shared.release_mutex_with(move shared_wake_fds, { move w =>
+        if w.router_wake_w >= 0i32 {
+            et_sys.posix.close_quiet(w.router_wake_w)
+        }
+        if w.accept_wake_w >= 0i32 {
+            et_sys.posix.close_quiet(w.accept_wake_w)
+        }
+    })
+    std.sync.Shared.release_atomic<bool>(move shared_shutdown)
+    std.sync.Shared.release_atomic<u64>(move shared_state_seq)
+    std.sync.Shared.release_atomic<u64>(move shared_handler_count)
+    std.sync.Shared.release_atomic<u64>(move shared_pre_auth_count)
+    shared_router_cmd_sink.release()
+    shared_lifecycle_sink.release()
+    router_cmd_ch.release()
+    router_event_sink.release()
+    router_event_ch.release()
+    lifecycle_ch.release()
+    core.release()
+}
+
+/// Convenience blocking entry point for `etserver`: bind `config` and run until shutdown.
+pub fn run_server(
+    config: ServerConfig,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.Env, std.os.Libc, std.tasks.Tasks, et_sys.posix.EtSys, et_sys.sodium.Sodium } fails { ServerError } {
+    let (rt, handle) = Runtime.bind(config)?
+    handle.release()
+    rt.run()
+}

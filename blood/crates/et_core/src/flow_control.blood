@@ -1,0 +1,505 @@
+/// Bounded, fair dual-lane output queue used by opt-in flow-control sessions.
+namespace et_core.flow_control
+
+pub const MAX_PACKETS_PER_LANE: u64 = 4096u64
+pub const COALESCED_TERMINAL_BYTES: u64 = 16u64 * 1024u64
+
+priv const FRAME_BYTES: u64 = 4u64
+
+@derive(std.Eq, std.Show, Copy)
+pub enum QueueMode {
+    Backpressure,
+    Discard,
+}
+
+@derive(std.Eq)
+pub enum QueuePushError {
+    Full { packet: et_core.packet.Packet },
+    Oversized { packet: et_core.packet.Packet },
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum OutputLane {
+    Terminal,
+    Control,
+}
+
+pub fn is_terminal_output(packet: et_core.packet.Packet) -> bool {
+    packet.header() == et_core.proto.TerminalPacketType.TerminalBuffer.to_u8()
+}
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a { std.u64.MAX } else { a + b }
+}
+
+priv fn packet_cost(packet: et_core.packet.Packet) -> u64 {
+    sat_add_u64(packet.wire_len(), FRAME_BYTES)
+}
+
+priv fn truncate_terminal(
+    move packet: et_core.packet.Packet,
+    limit: u64,
+) -> et_core.packet.Packet fails { QueuePushError } {
+    let header: u8 = packet.header()
+    let dec_res: Result<et_core.proto.TerminalBuffer, et_core.wire.WireError> =
+        try et_core.proto.TerminalBuffer.decode(packet.payload())
+    let msg: et_core.proto.TerminalBuffer = match move dec_res {
+        .Ok(m) => move m,
+        .Err(_) => fail QueuePushError.Oversized { packet: move packet },
+    }
+    let .Some(bytes) = msg.buffer else {
+        fail QueuePushError.Oversized { packet: move packet }
+    }
+    let is_stderr: Option<bool> = msg.is_stderr
+    let low: u64 = 0u64
+    let high: u64 = bytes.len()
+    while low < high {
+        let diff: u64 = high - low
+        let middle: u64 = low + (diff + 1u64) / 2u64
+        let start: u64 = bytes.len() - middle
+        let slice_vec: Vec<u8> = Vec.with_capacity<u8>(middle)
+        slice_vec.push_bytes(bytes.view_range(start, bytes.len()))
+        let encoded: Vec<u8> = (et_core.proto.TerminalBuffer {
+            buffer: .Some(move slice_vec),
+            is_stderr,
+        }).encode()
+        if sat_add_u64(encoded.len(), et_core.packet.HEADER_LEN + FRAME_BYTES) <= limit {
+            low = middle
+        } else {
+            high = middle - 1u64
+        }
+    }
+    let final_start: u64 = bytes.len() - low
+    let final_vec: Vec<u8> = Vec.with_capacity<u8>(low)
+    final_vec.push_bytes(bytes.view_range(final_start, bytes.len()))
+    let encoded: Vec<u8> = (et_core.proto.TerminalBuffer {
+        buffer: .Some(move final_vec),
+        is_stderr,
+    }).encode()
+    et_core.packet.Packet.new(header, move encoded)
+}
+
+pub struct OutputQueue {
+    priv mode: QueueMode,
+    priv limit: u64,
+    priv terminal_bytes: u64,
+    priv control_bytes: u64,
+    priv terminal_packets: u64,
+    priv control_packets: u64,
+    priv terminal: std.VecDeque<et_core.packet.Packet>,
+    priv control: std.VecDeque<et_core.packet.Packet>,
+    priv prefer_terminal: bool,
+    priv stream: et_core.output_interrupt.TerminalStream,
+    priv before_take: Option<et_core.output_interrupt.TerminalStream>,
+    priv skip_until_newline: bool,
+    priv promotion_pending: bool,
+}
+
+pub fn OutputQueue.new(mode: QueueMode, limit: u64) -> OutputQueue {
+    OutputQueue {
+        mode,
+        limit,
+        terminal_bytes: 0u64,
+        control_bytes: 0u64,
+        terminal_packets: 0u64,
+        control_packets: 0u64,
+        terminal: std.VecDeque.new<et_core.packet.Packet>(),
+        control: std.VecDeque.new<et_core.packet.Packet>(),
+        prefer_terminal: true,
+        stream: et_core.output_interrupt.TerminalStream.new(),
+        before_take: .None,
+        skip_until_newline: false,
+        promotion_pending: false,
+    }
+}
+
+priv fn OutputQueue.skip_through_newline(
+    mut q: OutputQueue,
+    move packet: et_core.packet.Packet,
+) -> Option<et_core.packet.Packet> {
+    if !q.skip_until_newline {
+        return .Some(move packet)
+    }
+    let header: u8 = packet.header()
+    let dec_res: Result<et_core.proto.TerminalBuffer, et_core.wire.WireError> =
+        try et_core.proto.TerminalBuffer.decode(packet.payload())
+    let msg: et_core.proto.TerminalBuffer = match move dec_res {
+        .Ok(m) => move m,
+        .Err(_) => return .Some(move packet),
+    }
+    let .Some(bytes) = msg.buffer else {
+        return .Some(move packet)
+    }
+    let nl: u64 = 0u64
+    let found: bool = false
+    while nl < bytes.len() {
+        if bytes[nl] == 10u8 {
+            found = true
+            break
+        }
+        nl += 1u64
+    }
+    if !found {
+        return .None
+    }
+    q.skip_until_newline = false
+    let rest_start: u64 = nl + 1u64
+    if rest_start >= bytes.len() {
+        return .None
+    }
+    let rest: Vec<u8> = Vec.with_capacity<u8>(bytes.len() - rest_start)
+    rest.push_bytes(bytes.view_range(rest_start, bytes.len()))
+    let rebuilt: Vec<u8> = (et_core.proto.TerminalBuffer {
+        buffer: .Some(move rest),
+        is_stderr: msg.is_stderr,
+    }).encode()
+    .Some(et_core.packet.Packet.new(header, move rebuilt))
+}
+
+priv fn OutputQueue.append_terminal(mut q: OutputQueue, move packet: et_core.packet.Packet) {
+    let may_ctrl: bool = match et_core.packet.decode_terminal_buffer(packet.payload()) {
+        .Some(span) => q.stream.may_contain_control(packet.payload()[span.start..span.end]),
+        .None => {
+            let dec_res: Result<et_core.proto.TerminalBuffer, et_core.wire.WireError> =
+                try et_core.proto.TerminalBuffer.decode(packet.payload())
+            match move dec_res {
+                .Ok(m) => match m.buffer {
+                    .Some(b) => q.stream.may_contain_control(b),
+                    .None => q.stream.may_contain_control([]),
+                },
+                .Err(_) => true,
+            }
+        }
+    }
+    if may_ctrl {
+        q.promotion_pending = true
+    }
+
+    if et_core.packet.decode_terminal_buffer(packet.payload()) is .Some(span)
+        && q.terminal.pop_back() is .Some(back)
+    {
+        let before: u64 = packet_cost(back)
+        let merged: bool = et_core.packet.append_terminal_buffer(
+            mut back,
+            packet.payload()[span.start..span.end],
+            span.is_stderr,
+            COALESCED_TERMINAL_BYTES,
+        )
+        let after: u64 = packet_cost(back)
+        q.terminal.push_back(move back)
+        if merged {
+            q.terminal_bytes = q.terminal_bytes - before + after
+            return
+        }
+    }
+
+    q.terminal_bytes += packet_cost(packet)
+    q.terminal_packets += 1u64
+    q.terminal.push_back(move packet)
+}
+
+priv fn OutputQueue.push_terminal(
+    mut q: OutputQueue,
+    move raw_packet: et_core.packet.Packet,
+) fails { QueuePushError } {
+    let .Some(packet) = q.skip_through_newline(move raw_packet) else {
+        return
+    }
+    if packet_cost(packet) > q.limit {
+        if q.mode == QueueMode.Backpressure {
+            fail QueuePushError.Oversized { packet: move packet }
+        }
+        packet = truncate_terminal(move packet, q.limit)?
+    }
+    let wanted: u64 = packet_cost(packet)
+    if q.mode == QueueMode.Backpressure
+        && (sat_add_u64(q.terminal_bytes, wanted) > q.limit
+            || q.terminal_packets >= MAX_PACKETS_PER_LANE)
+    {
+        fail QueuePushError.Full { packet: move packet }
+    }
+    while sat_add_u64(q.terminal_bytes, wanted) > q.limit
+        || q.terminal_packets >= MAX_PACKETS_PER_LANE
+    {
+        let .Some(removed) = q.terminal.pop_front() else {
+            fail QueuePushError.Full { packet: move packet }
+        }
+        q.terminal_bytes -= packet_cost(removed)
+        q.terminal_packets -= 1u64
+    }
+    q.append_terminal(move packet)
+}
+
+priv fn OutputQueue.push_control(
+    mut q: OutputQueue,
+    move packet: et_core.packet.Packet,
+) fails { QueuePushError } {
+    let wanted: u64 = packet_cost(packet)
+    if wanted > q.limit {
+        fail QueuePushError.Oversized { packet: move packet }
+    }
+    if sat_add_u64(q.control_bytes, wanted) > q.limit
+        || q.control_packets >= MAX_PACKETS_PER_LANE
+    {
+        fail QueuePushError.Full { packet: move packet }
+    }
+    q.control_bytes += wanted
+    q.control_packets += 1u64
+    q.control.push_back(move packet)
+}
+
+pub fn OutputQueue.push(
+    mut q: OutputQueue,
+    move packet: et_core.packet.Packet,
+) fails { QueuePushError } {
+    if is_terminal_output(packet) {
+        q.push_terminal(move packet)?
+    } else {
+        q.push_control(move packet)?
+    }
+}
+
+priv fn OutputQueue.promote_terminal_control(mut q: OutputQueue) {
+    if !q.promotion_pending || q.terminal_bytes < et_core.output_interrupt.FLUSH_THRESHOLD {
+        return
+    }
+    q.promotion_pending = false
+    let bytes: Vec<u8> = Vec.new<u8>()
+    let lengths: Vec<u64> = Vec.new<u64>()
+    let stderr_flags: Vec<Option<bool>> = Vec.new<Option<bool>>()
+    let n: u64 = q.terminal.len()
+    let i: u64 = 0u64
+    while i < n {
+        let .Some(pkt) = q.terminal.get(i) else { return }
+        let dec_res: Result<et_core.proto.TerminalBuffer, et_core.wire.WireError> =
+            try et_core.proto.TerminalBuffer.decode(pkt.payload())
+        let msg: et_core.proto.TerminalBuffer = match move dec_res {
+            .Ok(m) => move m,
+            .Err(_) => return,
+        }
+        let .Some(body) = msg.buffer else { return }
+        lengths.push(body.len())
+        stderr_flags.push(msg.is_stderr)
+        bytes.push_bytes(body)
+        i += 1u64
+    }
+    let .Some(promoted) = q.stream.promote_control(bytes) else {
+        return
+    }
+    let rebuilt: std.VecDeque<et_core.packet.Packet> = std.VecDeque.with_capacity<et_core.packet.Packet>(n)
+    let pos: u64 = 0u64
+    let idx: u64 = 0u64
+    while q.terminal.pop_front() is .Some(old_pkt) {
+        let hdr: u8 = old_pkt.header()
+        q.terminal_bytes -= packet_cost(old_pkt)
+        let len: u64 = lengths[idx]
+        let slice_vec: Vec<u8> = Vec.with_capacity<u8>(len)
+        slice_vec.push_bytes(promoted.view_range(pos, pos + len))
+        pos += len
+        let enc: Vec<u8> = (et_core.proto.TerminalBuffer {
+            buffer: .Some(move slice_vec),
+            is_stderr: stderr_flags[idx],
+        }).encode()
+        let new_pkt: et_core.packet.Packet = et_core.packet.Packet.new(hdr, move enc)
+        q.terminal_bytes += packet_cost(new_pkt)
+        rebuilt.push_back(move new_pkt)
+        idx += 1u64
+    }
+    q.terminal = move rebuilt
+}
+
+pub fn OutputQueue.take(mut q: OutputQueue) -> Option<et_core.packet.Packet> {
+    q.promote_terminal_control()
+    let maybe_pkt: Option<et_core.packet.Packet> = if q.prefer_terminal {
+        match q.terminal.pop_front() {
+            .Some(p) => .Some(move p),
+            .None => q.control.pop_front(),
+        }
+    } else {
+        match q.control.pop_front() {
+            .Some(p) => .Some(move p),
+            .None => q.terminal.pop_front(),
+        }
+    }
+    let .Some(packet) = move maybe_pkt else {
+        return .None
+    }
+    q.prefer_terminal = !q.prefer_terminal
+    if is_terminal_output(packet) {
+        q.before_take = .Some(q.stream.clone())
+        match et_core.packet.decode_terminal_buffer(packet.payload()) {
+            .Some(span) => q.stream.observe(packet.payload()[span.start..span.end]),
+            .None => {
+                let dec_res: Result<et_core.proto.TerminalBuffer, et_core.wire.WireError> =
+                    try et_core.proto.TerminalBuffer.decode(packet.payload())
+                if dec_res is .Ok(m) {
+                    if m.buffer is .Some(b) {
+                        q.stream.observe(b)
+                    } else {
+                        q.stream.observe([])
+                    }
+                }
+            }
+        }
+    }
+    .Some(move packet)
+}
+
+pub fn OutputQueue.take_control(mut q: OutputQueue) -> Option<et_core.packet.Packet> {
+    let .Some(packet) = q.control.pop_front() else {
+        return .None
+    }
+    q.prefer_terminal = true
+    .Some(move packet)
+}
+
+pub fn OutputQueue.complete(mut q: OutputQueue, packet: et_core.packet.Packet) {
+    if is_terminal_output(packet) {
+        q.terminal_bytes -= packet_cost(packet)
+        q.terminal_packets -= 1u64
+    } else {
+        q.control_bytes -= packet_cost(packet)
+        q.control_packets -= 1u64
+    }
+}
+
+pub fn OutputQueue.restore_front(mut q: OutputQueue, move packet: et_core.packet.Packet) {
+    if is_terminal_output(packet) {
+        if q.before_take is .Some(prev) {
+            q.stream = prev.clone()
+            q.before_take = .None
+        }
+        q.terminal.push_front(move packet)
+    } else {
+        q.control.push_front(move packet)
+    }
+}
+
+pub fn OutputQueue.pop(mut q: OutputQueue) -> Option<et_core.packet.Packet> {
+    let .Some(packet) = q.take() else {
+        return .None
+    }
+    q.complete(packet)
+    .Some(move packet)
+}
+
+pub fn OutputQueue.can_accept_terminal(q: OutputQueue, payload_bytes: u64) -> bool {
+    let wanted: u64 = sat_add_u64(payload_bytes, et_core.packet.HEADER_LEN + FRAME_BYTES)
+    match q.mode {
+        .Backpressure => {
+            q.terminal_packets < MAX_PACKETS_PER_LANE
+                && sat_add_u64(q.terminal_bytes, wanted) <= q.limit
+        }
+        .Discard => wanted <= q.limit,
+    }
+}
+
+pub fn OutputQueue.can_resume(q: OutputQueue, lane: OutputLane, free_bytes: u64) -> bool {
+    if lane == OutputLane.Terminal && q.mode == QueueMode.Discard {
+        return free_bytes <= q.limit
+    }
+    let (bytes, packets) = match lane {
+        .Terminal => (q.terminal_bytes, q.terminal_packets),
+        .Control => (q.control_bytes, q.control_packets),
+    }
+    packets <= MAX_PACKETS_PER_LANE / 2u64 && sat_add_u64(bytes, free_bytes) <= q.limit
+}
+
+pub fn OutputQueue.is_empty(q: OutputQueue) -> bool {
+    q.terminal.is_empty() && q.control.is_empty()
+}
+
+pub fn OutputQueue.terminal_bytes(q: OutputQueue) -> u64 {
+    q.terminal_bytes
+}
+
+pub fn OutputQueue.bytes(q: OutputQueue) -> u64 {
+    q.terminal_bytes + q.control_bytes
+}
+
+priv fn OutputQueue.filter_terminal(mut q: OutputQueue, threshold: u64) -> u64 {
+    let bytes: Vec<u8> = Vec.new<u8>()
+    let lengths: Vec<u64> = Vec.new<u64>()
+    let stderr_flags: Vec<Option<bool>> = Vec.new<Option<bool>>()
+    let n: u64 = q.terminal.len()
+    let i: u64 = 0u64
+    while i < n {
+        let .Some(pkt) = q.terminal.get(i) else { return 0u64 }
+        let dec_res: Result<et_core.proto.TerminalBuffer, et_core.wire.WireError> =
+            try et_core.proto.TerminalBuffer.decode(pkt.payload())
+        let msg: et_core.proto.TerminalBuffer = match move dec_res {
+            .Ok(m) => move m,
+            .Err(_) => return 0u64,
+        }
+        let .Some(body) = msg.buffer else { return 0u64 }
+        lengths.push(body.len())
+        stderr_flags.push(msg.is_stderr)
+        bytes.push_bytes(body)
+        i += 1u64
+    }
+    if bytes.is_empty() || bytes.len() < threshold {
+        return 0u64
+    }
+    let result: et_core.output_interrupt.FilteredOutput = q.stream.filter(bytes)
+    if result.skip_until_newline {
+        q.skip_until_newline = true
+    }
+    let pos: u64 = 0u64
+    let kept_len: u64 = result.kept.len()
+    let retained: std.VecDeque<et_core.packet.Packet> = std.VecDeque.new<et_core.packet.Packet>()
+    let idx: u64 = 0u64
+    while idx < lengths.len() {
+        let .Some(old_pkt) = q.terminal.pop_front() else { break }
+        let hdr: u8 = old_pkt.header()
+        q.terminal_bytes -= packet_cost(old_pkt)
+        q.terminal_packets -= 1u64
+        let rem: u64 = kept_len - pos
+        let count: u64 = std.num.min<u64>(rem, lengths[idx])
+        if count > 0u64 {
+            let chunk: Vec<u8> = Vec.with_capacity<u8>(count)
+            chunk.push_bytes(result.kept.view_range(pos, pos + count))
+            pos += count
+            let enc: Vec<u8> = (et_core.proto.TerminalBuffer {
+                buffer: .Some(move chunk),
+                is_stderr: stderr_flags[idx],
+            }).encode()
+            let new_pkt: et_core.packet.Packet = et_core.packet.Packet.new(hdr, move enc)
+            q.terminal_bytes += packet_cost(new_pkt)
+            q.terminal_packets += 1u64
+            retained.push_back(move new_pkt)
+        }
+        idx += 1u64
+    }
+    q.terminal = move retained
+    result.dropped
+}
+
+pub fn OutputQueue.flush_terminal_on_interrupt(mut q: OutputQueue) -> u64 {
+    q.filter_terminal(et_core.output_interrupt.FLUSH_THRESHOLD)
+}
+
+pub fn OutputQueue.discard_drained_terminal(
+    mut q: OutputQueue,
+    move drained: Vec<et_core.packet.Packet>,
+) -> u64 {
+    if drained.is_empty() {
+        return 0u64
+    }
+    let i: u64 = 0u64
+    while i < drained.len() {
+        let pkt: et_core.packet.Packet = drained[i].clone()
+        if q.skip_through_newline(move pkt) is .Some(kept_pkt) {
+            q.append_terminal(move kept_pkt)
+        }
+        i += 1u64
+    }
+    q.filter_terminal(0u64)
+}
+
+pub fn OutputQueue.set_limit(mut q: OutputQueue, limit: u64) {
+    q.limit = limit
+}
+
+pub fn OutputQueue.limit(q: OutputQueue) -> u64 {
+    q.limit
+}

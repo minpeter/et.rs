@@ -1,0 +1,1359 @@
+/// `etterminal` role implementation:
+/// - Credential parsing (`id/passkey_TERM` or `id/passkey`) from `--idpasskey`, `--idpasskeyfile`, or stdin
+/// - Detached `--session-child` spawn with structured `ETS1` readiness handshake -> `IDPASSKEY:<id>/<passkey>`
+/// - Router registration (`TerminalUserInfo` with `fd: -6`, `upstream_router_stream`, `supports_socket_connect`)
+/// - Interactive PTY shell/command (`et_sys.posix.spawn_pty_shell`), non-PTY pipe mode (`no_pty` / `#944`),
+///   idle forward-only mode (`no_shell`), and `--jump` relay to `--dsthost`/`--dstport`
+/// - Resize (`TerminalInfo`), `KillSession`, `TERMINAL_SOCKET_CONNECT` (`#934`), and `TerminalExitStatus`
+namespace et_bin.terminal
+
+priv const MAX_CREDENTIAL_INPUT: u64 = 4096u64
+priv const READY_TIMEOUT_NS: u64 = 45_000_000_000u64
+priv const MAX_OUTPUT_CHUNK: u64 = 16384u64
+priv const MAX_STATUS_MESSAGE: u64 = 8192u64
+priv const STATUS_REGISTERED: u8 = 1u8
+priv const STATUS_FAILED: u8 = 2u8
+priv const FINAL_DRAIN_MS: i32 = 2000i32
+
+@derive(std.Eq, std.Show)
+pub struct CredentialInput {
+    pub id: str,
+    pub passkey: str,
+    pub term: str,
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_valid_term_char(b: u8) -> bool {
+    is_ascii_alnum(b) || b == 45u8 || b == 95u8 || b == 46u8
+}
+
+/// Parse `<16-alnum id>/<32-alnum passkey>_<TERM>` (or `<id>/<passkey>` defaulting TERM).
+pub fn parse_credential_input(raw: str, allow_default_term: bool) -> CredentialInput fails { et_bin.sys.MsgError } {
+    let trimmed: str = et_cli.trim_ascii(raw)
+    if trimmed.is_empty() {
+        fail et_bin.sys.msg_err("expected id/passkey_TERM")
+    }
+    let creds: str = trimmed.clone()
+    let term: str = "xterm-256color"
+    if et_cli.find_byte(trimmed, 95u8) is .Some(us) {
+        creds = trimmed[0u64..us].clone()
+        term = trimmed[us + 1u64..trimmed.len()].clone()
+    } else if !allow_default_term {
+        fail et_bin.sys.msg_err("expected id/passkey_TERM")
+    }
+    let .Some(slash) = et_cli.find_byte(creds, 47u8) else {
+        fail et_bin.sys.msg_err("expected id/passkey_TERM")
+    }
+    let id: str = creds[0u64..slash].clone()
+    let passkey: str = creds[slash + 1u64..creds.len()].clone()
+    if id.len() != et_core.keys.ID_LEN {
+        fail et_bin.sys.msg_err("session id must be 16 ASCII-alphanumeric bytes")
+    }
+    for i: u64 in 0u64..id.len() {
+        if !is_ascii_alnum(id.byte(i)) {
+            fail et_bin.sys.msg_err("session id must be 16 ASCII-alphanumeric bytes")
+        }
+    }
+    if passkey.len() != et_core.keys.PASSKEY_LEN || et_core.keys.passkey_to_key(passkey).is_none() {
+        fail et_bin.sys.msg_err("passkey must be 32 ASCII-alphanumeric bytes")
+    }
+    for i: u64 in 0u64..passkey.len() {
+        if !is_ascii_alnum(passkey.byte(i)) {
+            fail et_bin.sys.msg_err("passkey must be 32 ASCII-alphanumeric bytes")
+        }
+    }
+    if term.is_empty() || term.len() > 64u64 {
+        fail et_bin.sys.msg_err("TERM contains unsupported characters or length")
+    }
+    for i: u64 in 0u64..term.len() {
+        if !is_valid_term_char(term.byte(i)) {
+            fail et_bin.sys.msg_err("TERM contains unsupported characters or length")
+        }
+    }
+    CredentialInput { id, passkey, term }
+}
+
+priv fn load_credentials(
+    parsed: et_cli.terminal.TerminalArgs,
+) -> CredentialInput needs { std.sys.Fs, et_bin.sys.EtBinSys, et_sys.posix.EtSys } fails { et_bin.sys.MsgError } {
+    if parsed.idpasskey is .Some(raw) {
+        return parse_credential_input(raw, true)?
+    }
+    if parsed.idpasskeyfile is .Some(path) {
+        let bytes: Vec<u8> = match try std.sys.Fs.read(path) {
+            .Ok(b) => move b,
+            .Err(_) => fail et_bin.sys.msg_err("could not read idpasskeyfile: $path"),
+        }
+        let s: str = et_bin.sys.bytes_to_str_lossy(bytes)
+        return parse_credential_input(s, true)?
+    }
+    // Read single line from stdin up to MAX_CREDENTIAL_INPUT bytes.
+    let buf: Vec<u8> = Vec.new<u8>()
+    let one: Vec<u8> = [0u8]
+    while buf.len() < MAX_CREDENTIAL_INPUT {
+        let rr: Result<u64, et_sys.posix.SysError> =
+            try et_sys.posix.read_raw(0i32, mut one.items.slice_mut(0u64, 1u64))
+        match rr {
+            .Ok(0u64) => break,
+            .Ok(_) => {
+                if one[0u64] == 10u8 {
+                    break
+                }
+                buf.push(one[0u64])
+            }
+            .Err(e) => {
+                if e.errno_code == 11i32 || e.errno_code == 35i32 {
+                    et_bin.sys.sleep_ms(2u32)
+                    continue
+                }
+                break
+            }
+        }
+    }
+    let line: str = et_bin.sys.bytes_to_str_lossy(buf)
+    parse_credential_input(line, true)?
+}
+
+priv fn write_ready_status(code: u8, message: str) needs { et_sys.posix.EtSys } {
+    let msg_bytes: Vec<u8> = std.bytes.of_str(message)
+    let len: u64 = std.num.min<u64>(msg_bytes.len(), MAX_STATUS_MESSAGE)
+    let frame: Vec<u8> = Vec.with_capacity<u8>(7u64 + len)
+    frame.push(69u8) // 'E'
+    frame.push(84u8) // 'T'
+    frame.push(83u8) // 'S'
+    frame.push(49u8) // '1'
+    frame.push(code)
+    frame.push(((len >> 8u64) & 0xffu64).to_u8())
+    frame.push((len & 0xffu64).to_u8())
+    if len > 0u64 {
+        let v: [u8] = msg_bytes.view_of()
+        frame.push_bytes(v[0u64..len])
+    }
+    let _w: Result<(), et_sys.posix.SysError> = try et_bin.sys.write_all_fd(1i32, frame)
+}
+
+priv fn read_exact_deadline(
+    fd: i32,
+    want: u64,
+    deadline_ns: u64,
+) -> Vec<u8> needs { et_bin.sys.EtBinSys, et_sys.posix.EtSys } fails { et_bin.sys.MsgError } {
+    let out: Vec<u8> = Vec.filled<u8>(want, 0u8)
+    let got: u64 = 0u64
+    while got < want {
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline_ns {
+            fail et_bin.sys.msg_err("timed out waiting for terminal registration")
+        }
+        let fds: Vec<i32> = [fd]
+        let evs: Vec<i16> = [et_bin.sys.POLL_IN]
+        let revs: Vec<i16> = [0i16]
+        let rem_ms: i32 = et_net.remaining_ns_to_poll_ms(deadline_ns - now)
+        let step: i32 = if rem_ms > 200i32 { 200i32 } else { rem_ms }
+        let _pr: Result<i32, et_bin.sys.BinSysError> =
+            try et_bin.sys.poll_many(fds, evs, mut revs, step)
+        if revs[0u64] == 0i16 {
+            continue
+        }
+        let rr: Result<u64, et_sys.posix.SysError> =
+            try et_sys.posix.read_raw(fd, mut out.items.slice_mut(got, want))
+        match rr {
+            .Ok(0u64) => fail et_bin.sys.msg_err("terminal status channel closed"),
+            .Ok(n) => got += n,
+            .Err(e) => {
+                if e.errno_code == 11i32 || e.errno_code == 35i32 {
+                    continue
+                }
+                fail et_bin.sys.msg_err("terminal status read failed (errno ${e.errno_code})")
+            }
+        }
+    }
+    out
+}
+
+priv fn read_ready_status(
+    fd: i32,
+    deadline_ns: u64,
+) needs { et_bin.sys.EtBinSys, et_sys.posix.EtSys } fails { et_bin.sys.MsgError } {
+    let hdr: Vec<u8> = read_exact_deadline(fd, 7u64, deadline_ns)?
+    if hdr[0u64] != 69u8 || hdr[1u64] != 84u8 || hdr[2u64] != 83u8 || hdr[3u64] != 49u8 {
+        fail et_bin.sys.msg_err("malformed terminal startup status")
+    }
+    let code: u8 = hdr[4u64]
+    let len: u64 = (hdr[5u64].to_u64() << 8u64) | hdr[6u64].to_u64()
+    if len > MAX_STATUS_MESSAGE {
+        fail et_bin.sys.msg_err("terminal startup status exceeds 8 KiB")
+    }
+    let body: Vec<u8> = if len > 0u64 {
+        read_exact_deadline(fd, len, deadline_ns)?
+    } else {
+        Vec.new<u8>()
+    }
+    if code == STATUS_REGISTERED && len == 0u64 {
+        return
+    }
+    if code == STATUS_FAILED {
+        fail et_bin.sys.msg_err(et_bin.sys.bytes_to_str_lossy(body))
+    }
+    fail et_bin.sys.msg_err("invalid terminal startup status")
+}
+
+priv fn signal_ready(ready_socket: str) needs { std.sys.Unix, std.os.Libc, et_sys.posix.EtSys } fails { et_bin.sys.MsgError } {
+    if ready_socket == "inherited" {
+        write_ready_status(STATUS_REGISTERED, "")
+        return
+    }
+    let fd_res: Result<std.os.Fd, std.sys.IoError> = try et_net.local_ipc.connect_unix(ready_socket)
+    let fd_owned: std.os.Fd = match move fd_res {
+        .Ok(f) => move f,
+        .Err(_) => fail et_bin.sys.msg_err("could not connect terminal readiness socket: $ready_socket"),
+    }
+    let raw_fd: i32 = std.os.into_raw(move fd_owned)
+    let one: Vec<u8> = [1u8]
+    let wr: Result<(), et_sys.posix.SysError> = try et_bin.sys.write_all_fd(raw_fd, one)
+    et_sys.posix.close_quiet(raw_fd)
+    if wr.is_err() {
+        fail et_bin.sys.msg_err("could not signal terminal readiness")
+    }
+}
+
+priv fn spawn_session_child(
+    router_path: str,
+    input: CredentialInput,
+    verbose: u8,
+    logdir: Option<str>,
+    logtostdout: bool,
+) needs { et_bin.sys.EtBinSys, et_sys.posix.EtSys } fails { et_bin.sys.MsgError } {
+    let exe: str = match try et_bin.sys.self_exe() {
+        .Ok(p) => p,
+        .Err(_) => fail et_bin.sys.msg_err("could not locate et executable"),
+    }
+    let argv: Vec<str> = [
+        exe,
+        "terminal",
+        "--session-child",
+        "--ready-socket",
+        "inherited",
+        "--serverfifo",
+        router_path.clone(),
+        "--verbose=${verbose}",
+    ]
+    if logdir is .Some(ld) {
+        argv.push("--logdir")
+        argv.push(ld.clone())
+    }
+    if logtostdout {
+        argv.push("--logtostdout")
+    }
+    let proc: et_bin.sys.SpawnedProc = match try et_bin.sys.spawn_exec(
+        argv,
+        et_bin.sys.STDIO_PIPE,
+        et_bin.sys.STDIO_PIPE,
+        et_bin.sys.STDIO_PIPE,
+        true,
+    ) {
+        .Ok(p) => p,
+        .Err(e) => fail et_bin.sys.msg_err("could not start terminal session process (errno ${e.errno_code})"),
+    }
+
+    let cred_line: str = "${input.id}/${input.passkey}_${input.term}\n"
+    let cred_bytes: Vec<u8> = std.bytes.of_str(cred_line)
+    let wr_cred: Result<(), et_sys.posix.SysError> =
+        try et_bin.sys.write_all_fd(proc.stdin_fd, cred_bytes)
+    et_sys.posix.close_quiet(proc.stdin_fd)
+    if wr_cred.is_err() {
+        et_sys.posix.close_quiet(proc.stdout_fd)
+        et_sys.posix.close_quiet(proc.stderr_fd)
+        et_bin.sys.kill_pid(proc.pid, et_bin.sys.SIG_KILL)
+        let _w: Result<i32, et_bin.sys.BinSysError> = try et_bin.sys.waitpid_blocking(proc.pid)
+        fail et_bin.sys.msg_err("could not send terminal credentials")
+    }
+
+    let deadline: u64 = et_net.deadline_after(std.perf.now_ns(), READY_TIMEOUT_NS)
+    let status_res: Result<(), et_bin.sys.MsgError> = try read_ready_status(proc.stdout_fd, deadline)
+    et_sys.posix.close_quiet(proc.stdout_fd)
+    match status_res {
+        .Ok(_) => {
+            et_sys.posix.close_quiet(proc.stderr_fd)
+        }
+        .Err(err) => {
+            let err_bytes: Vec<u8> = et_bin.sys.read_all_fd_limited(
+                proc.stderr_fd,
+                4096u64,
+                .Some(et_net.deadline_after(std.perf.now_ns(), 300_000_000u64)),
+            )
+            et_sys.posix.close_quiet(proc.stderr_fd)
+            et_bin.sys.kill_pid(proc.pid, et_bin.sys.SIG_KILL)
+            let _w: Result<i32, et_bin.sys.BinSysError> = try et_bin.sys.waitpid_blocking(proc.pid)
+            let stderr_txt: str = et_bin.sys.bytes_to_str_lossy(err_bytes)
+            if stderr_txt.is_empty() {
+                fail et_bin.sys.msg_err("terminal session process did not become ready: ${err.message}")
+            }
+            fail et_bin.sys.msg_err("terminal session process did not become ready: ${err.message}; stderr=$stderr_txt")
+        }
+    }
+}
+
+/// Register with the `etserver` Unix router and return `(RouterFraming, ack_supported)`.
+pub fn register_with_router(
+    router_fd: i32,
+    router_path: str,
+    input: CredentialInput,
+    upstream_stream: bool,
+) -> (et_net.local_ipc.RouterFraming, bool) needs {
+    std.sys.Fs,
+    std.os.Libc,
+    et_bin.sys.EtBinSys,
+} fails { et_bin.sys.MsgError } {
+    let ack_supported: bool = et_net.local_ipc.supports_registration_ack(router_path)
+    let info: et_core.proto.TerminalUserInfo = et_core.proto.TerminalUserInfo {
+        id: .Some(input.id.clone()),
+        passkey: .Some(input.passkey.clone()),
+        uid: .Some(et_bin.sys.geteuid().to_i64()),
+        gid: .Some(et_bin.sys.getegid().to_i64()),
+        fd: if ack_supported { .Some(-6i64) } else { .None },
+        ptyactive: .None,
+        hadreversetunnels: .None,
+        disconnect_timeout_seconds: .None,
+        supports_socket_connect: .Some(true),
+        upstream_router_stream: if ack_supported && upstream_stream { .Some(true) } else { .None },
+    }
+    let pkt: et_core.packet.Packet = et_core.packet.Packet.new(
+        et_core.proto.TerminalPacketType.TerminalUserInfo.to_u8(),
+        info.encode(),
+    )
+    if (try et_net.local_ipc.write_local_packet(router_fd, pkt)).is_err() {
+        fail et_bin.sys.msg_err("could not write terminal registration")
+    }
+    if !ack_supported {
+        return (et_net.local_ipc.RouterFraming.Upstream, false)
+    }
+    let dl: u64 = et_net.deadline_after(std.perf.now_ns(), READY_TIMEOUT_NS)
+    let ack_res: Result<et_core.packet.Packet, et_net.local_ipc.LocalPacketError> =
+        try et_net.local_ipc.read_local_packet_limited(router_fd, 65536u64, .Some(dl))
+    let ack_pkt: et_core.packet.Packet = match move ack_res {
+        .Ok(p) => move p,
+        .Err(_) => fail et_bin.sys.msg_err("terminal router closed during registration acknowledgement"),
+    }
+    match try et_net.local_ipc.parse_registration_status(ack_pkt) {
+        .Ok(framing) => (framing, true),
+        .Err(_) => fail et_bin.sys.msg_err("terminal router rejected registration"),
+    }
+}
+
+priv fn send_startup_status(
+    router_fd: i32,
+    ack_supported: bool,
+    err: Option<str>,
+) needs { std.os.Libc } fails { et_bin.sys.MsgError } {
+    if !ack_supported {
+        return
+    }
+    let pkt: et_core.packet.Packet =
+        et_net.local_ipc.status_packet(et_net.local_ipc.STARTUP_STATUS, err)
+    if (try et_net.local_ipc.write_local_packet(router_fd, pkt)).is_err() {
+        fail et_bin.sys.msg_err("could not send startup status")
+    }
+}
+
+priv fn send_terminal_output(
+    router_fd: i32,
+    data: [u8],
+    is_stderr: bool,
+) needs { std.os.Libc } fails { et_bin.sys.MsgError } {
+    if data.len == 0u64 {
+        return
+    }
+    if (try et_net.local_ipc.write_terminal_buffer_vectored(
+        router_fd,
+        data,
+        is_stderr,
+        .None,
+    )).is_err() {
+        fail et_bin.sys.msg_err("router write failed")
+    }
+}
+
+priv fn send_exit_status(
+    router_fd: i32,
+    code: i32,
+) needs { std.os.Libc } {
+    let msg: et_core.proto.TerminalExitStatus = et_core.proto.TerminalExitStatus {
+        exitcode: .Some(code),
+    }
+    let pkt: et_core.packet.Packet = et_core.packet.Packet.new(
+        et_core.proto.TerminalPacketType.TerminalExitStatus.to_u8(),
+        msg.encode(),
+    )
+    let _r: Result<(), et_net.local_ipc.LocalPacketError> =
+        try et_net.local_ipc.write_local_packet(router_fd, pkt)
+}
+
+priv fn handle_socket_connect_if_present(
+    mut dec: et_net.local_ipc.RouterStreamDecoder,
+) needs { std.os.Libc, et_sys.posix.EtSys } {
+    while dec.take_socket_request() is .Some(req_fd) {
+        et_net.local_ipc.open_requested_unix_socket(req_fd)
+    }
+}
+
+priv fn build_spawn_env(term: str, init: et_core.proto.TermInit) -> Vec<(str, str)> {
+    let env: Vec<(str, str)> = Vec.new<(str, str)>()
+    env.push(("TERM", term.clone()))
+    let count: u64 = std.num.min<u64>(init.environmentnames.len(), init.environmentvalues.len())
+    for i: u64 in 0u64..count {
+        env.push((init.environmentnames[i].clone(), init.environmentvalues[i].clone()))
+    }
+    env
+}
+
+/// Idle forward-only session (`no_shell`, e.g. `-N` / `-W`).
+priv fn run_idle_session(
+    router_fd: i32,
+    framing: et_net.local_ipc.RouterFraming,
+    ack_supported: bool,
+) -> i32 needs { std.os.Libc, et_sys.posix.EtSys, et_bin.sys.EtBinSys } {
+    if (try send_startup_status(router_fd, ack_supported, .None)).is_err() {
+        return 1i32
+    }
+    let _nb: Result<(), et_sys.posix.SysError> = try et_sys.posix.set_nonblock_raw(router_fd, true)
+    let dec: et_net.local_ipc.RouterStreamDecoder = et_net.local_ipc.RouterStreamDecoder.new(framing)
+    while true {
+        let fds: Vec<i32> = [router_fd]
+        let evs: Vec<i16> = [et_bin.sys.POLL_IN]
+        let revs: Vec<i16> = [0i16]
+        let pr: Result<i32, et_bin.sys.BinSysError> =
+            try et_bin.sys.poll_many(fds, evs, mut revs, 500i32)
+        if pr.is_err() {
+            break
+        }
+        if revs[0u64] == 0i16 {
+            continue
+        }
+        let read_res: Result<Option<et_core.packet.Packet>, et_net.local_ipc.LocalPacketError> =
+            try dec.read_from_socket(router_fd)
+        handle_socket_connect_if_present(mut dec)
+        match move read_res {
+            .Ok(.Some(pkt)) => {
+                let hdr: u8 = pkt.header()
+                if hdr == et_core.proto.TerminalPacketType.TerminalClose.to_u8() {
+                    break
+                } else if hdr == et_core.proto.TerminalPacketType.TerminalInfo.to_u8() {
+                    if (try et_core.proto.TerminalInfo.decode(pkt.payload())) is .Ok(ti) {
+                        if ti.command == .Some(et_core.proto.TerminalCommand.KillSession.to_i32()) {
+                            break
+                        }
+                    }
+                }
+            }
+            .Ok(.None) => {}
+            .Err(_) => break,
+        }
+    }
+    0i32
+}
+
+priv const MAX_PIPE_QUEUE_BYTES: u64 = 262_144u64
+
+priv fn compact_byte_queue(mut q: Vec<u8>, off: u64) -> u64 {
+    if off >= q.len() {
+        q.clear()
+        return 0u64
+    }
+    if off >= 65_536u64 {
+        let rem: u64 = q.len() - off
+        let next: Vec<u8> = Vec.with_capacity<u8>(rem)
+        let v: [u8] = q.view_of()
+        next.push_bytes(v[off..q.len()])
+        q = move next
+        return 0u64
+    }
+    off
+}
+
+priv fn flush_nb_fd(
+    fd: i32,
+    mut q: Vec<u8>,
+    off_in: u64,
+) -> u64 needs { et_sys.posix.EtSys } fails { et_sys.posix.SysError } {
+    let off: u64 = off_in
+    while off < q.len() {
+        let v: [u8] = q.view_of()
+        match try et_sys.posix.write_raw(fd, v[off..q.len()]) {
+            .Ok(0u64) => fail et_sys.posix.SysError { errno_code: 32i32 },
+            .Ok(w) => off += w,
+            .Err(e) => {
+                if e.errno_code == 4i32 {
+                    continue
+                }
+                if e.errno_code == 11i32 || e.errno_code == 35i32 {
+                    break
+                }
+                fail e
+            }
+        }
+    }
+    compact_byte_queue(mut q, off)
+}
+
+priv fn append_terminal_output_frame(
+    mut router_q: Vec<u8>,
+    data: [u8],
+    is_stderr: bool,
+) {
+    if data.len == 0u64 {
+        return
+    }
+    let copy: Vec<u8> = Vec.with_capacity<u8>(data.len)
+    copy.push_bytes(data)
+    let tb: et_core.proto.TerminalBuffer = et_core.proto.TerminalBuffer {
+        buffer: .Some(move copy),
+        is_stderr: if is_stderr { .Some(true) } else { .None },
+    }
+    let pkt: et_core.packet.Packet = et_core.packet.Packet.new(
+        et_core.proto.TerminalPacketType.TerminalBuffer.to_u8(),
+        tb.encode(),
+    )
+    if (try et_net.local_ipc.encode_local_packet(pkt)) is .Ok(frame) {
+        router_q.push_bytes(frame)
+    }
+}
+
+/// Non-PTY binary-safe full-duplex pipe session (`no_pty` / `#944`).
+priv fn run_pipe_session(
+    router_fd: i32,
+    term: str,
+    framing: et_net.local_ipc.RouterFraming,
+    ack_supported: bool,
+    init: et_core.proto.TermInit,
+) -> i32 needs { std.os.Libc, et_sys.posix.EtSys, et_bin.sys.EtBinSys } {
+    let info: et_sys.posix.UserShellInfo = match try et_sys.posix.get_home_user_shell() {
+        .Ok(u) => move u,
+        .Err(_) => et_sys.posix.UserShellInfo { home: "/", user: "", shell: "/bin/sh" },
+    }
+    let pipe_shell: str = match et_bin.sys.getenv_copy("ET_SHELL") {
+        .Some(sh) => if sh.is_empty() { info.shell } else { sh },
+        .None => info.shell,
+    }
+    let cmd_str: str = match init.command {
+        .Some(c) => c.clone(),
+        .None => "",
+    }
+    let spec: et_sys.posix.SpawnSpec = et_sys.posix.SpawnSpec {
+        shell: pipe_shell,
+        home: info.home,
+        user: info.user,
+        cmd: cmd_str,
+        env: build_spawn_env(term, init),
+    }
+    let spawned: et_sys.posix.PipeSpawn = match try et_sys.posix.spawn_pipe_cmd(spec) {
+        .Ok(s) => s,
+        .Err(e) => {
+            let _s: Result<(), et_bin.sys.MsgError> =
+                try send_startup_status(router_fd, ack_supported, .Some("could not spawn pipe command (errno ${e.errno_code})"))
+            return 1i32
+        }
+    }
+
+    if (try send_startup_status(router_fd, ack_supported, .None)).is_err() {
+        et_sys.posix.close_quiet(spawned.stdin_fd)
+        et_sys.posix.close_quiet(spawned.stdout_fd)
+        et_sys.posix.close_quiet(spawned.stderr_fd)
+        let _k: Result<(), et_sys.posix.SysError> =
+            try et_sys.posix.killpg(spawned.child_pid, et_bin.sys.SIG_TERM)
+        return 1i32
+    }
+
+    let _nb_r: Result<(), et_sys.posix.SysError> = try et_sys.posix.set_nonblock_raw(router_fd, true)
+    let _nb_i: Result<(), et_sys.posix.SysError> =
+        try et_sys.posix.set_nonblock_raw(spawned.stdin_fd, true)
+    let _nb_o: Result<(), et_sys.posix.SysError> =
+        try et_sys.posix.set_nonblock_raw(spawned.stdout_fd, true)
+    let _nb_e: Result<(), et_sys.posix.SysError> =
+        try et_sys.posix.set_nonblock_raw(spawned.stderr_fd, true)
+
+    let dec: et_net.local_ipc.RouterStreamDecoder = et_net.local_ipc.RouterStreamDecoder.new(framing)
+    let stdin_fd: i32 = spawned.stdin_fd
+    let stdin_q: Vec<u8> = Vec.new<u8>()
+    let stdin_off: u64 = 0u64
+    let stdin_eof_pending: bool = false
+    let router_q: Vec<u8> = Vec.new<u8>()
+    let router_off: u64 = 0u64
+    let stdout_open: bool = true
+    let stderr_open: bool = true
+    let router_open: bool = true
+    let child_exit: Option<i32> = .None
+    let scratch: Vec<u8> = Vec.filled<u8>(MAX_OUTPUT_CHUNK, 0u8)
+
+    while (stdout_open || stderr_open || router_off < router_q.len()) && router_open {
+        // Flush any already-queued bytes non-blockingly before polling.
+        if router_off < router_q.len() {
+            match try flush_nb_fd(router_fd, mut router_q, router_off) {
+                .Ok(no) => router_off = no,
+                .Err(_) => {
+                    router_open = false
+                    break
+                }
+            }
+        }
+        if stdin_fd >= 0i32 && stdin_off < stdin_q.len() {
+            match try flush_nb_fd(stdin_fd, mut stdin_q, stdin_off) {
+                .Ok(no) => stdin_off = no,
+                .Err(_) => {
+                    et_sys.posix.close_quiet(stdin_fd)
+                    stdin_fd = -1i32
+                    stdin_q.clear()
+                    stdin_off = 0u64
+                }
+            }
+        }
+        if stdin_fd >= 0i32 && stdin_eof_pending && stdin_off >= stdin_q.len() {
+            et_sys.posix.close_quiet(stdin_fd)
+            stdin_fd = -1i32
+        }
+        if !stdout_open && !stderr_open && router_off >= router_q.len() {
+            break
+        }
+
+        let stdin_backlog: u64 = stdin_q.len() - stdin_off
+        let router_backlog: u64 = router_q.len() - router_off
+        let want_router_in: bool = stdin_backlog < MAX_PIPE_QUEUE_BYTES
+        let want_router_out: bool = router_backlog > 0u64
+        let router_ev: i16 = (if want_router_in { et_bin.sys.POLL_IN } else { 0i16 })
+            | (if want_router_out { et_bin.sys.POLL_OUT } else { 0i16 })
+        let watch_stdout: bool = stdout_open && router_backlog < MAX_PIPE_QUEUE_BYTES
+        let watch_stderr: bool = stderr_open && router_backlog < MAX_PIPE_QUEUE_BYTES
+        let watch_stdin: bool = stdin_fd >= 0i32 && stdin_backlog > 0u64
+
+        let fds: Vec<i32> = [
+            if router_ev != 0i16 { router_fd } else { -1i32 },
+            if watch_stdout { spawned.stdout_fd } else { -1i32 },
+            if watch_stderr { spawned.stderr_fd } else { -1i32 },
+            if watch_stdin { stdin_fd } else { -1i32 },
+        ]
+        let evs: Vec<i16> = [router_ev, et_bin.sys.POLL_IN, et_bin.sys.POLL_IN, et_bin.sys.POLL_OUT]
+        let revs: Vec<i16> = [0i16, 0i16, 0i16, 0i16]
+        let pr: Result<i32, et_bin.sys.BinSysError> =
+            try et_bin.sys.poll_many(fds, evs, mut revs, 50i32)
+        if pr.is_err() {
+            break
+        }
+
+        if (revs[0u64] & et_bin.sys.POLL_OUT) != 0i16 && router_off < router_q.len() {
+            match try flush_nb_fd(router_fd, mut router_q, router_off) {
+                .Ok(no) => router_off = no,
+                .Err(_) => {
+                    router_open = false
+                    break
+                }
+            }
+        }
+
+        if (revs[0u64] & (et_bin.sys.POLL_IN | et_bin.sys.POLL_HUP | et_bin.sys.POLL_ERR)) != 0i16 {
+            let pkts_read: u64 = 0u64
+            while pkts_read < 16u64 && (stdin_q.len() - stdin_off) < MAX_PIPE_QUEUE_BYTES {
+                let rd: Result<Option<et_core.packet.Packet>, et_net.local_ipc.LocalPacketError> =
+                    try dec.read_from_socket(router_fd)
+                handle_socket_connect_if_present(mut dec)
+                match move rd {
+                    .Ok(.Some(pkt)) => {
+                        pkts_read += 1u64
+                        let hdr: u8 = pkt.header()
+                        if hdr == et_core.proto.TerminalPacketType.TerminalBuffer.to_u8() {
+                            if (try et_core.proto.TerminalBuffer.decode(pkt.payload())) is .Ok(tb) {
+                                if tb.buffer is .Some(data) {
+                                    if data.len() == 0u64 {
+                                        stdin_eof_pending = true
+                                    } else if stdin_fd >= 0i32 {
+                                        stdin_q.push_bytes(data)
+                                    }
+                                }
+                            }
+                        } else if hdr == et_core.proto.TerminalPacketType.TerminalClose.to_u8() {
+                            stdin_eof_pending = true
+                        } else if hdr == et_core.proto.TerminalPacketType.TerminalInfo.to_u8() {
+                            if (try et_core.proto.TerminalInfo.decode(pkt.payload())) is .Ok(ti) {
+                                if ti.command == .Some(et_core.proto.TerminalCommand.KillSession.to_i32()) {
+                                    let _k: Result<(), et_sys.posix.SysError> =
+                                        try et_sys.posix.killpg(spawned.child_pid, et_bin.sys.SIG_TERM)
+                                    router_open = false
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    .Ok(.None) => break,
+                    .Err(_) => {
+                        router_open = false
+                        break
+                    }
+                }
+            }
+            if stdin_fd >= 0i32 && stdin_off < stdin_q.len() {
+                match try flush_nb_fd(stdin_fd, mut stdin_q, stdin_off) {
+                    .Ok(no) => stdin_off = no,
+                    .Err(_) => {
+                        et_sys.posix.close_quiet(stdin_fd)
+                        stdin_fd = -1i32
+                        stdin_q.clear()
+                        stdin_off = 0u64
+                    }
+                }
+            }
+            if stdin_fd >= 0i32 && stdin_eof_pending && stdin_off >= stdin_q.len() {
+                et_sys.posix.close_quiet(stdin_fd)
+                stdin_fd = -1i32
+            }
+        }
+
+        if revs[3u64] != 0i16 && stdin_fd >= 0i32 && stdin_off < stdin_q.len() {
+            match try flush_nb_fd(stdin_fd, mut stdin_q, stdin_off) {
+                .Ok(no) => stdin_off = no,
+                .Err(_) => {
+                    et_sys.posix.close_quiet(stdin_fd)
+                    stdin_fd = -1i32
+                    stdin_q.clear()
+                    stdin_off = 0u64
+                }
+            }
+            if stdin_fd >= 0i32 && stdin_eof_pending && stdin_off >= stdin_q.len() {
+                et_sys.posix.close_quiet(stdin_fd)
+                stdin_fd = -1i32
+            }
+        }
+
+        if router_open && stdout_open && revs[1u64] != 0i16 {
+            let chunks: u64 = 0u64
+            while chunks < 8u64 && stdout_open && (router_q.len() - router_off) < MAX_PIPE_QUEUE_BYTES {
+                let rr: Result<u64, et_sys.posix.SysError> =
+                    try et_sys.posix.read_raw(spawned.stdout_fd, mut scratch.items.slice_mut(0u64, MAX_OUTPUT_CHUNK))
+                match rr {
+                    .Ok(0u64) => stdout_open = false,
+                    .Ok(n) => {
+                        chunks += 1u64
+                        let v: [u8] = scratch.view_of()
+                        append_terminal_output_frame(mut router_q, v[0u64..n], false)
+                    }
+                    .Err(e) => {
+                        if e.errno_code == 11i32 || e.errno_code == 35i32 {
+                            break
+                        }
+                        stdout_open = false
+                    }
+                }
+            }
+            if router_off < router_q.len() {
+                match try flush_nb_fd(router_fd, mut router_q, router_off) {
+                    .Ok(no) => router_off = no,
+                    .Err(_) => router_open = false,
+                }
+            }
+        }
+
+        if router_open && stderr_open && revs[2u64] != 0i16 {
+            let chunks: u64 = 0u64
+            while chunks < 8u64 && stderr_open && (router_q.len() - router_off) < MAX_PIPE_QUEUE_BYTES {
+                let rr: Result<u64, et_sys.posix.SysError> =
+                    try et_sys.posix.read_raw(spawned.stderr_fd, mut scratch.items.slice_mut(0u64, MAX_OUTPUT_CHUNK))
+                match rr {
+                    .Ok(0u64) => stderr_open = false,
+                    .Ok(n) => {
+                        chunks += 1u64
+                        let v: [u8] = scratch.view_of()
+                        append_terminal_output_frame(mut router_q, v[0u64..n], true)
+                    }
+                    .Err(e) => {
+                        if e.errno_code == 11i32 || e.errno_code == 35i32 {
+                            break
+                        }
+                        stderr_open = false
+                    }
+                }
+            }
+            if router_off < router_q.len() {
+                match try flush_nb_fd(router_fd, mut router_q, router_off) {
+                    .Ok(no) => router_off = no,
+                    .Err(_) => router_open = false,
+                }
+            }
+        }
+
+        if child_exit.is_none() {
+            if (try et_sys.posix.waitpid_nonblock(spawned.child_pid)) is .Ok(.Exited { code }) {
+                child_exit = .Some(code)
+            }
+        }
+    }
+
+    if stdin_fd >= 0i32 {
+        et_sys.posix.close_quiet(stdin_fd)
+    }
+    et_sys.posix.close_quiet(spawned.stdout_fd)
+    et_sys.posix.close_quiet(spawned.stderr_fd)
+
+    let final_code: i32 = match child_exit {
+        .Some(c) => c,
+        .None => match try et_sys.posix.waitpid_blocking(spawned.child_pid) {
+            .Ok(code) => code,
+            .Err(_) => 0i32,
+        },
+    }
+    if router_open {
+        let _nb_off: Result<(), et_sys.posix.SysError> =
+            try et_sys.posix.set_nonblock_raw(router_fd, false)
+        send_exit_status(router_fd, final_code)
+    }
+    0i32
+}
+
+/// Interactive PTY session (`et_sys.posix.spawn_pty_shell`).
+priv fn run_pty_session(
+    router_fd: i32,
+    term: str,
+    framing: et_net.local_ipc.RouterFraming,
+    ack_supported: bool,
+    init: et_core.proto.TermInit,
+) -> i32 needs { std.os.Libc, et_sys.posix.EtSys, et_bin.sys.EtBinSys } {
+    let _buf: Result<(), std.os.Errno> =
+        try et_net.local_ipc.minimize_terminal_output_buffering(router_fd)
+    let info: et_sys.posix.UserShellInfo = match try et_sys.posix.get_home_user_shell() {
+        .Ok(u) => move u,
+        .Err(_) => et_sys.posix.UserShellInfo { home: "/", user: "", shell: "/bin/sh" },
+    }
+    let cmd_str: str = match init.command {
+        .Some(c) => c.clone(),
+        .None => "",
+    }
+    let home_copy: str = info.home.clone()
+    let is_login_shell: bool = cmd_str.is_empty()
+    let spec: et_sys.posix.SpawnSpec = et_sys.posix.SpawnSpec {
+        shell: info.shell,
+        home: info.home,
+        user: info.user,
+        cmd: cmd_str,
+        env: build_spawn_env(term, init),
+    }
+    let pty_size: et_sys.posix.PtySize = et_sys.posix.PtySize {
+        rows: 24u16,
+        cols: 80u16,
+        xpixel: 0u16,
+        ypixel: 0u16,
+    }
+    let spawned: et_sys.posix.PtySpawn = match try et_sys.posix.spawn_pty_shell(spec, pty_size) {
+        .Ok(s) => s,
+        .Err(e) => {
+            let _s: Result<(), et_bin.sys.MsgError> =
+                try send_startup_status(router_fd, ack_supported, .Some("could not spawn PTY shell (errno ${e.errno_code})"))
+            return 1i32
+        }
+    }
+
+    if (try send_startup_status(router_fd, ack_supported, .None)).is_err() {
+        et_sys.posix.close_quiet(spawned.master_fd)
+        let _k: Result<(), et_sys.posix.SysError> =
+            try et_sys.posix.killpg(spawned.child_pid, et_bin.sys.SIG_TERM)
+        return 1i32
+    }
+
+    let sent_greeting: bool = false
+    if is_login_shell {
+        let greeting: Vec<u8> =
+            et_bin.terminal_motd.load_startup_greeting(home_copy, et_bin.sys.geteuid())
+        if !greeting.is_empty() {
+            sent_greeting = true
+            let _g: Result<(), et_bin.sys.MsgError> =
+                try send_terminal_output(router_fd, greeting, false)
+        }
+    }
+    let shaper: et_bin.terminal_motd.OutputShaper =
+        et_bin.terminal_motd.OutputShaper.new(sent_greeting)
+
+    let _nb_r: Result<(), et_sys.posix.SysError> = try et_sys.posix.set_nonblock_raw(router_fd, true)
+    let _nb_p: Result<(), et_sys.posix.SysError> =
+        try et_sys.posix.set_nonblock_raw(spawned.master_fd, true)
+
+    let dec: et_net.local_ipc.RouterStreamDecoder = et_net.local_ipc.RouterStreamDecoder.new(framing)
+    let pty_open: bool = true
+    let router_open: bool = true
+    let child_exit: Option<i32> = .None
+    let drain_deadline: Option<u64> = .None
+    let scratch: Vec<u8> = Vec.filled<u8>(MAX_OUTPUT_CHUNK, 0u8)
+
+    while pty_open && router_open {
+        if drain_deadline is .Some(dl) {
+            if std.perf.now_ns() >= dl {
+                break
+            }
+        }
+        let fds: Vec<i32> = [router_fd, spawned.master_fd]
+        let evs: Vec<i16> = [et_bin.sys.POLL_IN, et_bin.sys.POLL_IN]
+        let revs: Vec<i16> = [0i16, 0i16]
+        let pr: Result<i32, et_bin.sys.BinSysError> =
+            try et_bin.sys.poll_many(fds, evs, mut revs, 50i32)
+        if pr.is_err() {
+            break
+        }
+
+        if revs[0u64] != 0i16 {
+            while true {
+                let rd: Result<Option<et_core.packet.Packet>, et_net.local_ipc.LocalPacketError> =
+                    try dec.read_from_socket(router_fd)
+                handle_socket_connect_if_present(mut dec)
+                match move rd {
+                    .Ok(.Some(pkt)) => {
+                        let hdr: u8 = pkt.header()
+                        if hdr == et_core.proto.TerminalPacketType.TerminalBuffer.to_u8() {
+                            if (try et_core.proto.TerminalBuffer.decode(pkt.payload())) is .Ok(tb) {
+                                if tb.buffer is .Some(data) {
+                                    if data.len() > 0u64 {
+                                        let _w: Result<(), et_sys.posix.SysError> =
+                                            try et_bin.sys.write_all_fd(spawned.master_fd, data)
+                                    }
+                                }
+                            }
+                        } else if hdr == et_core.proto.TerminalPacketType.TerminalInfo.to_u8() {
+                            if (try et_core.proto.TerminalInfo.decode(pkt.payload())) is .Ok(ti) {
+                                if ti.command == .Some(et_core.proto.TerminalCommand.KillSession.to_i32()) {
+                                    let _k: Result<(), et_sys.posix.SysError> =
+                                        try et_sys.posix.killpg(spawned.child_pid, et_bin.sys.SIG_TERM)
+                                    router_open = false
+                                    break
+                                }
+                                let r: u16 = match ti.row {
+                                    .Some(v) => if v > 0i32 && v <= 65535i32 { v.to_u16() } else { 24u16 },
+                                    .None => 24u16,
+                                }
+                                let c: u16 = match ti.column {
+                                    .Some(v) => if v > 0i32 && v <= 65535i32 { v.to_u16() } else { 80u16 },
+                                    .None => 80u16,
+                                }
+                                let w: u16 = match ti.width {
+                                    .Some(v) => if v >= 0i32 && v <= 65535i32 { v.to_u16() } else { 0u16 },
+                                    .None => 0u16,
+                                }
+                                let h: u16 = match ti.height {
+                                    .Some(v) => if v >= 0i32 && v <= 65535i32 { v.to_u16() } else { 0u16 },
+                                    .None => 0u16,
+                                }
+                                let _rsz: Result<(), et_sys.posix.SysError> =
+                                    try et_sys.posix.resize_pty(
+                                        spawned.master_fd,
+                                        et_sys.posix.PtySize { rows: r, cols: c, xpixel: w, ypixel: h },
+                                    )
+                            }
+                        } else if hdr == et_core.proto.TerminalPacketType.TerminalClose.to_u8() {
+                            router_open = false
+                            break
+                        }
+                    }
+                    .Ok(.None) => break,
+                    .Err(_) => {
+                        router_open = false
+                        break
+                    }
+                }
+            }
+        }
+
+        if revs[1u64] != 0i16 {
+            let rr: Result<u64, et_sys.posix.SysError> =
+                try et_sys.posix.read_raw(spawned.master_fd, mut scratch.items.slice_mut(0u64, MAX_OUTPUT_CHUNK))
+            match rr {
+                .Ok(0u64) => {
+                    let tail: Vec<u8> = shaper.finish()
+                    if !tail.is_empty() {
+                        let _ft: Result<(), et_bin.sys.MsgError> =
+                            try send_terminal_output(router_fd, tail, false)
+                    }
+                    pty_open = false
+                }
+                .Ok(n) => {
+                    let v: [u8] = scratch.view_of()
+                    let shaped: Vec<u8> = shaper.shape(v[0u64..n])
+                    if !shaped.is_empty() {
+                        if (try send_terminal_output(router_fd, shaped, false)).is_err() {
+                            router_open = false
+                        }
+                    }
+                    // Reset post-exit idle drain deadline whenever PTY bytes are still flowing
+                    // so large outputs (e.g. 32 MiB PTY) finish cleanly without truncation.
+                    if drain_deadline.is_some() {
+                        drain_deadline = .Some(et_net.deadline_after(
+                            std.perf.now_ns(),
+                            FINAL_DRAIN_MS.to_u64() * 1_000_000u64,
+                        ))
+                    }
+                }
+                .Err(e) => {
+                    if e.errno_code != 11i32 && e.errno_code != 35i32 {
+                        pty_open = false
+                    }
+                }
+            }
+        }
+
+        if child_exit.is_none() {
+            if (try et_sys.posix.waitpid_nonblock(spawned.child_pid)) is .Ok(.Exited { code }) {
+                child_exit = .Some(code)
+                drain_deadline =
+                    .Some(et_net.deadline_after(std.perf.now_ns(), FINAL_DRAIN_MS.to_u64() * 1_000_000u64))
+            }
+        } else if (revs[1u64] & et_bin.sys.POLL_IN) == 0i16 {
+            // Child exited and no more buffered PTY bytes are immediately readable.
+            break
+        }
+    }
+
+    et_sys.posix.close_quiet(spawned.master_fd)
+    let final_code: i32 = match child_exit {
+        .Some(c) => c,
+        .None => {
+            let _k: Result<(), et_sys.posix.SysError> =
+                try et_sys.posix.killpg(spawned.child_pid, et_bin.sys.SIG_TERM)
+            match try et_sys.posix.waitpid_blocking(spawned.child_pid) {
+                .Ok(code) => code,
+                .Err(_) => 0i32,
+            }
+        }
+    }
+    if router_open {
+        let _nb_off: Result<(), et_sys.posix.SysError> =
+            try et_sys.posix.set_nonblock_raw(router_fd, false)
+        send_exit_status(router_fd, final_code)
+    }
+    0i32
+}
+
+/// Jumphost relay mode (`etterminal --jump --dsthost <HOST> --dstport <PORT>`).
+priv fn run_jump_session(
+    router_path: str,
+    input: CredentialInput,
+    dsthost: str,
+    dstport: u16,
+) -> i32 needs {
+    std.sys.Fs,
+    std.sys.Unix,
+    std.os.Libc,
+    et_sys.posix.EtSys,
+    et_sys.sodium.Sodium,
+    et_bin.sys.EtBinSys,
+} {
+    let fd_owned: std.os.Fd = match try et_net.local_ipc.connect_unix(router_path) {
+        .Ok(f) => move f,
+        .Err(_) => {
+            et_bin.sys.write_stderr_str("etterminal: could not connect jump router: $router_path\n")
+            return 1i32
+        }
+    }
+    let router_fd: i32 = std.os.into_raw(move fd_owned)
+    defer et_sys.posix.close_quiet(router_fd)
+
+    let (framing, ack_supported): (et_net.local_ipc.RouterFraming, bool) =
+        match try register_with_router(router_fd, router_path, input, false) {
+            .Ok(pair) => pair,
+            .Err(err) => {
+                et_bin.sys.write_stderr_str("etterminal: ${err.message}\n")
+                return 1i32
+            }
+        }
+
+    // Print IDPASSKEY marker to bootstrapper before waiting on JumphostInit.
+    et_bin.sys.write_stdout_str("IDPASSKEY:${input.id}/${input.passkey}\n")
+
+    let init_pkt: et_core.packet.Packet = match try et_net.local_ipc.read_local_packet(router_fd) {
+        .Ok(p) => move p,
+        .Err(_) => return 1i32,
+    }
+    if init_pkt.header() != et_core.proto.TerminalPacketType.JumphostInit.to_u8() {
+        let _s: Result<(), et_bin.sys.MsgError> = try send_startup_status(router_fd, ack_supported, .Some("expected JumphostInit"))
+        return 1i32
+    }
+    let payload: et_core.proto.InitialPayload =
+        match try et_core.proto.InitialPayload.decode_compat(init_pkt.payload()) {
+            .Ok(p) => move p,
+            .Err(_) => {
+                let _s: Result<(), et_bin.sys.MsgError> =
+                    try send_startup_status(router_fd, ack_supported, .Some("malformed JumphostInit payload"))
+                return 1i32
+            }
+        }
+    let .Some(key) = et_core.keys.passkey_to_key(input.passkey) else {
+        let _s: Result<(), et_bin.sys.MsgError> = try send_startup_status(router_fd, ack_supported, .Some("invalid passkey"))
+        return 1i32
+    }
+
+    let dst_fd: i32 = match try et_bin.sys.tcp_connect(dsthost, dstport, 10000i32) {
+        .Ok(fd) => fd,
+        .Err(e) => {
+            let _s: Result<(), et_bin.sys.MsgError> = try send_startup_status(
+                router_fd,
+                ack_supported,
+                .Some("could not connect to jump destination $dsthost:$dstport (errno ${e.errno_code})"),
+            )
+            return 1i32
+        }
+    }
+    let hs_dl: u64 = et_net.deadline_after(std.perf.now_ns(), et_net.handshake.HANDSHAKE_TIMEOUT_NS)
+    let hs_res: Result<et_core.proto.ConnectResponse, et_net.handshake.HandshakeError> =
+        try et_net.handshake.client_handshake(dst_fd, input.id, key, false, hs_dl)
+    if hs_res.is_err() {
+        et_sys.posix.close_quiet(dst_fd)
+        let _s: Result<(), et_bin.sys.MsgError> =
+            try send_startup_status(router_fd, ack_supported, .Some("jump destination handshake failed"))
+        return 1i32
+    }
+    let conn: et_net.connection.Connection = et_net.connection.Connection.new_client_raw(dst_fd, key)
+    payload.jumphost = .Some(false)
+    let init_out: et_core.packet.Packet = et_net.handshake.encode_initial_payload_packet(payload)
+    if (try conn.write_packet_live(init_out.header(), init_out.payload())).is_err() {
+        conn.close()
+        let _s: Result<(), et_bin.sys.MsgError> =
+            try send_startup_status(router_fd, ack_supported, .Some("jump destination initial payload failed"))
+        return 1i32
+    }
+    let resp_pkt: et_core.packet.Packet = match try conn.read_packet_until(
+        et_net.deadline_after(std.perf.now_ns(), 10_000_000_000u64),
+    ) {
+        .Ok(p) => move p,
+        .Err(_) => {
+            conn.close()
+            let _s: Result<(), et_bin.sys.MsgError> =
+                try send_startup_status(router_fd, ack_supported, .Some("jump destination initial response failed"))
+            return 1i32
+        }
+    }
+    if (try send_startup_status(router_fd, ack_supported, .None)).is_err() {
+        conn.close()
+        return 1i32
+    }
+    let resp_pl: Vec<u8> = Vec.with_capacity<u8>(resp_pkt.payload().len)
+    resp_pl.push_bytes(resp_pkt.payload())
+    let jump_resp: et_core.packet.Packet = et_core.packet.Packet.new(
+        et_core.proto.TerminalPacketType.JumphostInit.to_u8(),
+        move resp_pl,
+    )
+    if (try et_net.local_ipc.write_local_packet(router_fd, jump_resp)).is_err() {
+        conn.close()
+        return 1i32
+    }
+
+    let _nb_r: Result<(), et_sys.posix.SysError> = try et_sys.posix.set_nonblock_raw(router_fd, true)
+    let dec: et_net.local_ipc.RouterStreamDecoder = et_net.local_ipc.RouterStreamDecoder.new(framing)
+    let running: bool = true
+    while running {
+        let fds: Vec<i32> = [router_fd, conn.raw_fd()]
+        let evs: Vec<i16> = [et_bin.sys.POLL_IN, et_bin.sys.POLL_IN]
+        let revs: Vec<i16> = [0i16, 0i16]
+        let pr: Result<i32, et_bin.sys.BinSysError> =
+            try et_bin.sys.poll_many(fds, evs, mut revs, 200i32)
+        if pr.is_err() {
+            break
+        }
+        if revs[0u64] != 0i16 {
+            while true {
+                let rd: Result<Option<et_core.packet.Packet>, et_net.local_ipc.LocalPacketError> =
+                    try dec.read_from_socket(router_fd)
+                match move rd {
+                    .Ok(.Some(pkt)) => {
+                        if (try conn.write_packet(pkt.header(), pkt.payload())).is_err() {
+                            running = false
+                            break
+                        }
+                    }
+                    .Ok(.None) => break,
+                    .Err(_) => {
+                        running = false
+                        break
+                    }
+                }
+            }
+        }
+        if running && (revs[1u64] != 0i16 || conn.has_buffered_read()) {
+            while true {
+                let rd: Result<Option<et_core.packet.Packet>, et_net.connection.ConnError> =
+                    try conn.try_read_packet()
+                match move rd {
+                    .Ok(.Some(pkt)) => {
+                        let hdr: u8 = pkt.header()
+                        if hdr == et_core.proto.TerminalPacketType.KeepAlive.to_u8() {
+                            if et_core.keepalive.decode_ack(pkt.payload()) is .Some(seq) {
+                                conn.acknowledge_delivery(seq)
+                            }
+                            continue
+                        }
+                        if (try et_net.local_ipc.write_local_packet(router_fd, pkt)).is_err() {
+                            running = false
+                            break
+                        }
+                    }
+                    .Ok(.None) => break,
+                    .Err(_) => {
+                        running = false
+                        break
+                    }
+                }
+            }
+        }
+    }
+    conn.close()
+    0i32
+}
+
+/// Core session-child runner (also callable directly from in-process E2E tests).
+pub fn run_registered_session(
+    router_path: str,
+    input: CredentialInput,
+    ready_socket: Option<str>,
+) -> i32 needs {
+    std.sys.Fs,
+    std.sys.Unix,
+    std.os.Libc,
+    et_sys.posix.EtSys,
+    et_bin.sys.EtBinSys,
+} {
+    let fd_owned: std.os.Fd = match try et_net.local_ipc.connect_unix(router_path) {
+        .Ok(f) => move f,
+        .Err(_) => {
+            if ready_socket == .Some("inherited") {
+                write_ready_status(STATUS_FAILED, "could not connect terminal router: $router_path")
+            } else {
+                et_bin.sys.write_stderr_str("etterminal: could not connect terminal router: $router_path\n")
+            }
+            return 1i32
+        }
+    }
+    let router_fd: i32 = std.os.into_raw(move fd_owned)
+    defer et_sys.posix.close_quiet(router_fd)
+
+    let (framing, ack_supported): (et_net.local_ipc.RouterFraming, bool) =
+        match try register_with_router(router_fd, router_path, input, true) {
+            .Ok(pair) => pair,
+            .Err(err) => {
+                if ready_socket == .Some("inherited") {
+                    write_ready_status(STATUS_FAILED, err.message)
+                } else {
+                    et_bin.sys.write_stderr_str("etterminal: ${err.message}\n")
+                }
+                return 1i32
+            }
+        }
+
+    if ready_socket is .Some(rs) {
+        if (try signal_ready(rs)).is_err() {
+            return 1i32
+        }
+        et_bin.sys.redirect_stdio_devnull()
+    }
+
+    let init_pkt: et_core.packet.Packet = match try et_net.local_ipc.read_local_packet(router_fd) {
+        .Ok(p) => move p,
+        .Err(_) => return 1i32,
+    }
+    if init_pkt.header() != et_core.proto.TerminalPacketType.TerminalInit.to_u8() {
+        let _s: Result<(), et_bin.sys.MsgError> = try send_startup_status(router_fd, ack_supported, .Some("expected TerminalInit"))
+        return 1i32
+    }
+    let term_init: et_core.proto.TermInit =
+        match try et_core.proto.TermInit.decode(init_pkt.payload()) {
+            .Ok(ti) => move ti,
+            .Err(_) => {
+                let _s: Result<(), et_bin.sys.MsgError> =
+                    try send_startup_status(router_fd, ack_supported, .Some("malformed TermInit"))
+                return 1i32
+            }
+        }
+
+    if term_init.no_shell == .Some(true) {
+        return run_idle_session(router_fd, framing, ack_supported)
+    }
+    if term_init.no_pty == .Some(true) {
+        return run_pipe_session(router_fd, input.term, framing, ack_supported, term_init)
+    }
+    run_pty_session(router_fd, input.term, framing, ack_supported, term_init)
+}
+
+pub fn run(args: [str]) -> i32 needs {
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Env,
+    std.os.Libc,
+    et_sys.posix.EtSys,
+    et_sys.sodium.Sodium,
+    et_bin.sys.EtBinSys,
+} {
+    et_bin.sys.ignore_sigpipe()
+    let parsed: et_cli.terminal.TerminalArgs =
+        match try et_cli.terminal.TerminalArgs.parse_args(args) {
+            .Ok(p) => move p,
+            .Err(e) => {
+                let msg: str = e.message()
+                if e.is_stderr() {
+                    et_bin.sys.write_stderr_str("$msg\n")
+                } else {
+                    et_bin.sys.write_stdout_str("$msg\n")
+                }
+                return e.exit_code()
+            }
+        }
+
+    if parsed.session_child {
+        et_bin.sys.close_inherited_fds(2i32)
+        let _s: Result<(), et_bin.sys.BinSysError> = try et_bin.sys.setsid()
+    }
+
+    let input: CredentialInput = match try load_credentials(parsed) {
+        .Ok(c) => move c,
+        .Err(err) => {
+            if parsed.session_child && parsed.ready_socket == .Some("inherited") {
+                write_ready_status(STATUS_FAILED, err.message)
+            } else {
+                et_bin.sys.write_stderr_str("etterminal: ${err.message}\n")
+            }
+            return 1i32
+        }
+    }
+
+    let router_path: str = match parsed.serverfifo {
+        .Some(p) => p.clone(),
+        .None => et_server.router.default_router_path(),
+    }
+
+    if parsed.jump {
+        let .Some(dst) = parsed.dsthost else {
+            et_bin.sys.write_stderr_str("etterminal: --jump requires --dsthost\n")
+            return 1i32
+        }
+        return run_jump_session(router_path, input, dst, parsed.dstport)
+    }
+
+    let logger: et_bin.logging.Logger = et_bin.logging.Logger.init(
+        "etterminal",
+        et_bin.logging.LogConfig {
+            logdir: parsed.logdir.clone(),
+            logtostdout: parsed.logtostdout,
+            silent: false,
+            verbose: parsed.verbose,
+        },
+    )
+    defer logger.close()
+    logger.log(1u8, "starting etterminal session_child=${parsed.session_child} jump=${parsed.jump}")
+
+    if !parsed.session_child {
+        match try spawn_session_child(router_path, input, parsed.verbose, parsed.logdir, parsed.logtostdout) {
+            .Ok(_) => {
+                et_bin.sys.write_stdout_str("IDPASSKEY:${input.id}/${input.passkey}\n")
+                return 0i32
+            }
+            .Err(err) => {
+                et_bin.sys.write_stderr_str("etterminal: ${err.message}\n")
+                return 1i32
+            }
+        }
+    }
+
+    run_registered_session(router_path, input, parsed.ready_socket)
+}

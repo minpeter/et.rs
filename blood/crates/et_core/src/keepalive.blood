@@ -1,0 +1,99 @@
+/// Delivery acknowledgements piggybacked on keep-alive packets (8-byte BE sequence).
+namespace et_core.keepalive
+
+pub const ACK_PAYLOAD_LEN: u64 = 8u64
+pub const ACK_INTERVAL_BYTES: u64 = 512u64 * 1024u64
+
+@derive(std.Eq, std.Show, Copy)
+pub enum AckSide {
+    Initiator,
+    Responder,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct AckQuery {
+    pub side: AckSide,
+    pub sequence: i64,
+    pub data_sequence: i64,
+    pub peer_acknowledges: bool = false,
+    pub volume: bool = false,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct AckSchedule {
+    priv attached: Option<i64> = .None,
+}
+
+pub fn AckSchedule.new() -> AckSchedule {
+    AckSchedule { attached: .None }
+}
+
+/// Encode a reader sequence number as an 8-byte big-endian keep-alive acknowledgement.
+pub fn encode_ack(sequence: i64) -> [u8; 8] {
+    let clamped: u64 = if sequence < 0i64 { 0u64 } else { sequence.to_u64() }
+    [
+        ((clamped >> 56u64) & 0xffu64).to_u8(),
+        ((clamped >> 48u64) & 0xffu64).to_u8(),
+        ((clamped >> 40u64) & 0xffu64).to_u8(),
+        ((clamped >> 32u64) & 0xffu64).to_u8(),
+        ((clamped >> 24u64) & 0xffu64).to_u8(),
+        ((clamped >> 16u64) & 0xffu64).to_u8(),
+        ((clamped >> 8u64) & 0xffu64).to_u8(),
+        (clamped & 0xffu64).to_u8(),
+    ]
+}
+
+/// Decode an 8-byte big-endian keep-alive payload into a non-negative `i64` sequence.
+/// Returns `.None` for legacy empty payloads, wrong lengths, or negative signed values.
+pub fn decode_ack(payload: [u8]) -> Option<i64> {
+    if payload.len != ACK_PAYLOAD_LEN {
+        return .None
+    }
+    let raw: u64 = (payload[0].to_u64() << 56u64)
+        | (payload[1].to_u64() << 48u64)
+        | (payload[2].to_u64() << 40u64)
+        | (payload[3].to_u64() << 32u64)
+        | (payload[4].to_u64() << 24u64)
+        | (payload[5].to_u64() << 16u64)
+        | (payload[6].to_u64() << 8u64)
+        | payload[7].to_u64()
+    let val: i64 = raw.to_i64()
+    if val < 0i64 {
+        return .None
+    }
+    .Some(val)
+}
+
+/// Convert an optional 8-byte acknowledgement into payload bytes (empty when `.None`).
+pub fn ack_bytes(ack: Option<[u8; 8]>) -> Vec<u8> {
+    match ack {
+        .Some(arr) => {
+            let out: Vec<u8> = Vec.with_capacity<u8>(ACK_PAYLOAD_LEN)
+            let i: u64 = 0u64
+            while i < ACK_PAYLOAD_LEN {
+                out.push(arr[i])
+                i += 1u64
+            }
+            out
+        }
+        .None => Vec.new<u8>(),
+    }
+}
+
+/// Decide whether the next keep-alive should carry an acknowledgement payload.
+pub fn AckSchedule.next(mut s: AckSchedule, q: AckQuery) -> Option<[u8; 8]> {
+    let attach: bool = match s.attached {
+        .None => q.peer_acknowledges || q.side == AckSide.Initiator,
+        .Some(prev) => {
+            q.peer_acknowledges
+                && (q.volume
+                    || q.data_sequence > prev
+                    || q.sequence - prev >= et_core.backed_writer.ACK_RETAIN_FLOOR_PACKETS.to_i64())
+        }
+    }
+    if attach {
+        s.attached = .Some(q.sequence)
+        return .Some(encode_ack(q.sequence))
+    }
+    .None
+}

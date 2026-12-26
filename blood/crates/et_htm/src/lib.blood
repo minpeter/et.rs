@@ -1,0 +1,7 @@
+/// Headless Terminal Multiplexer (`et_htm`) crate root.
+///
+/// Full tmux control-mode & VT100/ANSI screen parity with `et.rs/crates/et-htm`
+/// and upstream EternalTerminal `1475ffa0` (including `#947` `POLLNVAL` guard).
+namespace et_htm
+
+pub const VERSION: str = "6.2.11"

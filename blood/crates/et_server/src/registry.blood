@@ -1,0 +1,506 @@
+/// Session registration registry for `etserver`:
+/// - HashDoS-safe `std.SecureMap` storage keyed by 16-char alphanumeric client ID
+/// - Monotonic `u64` registration generations (`RegistrationIdentity`)
+/// - Kernel peer credential (`SO_PEERCRED`) ownership enforcement (#890)
+/// - Dead-peer replacement (`#942`) with constant-time key verification and `superseded` reporting
+/// - Recent removal tracking within `RECOVERY_GRACE_NS` to suppress bogus `RETRY_LATER`
+namespace et_server.registry
+
+pub const MAX_PENDING_REGISTRATIONS: u64 = 64u64
+pub const REGISTRATION_TIMEOUT_NS: u64 = 5_000_000_000u64
+pub const MAX_REGISTERED_SESSIONS: u64 = 1024u64
+
+priv const CLIENT_ID_LEN: u64 = 16u64
+priv const ETTERMINAL_STARTUP_ACK_FD_SENTINEL: i64 = -6i64
+priv const POSIX_POLLNVAL: i16 = 0x0020i16
+
+@derive(std.Eq, std.Show)
+pub struct RegistrationIdentity {
+    pub id: str,
+    pub generation: u64,
+}
+
+@derive(std.Eq, std.Show)
+pub enum RegistrationError {
+    Invalid,
+    Duplicate,
+    CapacityExceeded,
+    NotFound,
+    Timeout,
+    PeerRejected,
+    StartupFailed { message: str },
+    Io { kind: std.sys.IoKind },
+    Sys { err: et_sys.posix.SysError },
+}
+
+@derive(std.Eq, std.Show)
+pub enum StartupStatus {
+    Pending,
+    Ready,
+    Failed { message: str },
+}
+
+@derive(std.Eq)
+pub struct Registration {
+    pub id: str,
+    pub generation: u64,
+    pub key: [u8; 32],
+    pub uid: u32,
+    pub gid: u32,
+    pub pid: Option<i32>,
+    pub startup_ack: bool,
+    pub router_framing: et_net.local_ipc.RouterFraming,
+    pub pty_active: bool,
+    pub had_reverse_tunnels: bool,
+    pub disconnect_timeout_seconds: Option<i32>,
+    pub socket_connect: bool,
+}
+
+@derive(std.Eq)
+pub struct RegisterOutcome {
+    pub registration: Registration,
+    pub superseded: Option<RegistrationIdentity>,
+}
+
+priv struct RegistryEntry {
+    reg: Registration,
+    /// Owned raw fd kept for `peer_closed` probing and `dup`-cloning to the bridge.
+    /// Set to `-1` once closed.
+    stream_fd: i32,
+    startup: StartupStatus,
+}
+
+priv struct CompletedStartup {
+    generation: u64,
+    status: StartupStatus,
+    completed_at_ns: u64,
+}
+
+/// HashDoS-safe registry of live `etterminal` registrations.
+/// Call `Registry.close_all(mut r)` on server teardown to close all retained fds.
+pub struct Registry {
+    priv entries: std.SecureMap<str, RegistryEntry>,
+    priv removed: std.SecureMap<str, u64>,
+    priv completed_startups: std.SecureMap<str, CompletedStartup>,
+    priv next_generation: u64,
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+}
+
+/// Validate a 16-character ASCII alphanumeric ET client/session ID.
+pub fn valid_client_id(id: str) -> bool {
+    let bytes: [u8] = id
+    if bytes.len != CLIENT_ID_LEN {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < bytes.len {
+        if !is_ascii_alnum(bytes[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn Registration.identity(r: Registration) -> RegistrationIdentity {
+    RegistrationIdentity {
+        id: r.id.clone(),
+        generation: r.generation,
+    }
+}
+
+pub fn Registration.same_generation(a: Registration, b: Registration) -> bool {
+    a.id == b.id && a.generation == b.generation
+}
+
+/// Validate a `TerminalUserInfo` registration against kernel-reported Unix peer credentials.
+/// Kernel `SO_PEERCRED` `uid`/`gid` unconditionally replace any peer-supplied `uid`/`gid`
+/// so an unprivileged client cannot forge root ownership (#890).
+pub fn validate_registration(
+    user_info: et_core.proto.TerminalUserInfo,
+    peer: et_net.local_ipc.PeerCreds,
+    generation: u64,
+) -> Registration fails { RegistrationError } {
+    let id: str = match user_info.id {
+        .Some(v) => v.clone(),
+        .None => fail RegistrationError.Invalid,
+    }
+    if !valid_client_id(id) {
+        fail RegistrationError.Invalid
+    }
+    let passkey: str = match user_info.passkey {
+        .Some(v) => v.clone(),
+        .None => fail RegistrationError.Invalid,
+    }
+    let key: [u8; 32] = match et_core.keys.passkey_to_key(passkey) {
+        .Some(k) => k,
+        .None => fail RegistrationError.Invalid,
+    }
+    let startup_ack: bool = user_info.fd == .Some(ETTERMINAL_STARTUP_ACK_FD_SENTINEL)
+    let router_framing: et_net.local_ipc.RouterFraming =
+        if startup_ack && user_info.upstream_router_stream != .Some(true) {
+            et_net.local_ipc.RouterFraming.Packets
+        } else {
+            et_net.local_ipc.RouterFraming.Upstream
+        }
+    let pty_active: bool = match user_info.ptyactive {
+        .Some(v) => v,
+        .None => false,
+    }
+    let had_reverse_tunnels: bool = match user_info.hadreversetunnels {
+        .Some(v) => v,
+        .None => false,
+    }
+    let socket_connect: bool = router_framing == et_net.local_ipc.RouterFraming.Upstream
+        && user_info.supports_socket_connect == .Some(true)
+    Registration {
+        id,
+        generation,
+        key,
+        uid: peer.uid,
+        gid: peer.gid,
+        pid: peer.pid,
+        startup_ack,
+        router_framing,
+        pty_active,
+        had_reverse_tunnels,
+        disconnect_timeout_seconds: user_info.disconnect_timeout_seconds,
+        socket_connect,
+    }
+}
+
+/// Check whether the remote peer of `raw_fd` has closed its side of the Unix socket.
+/// Returns `true` on `POLLHUP`/`POLLERR`/`POLLNVAL` even when unread bytes remain queued
+/// in the receive buffer (`#942`), or when `POLLIN` + `MSG_PEEK` observes clean EOF.
+pub fn peer_closed(raw_fd: i32) -> bool needs { std.os.Libc, et_sys.posix.EtSys } {
+    if raw_fd < 0i32 {
+        return true
+    }
+    let events: i16 = std.os.POLLIN | std.os.POLLHUP | std.os.POLLERR
+    let poll_res: Result<et_net.PollWaitResult, std.os.Errno> =
+        try et_net.poll_fd_now(raw_fd, events)
+    match poll_res {
+        .Ok(.TimedOut) => false,
+        .Ok(.Ready { revents }) => {
+            if (revents & (std.os.POLLHUP | std.os.POLLERR | POSIX_POLLNVAL)) != 0i16 {
+                return true
+            }
+            if (revents & std.os.POLLIN) != 0i16 {
+                let peek_res: Result<et_sys.posix.RecvPeekResult, et_sys.posix.SysError> =
+                    try et_sys.posix.recv_peek_nonblock(raw_fd)
+                return match peek_res {
+                    .Ok(.Eof) => true,
+                    .Ok(.Readable) => false,
+                    .Ok(.WouldBlock) => false,
+                    .Err(_) => true,
+                }
+            }
+            false
+        }
+        .Err(_) => true,
+    }
+}
+
+/// Create a new HashDoS-safe `Registry` seeded from OS CSPRNG.
+pub fn Registry.new() -> Registry needs { std.sys.Random } fails { RegistrationError } {
+    let entries: std.SecureMap<str, RegistryEntry> = try {
+        std.SecureMap.new<str, RegistryEntry>()?
+    } catch {
+        e => fail RegistrationError.Io { kind: e.kind }
+    }
+    let removed: std.SecureMap<str, u64> = try {
+        std.SecureMap.new<str, u64>()?
+    } catch {
+        e => fail RegistrationError.Io { kind: e.kind }
+    }
+    let completed_startups: std.SecureMap<str, CompletedStartup> = try {
+        std.SecureMap.new<str, CompletedStartup>()?
+    } catch {
+        e => fail RegistrationError.Io { kind: e.kind }
+    }
+    Registry {
+        entries: move entries,
+        removed: move removed,
+        completed_startups: move completed_startups,
+        next_generation: 1u64,
+    }
+}
+
+pub fn Registry.len(r: Registry) -> u64 {
+    r.entries.len()
+}
+
+pub fn Registry.is_empty(r: Registry) -> bool {
+    r.entries.is_empty()
+}
+
+priv fn Registry.alloc_generation(mut r: Registry) -> u64 {
+    let gen: u64 = r.next_generation
+    r.next_generation += 1u64
+    gen
+}
+
+priv fn close_entry_fd(mut entry: RegistryEntry) needs { et_sys.posix.EtSys } {
+    if entry.stream_fd >= 0i32 {
+        et_sys.posix.close_quiet(entry.stream_fd)
+        entry.stream_fd = -1i32
+    }
+}
+
+priv fn prune_removed(mut r: Registry, now_ns: u64) {
+    if !r.removed.is_empty() {
+        let keys: Vec<str> = r.removed.keys()
+        let i: u64 = 0u64
+        while i < keys.len() {
+            let k: str = keys[i].clone()
+            let expired: bool = match r.removed.get_view_str(k) {
+                .Some(ts) => now_ns >= ts && (now_ns - ts) >= et_core.RECOVERY_GRACE_NS,
+                .None => false,
+            }
+            if expired {
+                let _rm: Option<u64> = r.removed.remove(k)
+            }
+            i += 1u64
+        }
+    }
+    if !r.completed_startups.is_empty() {
+        let ckeys: Vec<str> = r.completed_startups.keys()
+        let j: u64 = 0u64
+        while j < ckeys.len() {
+            let ck: str = ckeys[j].clone()
+            let cexpired: bool = match r.completed_startups.get_view_str(ck) {
+                .Some(cs) => now_ns >= cs.completed_at_ns
+                    && (now_ns - cs.completed_at_ns) >= et_core.RECOVERY_GRACE_NS,
+                .None => false,
+            }
+            if cexpired {
+                let _crm: Option<CompletedStartup> = r.completed_startups.remove(ck)
+            }
+            j += 1u64
+        }
+    }
+}
+
+/// Register a validated `TerminalUserInfo` and take ownership of `stream_fd` on success.
+/// On error, the caller retains ownership of `stream_fd`.
+///
+/// Implements EternalTerminal `#942`: if `id` is already registered, replace it ONLY when
+/// the caller has the same kernel `uid`, matches the existing key in constant time, and
+/// the previous registration's peer has closed (`peer_closed == true`). In that case,
+/// `RegisterOutcome.superseded` carries the retired `RegistrationIdentity` so the router
+/// and session runtime can tear it down immediately.
+pub fn Registry.register(
+    mut r: Registry,
+    user_info: et_core.proto.TerminalUserInfo,
+    peer: et_net.local_ipc.PeerCreds,
+    stream_fd: i32,
+) -> RegisterOutcome needs { std.os.Libc, et_sys.posix.EtSys } fails { RegistrationError } {
+    let gen: u64 = r.alloc_generation()
+    let reg: Registration = validate_registration(user_info, peer, gen)?
+    let id: str = reg.id.clone()
+    let superseded: Option<RegistrationIdentity> = .None
+
+    if r.entries.contains_str(id) {
+        let can_replace: bool = match r.entries.get_view_str(id) {
+            .Some(existing) => {
+                existing.reg.uid == reg.uid
+                    && et_core.crypto.constant_time_eq(existing.reg.key, reg.key)
+                    && peer_closed(existing.stream_fd)
+            }
+            .None => false,
+        }
+        if !can_replace {
+            fail RegistrationError.Duplicate
+        }
+        if r.entries.remove(id.clone()) is .Some(old_entry) {
+            let old_ident: RegistrationIdentity = old_entry.reg.identity()
+            close_entry_fd(mut old_entry)
+            superseded = .Some(move old_ident)
+        }
+    } else if r.entries.len() >= MAX_REGISTERED_SESSIONS {
+        fail RegistrationError.CapacityExceeded
+    }
+
+    let _unmark: Option<u64> = r.removed.remove(id.clone())
+    let _unc: Option<CompletedStartup> = r.completed_startups.remove(id.clone())
+    let out_reg: Registration = reg.clone()
+    let entry: RegistryEntry = RegistryEntry {
+        reg: move reg,
+        stream_fd,
+        startup: StartupStatus.Pending,
+    }
+    r.entries.insert(id, move entry)
+    RegisterOutcome {
+        registration: move out_reg,
+        superseded: move superseded,
+    }
+}
+
+/// Look up the current registration metadata for `id`.
+pub fn Registry.get(r: Registry, id: str) -> Option<Registration> {
+    match r.entries.get_view_str(id) {
+        .Some(entry) => .Some(entry.reg.clone()),
+        .None => .None,
+    }
+}
+
+/// Check whether `identity` (exact `id` + `generation`) is still the live registration.
+pub fn Registry.contains_identity(r: Registry, identity: RegistrationIdentity) -> bool {
+    match r.entries.get_view_str(identity.id) {
+        .Some(entry) => entry.reg.generation == identity.generation,
+        .None => false,
+    }
+}
+
+/// Return the raw fd currently owned by `identity`, if still registered.
+pub fn Registry.stream_fd_for(r: Registry, identity: RegistrationIdentity) -> Option<i32> {
+    match r.entries.get_view_str(identity.id) {
+        .Some(entry) => {
+            if entry.reg.generation == identity.generation && entry.stream_fd >= 0i32 {
+                .Some(entry.stream_fd)
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+/// Duplicate (`dup(2)`) the terminal Unix stream for `identity` so a session handler can
+/// own its own descriptor while the registry retains the original fd for `#942` liveness checks.
+pub fn Registry.clone_stream(
+    r: Registry,
+    identity: RegistrationIdentity,
+) -> i32 needs { et_sys.posix.EtSys } fails { RegistrationError } {
+    let raw_fd: i32 = match r.stream_fd_for(identity) {
+        .Some(fd) => fd,
+        .None => fail RegistrationError.NotFound,
+    }
+    try {
+        et_sys.posix.dup(raw_fd)?
+    } catch {
+        e => fail RegistrationError.Sys { err: e }
+    }
+}
+
+/// Update the startup acknowledgement status for `identity`.
+/// Preserves terminal `Ready`/`Failed` status across fast-exiting terminal disconnects
+/// (commit `1802f33`) so `startup_completed` and `startup_status` remain accurate even
+/// if the router removes the registration immediately after `STARTUP_STATUS` is sent.
+pub fn Registry.set_startup_status(
+    mut r: Registry,
+    identity: RegistrationIdentity,
+    status: StartupStatus,
+) -> bool {
+    let is_final: bool = !(status is .Pending)
+    if r.entries.remove(identity.id.clone()) is .Some(entry) {
+        let matched: bool = entry.reg.generation == identity.generation
+        if matched {
+            entry.startup = status.clone()
+            if is_final {
+                r.completed_startups.insert(
+                    identity.id.clone(),
+                    CompletedStartup {
+                        generation: identity.generation,
+                        status: status.clone(),
+                        completed_at_ns: std.perf.now_ns(),
+                    },
+                )
+            }
+        }
+        r.entries.insert(identity.id.clone(), move entry)
+        return matched
+    }
+    // Entry already retired by a fast-exiting terminal: preserve final status if no newer
+    // generation has recorded a startup completion for this ID.
+    if is_final {
+        let superseded: bool = match r.completed_startups.get_view_str(identity.id) {
+            .Some(prev) => prev.generation > identity.generation,
+            .None => false,
+        }
+        if !superseded {
+            r.completed_startups.insert(
+                identity.id.clone(),
+                CompletedStartup {
+                    generation: identity.generation,
+                    status: status.clone(),
+                    completed_at_ns: std.perf.now_ns(),
+                },
+            )
+            return true
+        }
+    }
+    false
+}
+
+/// Query the startup acknowledgement status for `identity`, falling back to preserved
+/// `completed_startups` when a fast-exiting terminal already closed its router socket.
+pub fn Registry.startup_status(r: Registry, identity: RegistrationIdentity) -> Option<StartupStatus> {
+    if r.entries.get_view_str(identity.id) is .Some(entry) {
+        if entry.reg.generation == identity.generation {
+            return .Some(entry.startup.clone())
+        }
+        return .None
+    }
+    if r.completed_startups.get_view_str(identity.id) is .Some(cs) {
+        if cs.generation == identity.generation {
+            return .Some(cs.status.clone())
+        }
+    }
+    .None
+}
+
+/// Return `true` when `identity` has already reported a terminal `STARTUP_STATUS`
+/// (`Ready` or `Failed`), including after the router removed the registration (`1802f33`).
+pub fn Registry.startup_completed(r: Registry, identity: RegistrationIdentity) -> bool {
+    match r.startup_status(identity) {
+        .Some(.Ready) => true,
+        .Some(.Failed { .. }) => true,
+        _ => false,
+    }
+}
+
+/// Remove `identity` if and only if it is still the active generation for `identity.id`.
+/// Closes the registry's retained `stream_fd` and marks `id` as recently removed.
+pub fn Registry.remove_identity(
+    mut r: Registry,
+    identity: RegistrationIdentity,
+    now_ns: u64,
+) -> bool needs { et_sys.posix.EtSys } {
+    prune_removed(mut r, now_ns)
+    if !r.contains_identity(identity) {
+        return false
+    }
+    if r.entries.remove(identity.id.clone()) is .Some(entry) {
+        close_entry_fd(mut entry)
+        r.removed.insert(identity.id.clone(), now_ns)
+        return true
+    }
+    false
+}
+
+/// Return `true` if `id` was removed within `RECOVERY_GRACE_NS` (so `RETRY_LATER` must not
+/// be sent for a session that already ended in this server process).
+pub fn Registry.was_removed(mut r: Registry, id: str, now_ns: u64) -> bool {
+    prune_removed(mut r, now_ns)
+    r.removed.contains_str(id)
+}
+
+/// Close every retained terminal descriptor and clear the registry.
+pub fn Registry.close_all(mut r: Registry) needs { et_sys.posix.EtSys } {
+    let keys: Vec<str> = r.entries.keys()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if r.entries.remove(keys[i].clone()) is .Some(entry) {
+            close_entry_fd(mut entry)
+        }
+        i += 1u64
+    }
+    r.removed.clear()
+    r.completed_startups.clear()
+}

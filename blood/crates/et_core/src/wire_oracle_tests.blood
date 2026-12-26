@@ -1,0 +1,649 @@
+/// Wire-compatibility oracle tests verifying 100% byte-for-byte parity on all 52 vectors
+/// in `fixtures/wire.json` at the repository root, plus `#935`/`#936` compat tests.
+namespace et_core.wire_oracle_tests
+
+priv const WIRE_JSON_PATH_WORKSPACE: str = "../fixtures/wire.json"
+priv const WIRE_JSON_PATH_CRATE: str = "../../../fixtures/wire.json"
+
+@derive(std.Eq, std.Show, Copy)
+priv struct OracleErr {}
+
+priv fn load_fixtures() -> std.Map<str, Vec<u8>> needs { std.sys.Fs } fails { OracleErr } {
+    let raw: str = try {
+        std.sys.Fs.read_text(WIRE_JSON_PATH_WORKSPACE)?
+    } catch {
+        _ => try {
+            std.sys.Fs.read_text(WIRE_JSON_PATH_CRATE)?
+        } catch {
+            _ => fail OracleErr {}
+        }
+    }
+    let hex_map: std.Map<str, str> = try {
+        std.json.decode<std.Map<str, str>>(raw)?
+    } catch {
+        _ => fail OracleErr {}
+    }
+    let out: std.Map<str, Vec<u8>> = std.Map.new<str, Vec<u8>>()
+    let keys_v: [str] = hex_map.keys_view()
+    let vals_v: [str] = hex_map.values_view()
+    let i: u64 = 0u64
+    while i < keys_v.len {
+        let decoded: Vec<u8> = try {
+            std.enc.hex_decode_vec(vals_v[i])?
+        } catch {
+            _ => fail OracleErr {}
+        }
+        out.insert_str_view(keys_v[i], move decoded)
+        i += 1u64
+    }
+    out
+}
+
+priv fn oracle_key() -> [u8; 32] {
+    let k: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        k[i] = i.to_u8()
+        i += 1u64
+    }
+    k
+}
+
+priv fn expect_vec(
+    fixtures: std.Map<str, Vec<u8>>,
+    mut seen: std.Map<str, bool>,
+    name: str,
+    actual: [u8],
+) fails { OracleErr } {
+    let expected: Vec<u8> = try {
+        fixtures.get(name)?
+    } catch {
+        _ => fail OracleErr {}
+    }
+    if !std.slice.eq<u8>(actual, expected.view_of()) {
+        fail OracleErr {}
+    }
+    seen.insert_str_view(name, true)
+}
+
+priv fn repeat_byte(b: u8, count: u64) -> Vec<u8> {
+    Vec.filled<u8>(count, b)
+}
+
+priv fn repeat_str(b: u8, count: u64) -> str {
+    let v: Vec<u8> = Vec.filled<u8>(count, b)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(count)
+    buf.push_bytes(v)
+    buf.into_str_lossy()
+}
+
+priv fn run_all_52_wire_oracle_vectors() needs { std.sys.Fs, et_sys.sodium.Sodium } fails { OracleErr } {
+    let fixtures: std.Map<str, Vec<u8>> = load_fixtures()?
+    assert fixtures.len() == 52u64
+    let seen: std.Map<str, bool> = std.Map.new<str, bool>()
+    let key: [u8; 32] = oracle_key()
+
+    // ── 1..9: Crypto vectors ─────────────────────────────────────────────────
+    let enc0: et_core.crypto.CryptoHandler =
+        et_core.crypto.CryptoHandler.new(key, et_core.crypto.DIR_CLIENT_TO_SERVER)
+    let ct0_hello: Vec<u8> = try { enc0.encrypt(std.bytes.of_str("hello"))? } catch { _ => fail OracleErr {} }
+    expect_vec(fixtures, mut seen, "crypto_dir0_msg_hello", ct0_hello)?
+
+    let enc1: et_core.crypto.CryptoHandler =
+        et_core.crypto.CryptoHandler.new(key, et_core.crypto.DIR_SERVER_TO_CLIENT)
+    let ct1_hello: Vec<u8> = try { enc1.encrypt(std.bytes.of_str("hello"))? } catch { _ => fail OracleErr {} }
+    expect_vec(fixtures, mut seen, "crypto_dir1_msg_hello", ct1_hello)?
+
+    let enc0_empty: et_core.crypto.CryptoHandler =
+        et_core.crypto.CryptoHandler.new(key, et_core.crypto.DIR_CLIENT_TO_SERVER)
+    let empty_bytes: Vec<u8> = Vec.new<u8>()
+    let ct0_empty: Vec<u8> = try { enc0_empty.encrypt(empty_bytes)? } catch { _ => fail OracleErr {} }
+    expect_vec(fixtures, mut seen, "crypto_dir0_empty", ct0_empty)?
+
+    let enc0_hdr: et_core.crypto.CryptoHandler =
+        et_core.crypto.CryptoHandler.new(key, et_core.crypto.DIR_CLIENT_TO_SERVER)
+    let msg_hdr: Vec<u8> = [0u8, 0u8, 98u8, 111u8, 100u8, 121u8] // "\0\0body"
+    let ct0_hdr: Vec<u8> = try { enc0_hdr.encrypt(msg_hdr)? } catch { _ => fail OracleErr {} }
+    expect_vec(fixtures, mut seen, "crypto_dir0_twoheader_body", ct0_hdr)?
+
+    let enc0_seq: et_core.crypto.CryptoHandler =
+        et_core.crypto.CryptoHandler.new(key, et_core.crypto.DIR_CLIENT_TO_SERVER)
+    let x_bytes: Vec<u8> = [120u8]
+    let s0: Vec<u8> = try { enc0_seq.encrypt(x_bytes)? } catch { _ => fail OracleErr {} }
+    let s1: Vec<u8> = try { enc0_seq.encrypt(x_bytes)? } catch { _ => fail OracleErr {} }
+    let s2: Vec<u8> = try { enc0_seq.encrypt(x_bytes)? } catch { _ => fail OracleErr {} }
+    expect_vec(fixtures, mut seen, "crypto_dir0_seq0_x", s0)?
+    expect_vec(fixtures, mut seen, "crypto_dir0_seq1_x", s1)?
+    expect_vec(fixtures, mut seen, "crypto_dir0_seq2_x", s2)?
+
+    let enc1_seq: et_core.crypto.CryptoHandler =
+        et_core.crypto.CryptoHandler.new(key, et_core.crypto.DIR_SERVER_TO_CLIENT)
+    let d1_s0: Vec<u8> = try { enc1_seq.encrypt(x_bytes)? } catch { _ => fail OracleErr {} }
+    let d1_s1: Vec<u8> = try { enc1_seq.encrypt(x_bytes)? } catch { _ => fail OracleErr {} }
+    expect_vec(fixtures, mut seen, "crypto_dir1_seq0_x", d1_s0)?
+    expect_vec(fixtures, mut seen, "crypto_dir1_seq1_x", d1_s1)?
+
+    // ── 10..12: Packet serialization vectors ─────────────────────────────────
+    let p_unenc: et_core.packet.Packet = et_core.packet.Packet.new(0u8, std.bytes.of_str("hello"))
+    expect_vec(fixtures, mut seen, "packet_unencrypted_h0_hello", p_unenc.serialize())?
+
+    let p_h5: et_core.packet.Packet = et_core.packet.Packet.raw(true, 5u8, Vec.new<u8>())
+    expect_vec(fixtures, mut seen, "packet_encrypted_h5_empty", p_h5.serialize())?
+
+    let p_h254: et_core.packet.Packet = et_core.packet.Packet.raw(true, 254u8, [107u8])
+    expect_vec(fixtures, mut seen, "packet_encrypted_h254_k", p_h254.serialize())?
+
+    // ── 13..28: Core ET.proto handshake, sequence, catchup, endpoint ─────────
+    let cr_min: et_core.proto.ConnectRequest = et_core.proto.ConnectRequest {
+        client_id: .Some("client-1"),
+        version: .Some(6i32),
+    }
+    let cr_min_b: Vec<u8> = cr_min.encode()
+    expect_vec(fixtures, mut seen, "proto_connectrequest_minimal", cr_min_b)?
+    let cr_min_dec: et_core.proto.ConnectRequest = try { et_core.proto.ConnectRequest.decode(cr_min_b)? } catch { _ => fail OracleErr {} }
+    assert cr_min_dec == cr_min
+
+    let cr_empty: et_core.proto.ConnectRequest = et_core.proto.ConnectRequest {
+        client_id: .Some(""),
+        version: .Some(6i32),
+    }
+    let cr_empty_b: Vec<u8> = cr_empty.encode()
+    expect_vec(fixtures, mut seen, "proto_connectrequest_emptyid", cr_empty_b)?
+    let cr_empty_dec: et_core.proto.ConnectRequest = try { et_core.proto.ConnectRequest.decode(cr_empty_b)? } catch { _ => fail OracleErr {} }
+    assert cr_empty_dec == cr_empty
+
+    let cr_sw: et_core.proto.ConnectRequest = et_core.proto.ConnectRequest {
+        client_id: .Some("client-1"),
+        version: .Some(6i32),
+        supports_challenge: .Some(true),
+        client_software: .Some(std.bytes.of_str("et/7.1.1")),
+    }
+    let cr_sw_b: Vec<u8> = cr_sw.encode()
+    expect_vec(fixtures, mut seen, "proto_connectrequest_clientsoftware", cr_sw_b)?
+    let cr_sw_dec: et_core.proto.ConnectRequest = try { et_core.proto.ConnectRequest.decode(cr_sw_b)? } catch { _ => fail OracleErr {} }
+    assert cr_sw_dec == cr_sw
+
+    let resp_chal_sw: et_core.proto.ConnectResponse = et_core.proto.ConnectResponse {
+        auth_challenge: .Some(repeat_byte(0x5au8, 4u64)),
+        server_software: .Some(std.bytes.of_str("et/7.1.1")),
+    }
+    let resp_chal_sw_b: Vec<u8> = resp_chal_sw.encode()
+    expect_vec(fixtures, mut seen, "proto_connectresponse_challenge_serversoftware", resp_chal_sw_b)?
+    let resp_chal_sw_dec: et_core.proto.ConnectResponse = try { et_core.proto.ConnectResponse.decode(resp_chal_sw_b)? } catch { _ => fail OracleErr {} }
+    assert resp_chal_sw_dec == resp_chal_sw
+
+    let resp_new_sw: et_core.proto.ConnectResponse = et_core.proto.ConnectResponse {
+        status: .Some(et_core.proto.ConnectStatus.NewClient.to_i32()),
+        server_software: .Some(std.bytes.of_str("et.rs/0.0.47")),
+    }
+    let resp_new_sw_b: Vec<u8> = resp_new_sw.encode()
+    expect_vec(fixtures, mut seen, "proto_connectresponse_newclient_serversoftware", resp_new_sw_b)?
+    let resp_new_sw_dec: et_core.proto.ConnectResponse = try { et_core.proto.ConnectResponse.decode(resp_new_sw_b)? } catch { _ => fail OracleErr {} }
+    assert resp_new_sw_dec == resp_new_sw
+
+    let resp_new: et_core.proto.ConnectResponse = et_core.proto.ConnectResponse {
+        status: .Some(et_core.proto.ConnectStatus.NewClient.to_i32()),
+    }
+    expect_vec(fixtures, mut seen, "proto_connectresponse_newclient_onlystatus", resp_new.encode())?
+
+    let resp_ret: et_core.proto.ConnectResponse = et_core.proto.ConnectResponse {
+        status: .Some(et_core.proto.ConnectStatus.ReturningClient.to_i32()),
+        error: .Some("ok"),
+    }
+    let resp_ret_b: Vec<u8> = resp_ret.encode()
+    expect_vec(fixtures, mut seen, "proto_connectresponse_returning_err", resp_ret_b)?
+    let resp_ret_dec: et_core.proto.ConnectResponse = try { et_core.proto.ConnectResponse.decode(resp_ret_b)? } catch { _ => fail OracleErr {} }
+    assert resp_ret_dec == resp_ret
+
+    let resp_inv: et_core.proto.ConnectResponse = et_core.proto.ConnectResponse {
+        status: .Some(et_core.proto.ConnectStatus.InvalidKey.to_i32()),
+    }
+    expect_vec(fixtures, mut seen, "proto_connectresponse_invalidkey", resp_inv.encode())?
+
+    let resp_mis: et_core.proto.ConnectResponse = et_core.proto.ConnectResponse {
+        status: .Some(et_core.proto.ConnectStatus.MismatchedProtocol.to_i32()),
+    }
+    expect_vec(fixtures, mut seen, "proto_connectresponse_mismatched", resp_mis.encode())?
+
+    let sh0: et_core.proto.SequenceHeader = et_core.proto.SequenceHeader { sequence_number: .Some(0i32) }
+    expect_vec(fixtures, mut seen, "proto_sequenceheader_0", sh0.encode())?
+
+    let sh42: et_core.proto.SequenceHeader = et_core.proto.SequenceHeader { sequence_number: .Some(42i32) }
+    let sh42_b: Vec<u8> = sh42.encode()
+    expect_vec(fixtures, mut seen, "proto_sequenceheader_42", sh42_b)?
+
+    let sh_max: et_core.proto.SequenceHeader = et_core.proto.SequenceHeader { sequence_number: .Some(2147483647i32) }
+    let sh_max_b: Vec<u8> = sh_max.encode()
+    expect_vec(fixtures, mut seen, "proto_sequenceheader_int32max", sh_max_b)?
+    let sh_max_dec: et_core.proto.SequenceHeader = try { et_core.proto.SequenceHeader.decode(sh_max_b)? } catch { _ => fail OracleErr {} }
+    assert sh_max_dec == sh_max
+
+    let bufs2: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    bufs2.push(std.bytes.of_str("aaa"))
+    bufs2.push(std.bytes.of_str("bbbb"))
+    let cb2: et_core.proto.CatchupBuffer = et_core.proto.CatchupBuffer { buffer: move bufs2 }
+    let cb2_b: Vec<u8> = cb2.encode()
+    expect_vec(fixtures, mut seen, "proto_catchup_2bufs", cb2_b)?
+    let cb2_dec: et_core.proto.CatchupBuffer = try { et_core.proto.CatchupBuffer.decode(cb2_b)? } catch { _ => fail OracleErr {} }
+    assert cb2_dec == cb2
+
+    let cb_empty: et_core.proto.CatchupBuffer = et_core.proto.CatchupBuffer {}
+    expect_vec(fixtures, mut seen, "proto_catchup_empty", cb_empty.encode())?
+
+    let se_ipv4: et_core.proto.SocketEndpoint = et_core.proto.SocketEndpoint {
+        name: .Some("127.0.0.1"),
+        port: .Some(2022i32),
+    }
+    let se_ipv4_b: Vec<u8> = se_ipv4.encode()
+    expect_vec(fixtures, mut seen, "proto_socketendpoint_ipv4_port", se_ipv4_b)?
+    let se_ipv4_dec: et_core.proto.SocketEndpoint = try { et_core.proto.SocketEndpoint.decode(se_ipv4_b)? } catch { _ => fail OracleErr {} }
+    assert se_ipv4_dec == se_ipv4
+
+    let se_unix: et_core.proto.SocketEndpoint = et_core.proto.SocketEndpoint {
+        name: .Some("/run/et.sock"),
+    }
+    let se_unix_b: Vec<u8> = se_unix.encode()
+    expect_vec(fixtures, mut seen, "proto_socketendpoint_unix", se_unix_b)?
+    let se_unix_dec: et_core.proto.SocketEndpoint = try { et_core.proto.SocketEndpoint.decode(se_unix_b)? } catch { _ => fail OracleErr {} }
+    assert se_unix_dec == se_unix
+
+    // ── 29..32: Framing & BackedWriter BE4 vectors ───────────────────────────
+    expect_vec(fixtures, mut seen, "sockethandler_nativei64_seq42", et_core.framing.frame_native_i64(sh42_b))?
+    expect_vec(
+        fixtures,
+        mut seen,
+        "sockethandler_nativei64_connectrequest_emptyid",
+        et_core.framing.frame_native_i64(cr_empty_b),
+    )?
+
+    let bw0: et_core.backed_writer.BackedWriter = et_core.backed_writer.BackedWriter.new(
+        et_core.crypto.CryptoHandler.new(key, et_core.crypto.DIR_CLIENT_TO_SERVER),
+        true,
+    )
+    let out0: et_core.backed_writer.WriterOutcome = try {
+        bw0.write_packet(1u8, std.bytes.of_str("terminal-bytes"))?
+    } catch {
+        _ => fail OracleErr {}
+    }
+    let frame0: Vec<u8> = match move out0 {
+        .Send { frame } => move frame,
+        _ => fail OracleErr {},
+    }
+    expect_vec(fixtures, mut seen, "backedwriter_be4_h1_terminalbytes_dir0", frame0)?
+    // Also verify BackedReader roundtrips this exact fixture frame
+    let br0: et_core.backed_reader.BackedReader = et_core.backed_reader.BackedReader.new(
+        et_core.crypto.CryptoHandler.new(key, et_core.crypto.DIR_CLIENT_TO_SERVER),
+        true,
+    )
+    br0.feed(frame0)
+    let item0: et_core.backed_reader.ReadItem = try { br0.pop()? } catch { _ => fail OracleErr {} }
+    match move item0 {
+        .Packet { packet } => {
+            assert packet.header() == 1u8
+            assert std.slice.eq<u8>(packet.payload(), std.bytes.of_str("terminal-bytes"))
+        }
+        .NeedMore => fail OracleErr {},
+    }
+
+    let bw1: et_core.backed_writer.BackedWriter = et_core.backed_writer.BackedWriter.new(
+        et_core.crypto.CryptoHandler.new(key, et_core.crypto.DIR_SERVER_TO_CLIENT),
+        true,
+    )
+    let out1: et_core.backed_writer.WriterOutcome = try {
+        bw1.write_packet(0u8, empty_bytes)?
+    } catch {
+        _ => fail OracleErr {}
+    }
+    let frame1: Vec<u8> = match move out1 {
+        .Send { frame } => move frame,
+        _ => fail OracleErr {},
+    }
+    expect_vec(fixtures, mut seen, "backedwriter_be4_h0_empty_dir1", frame1)?
+
+    // ── 33..35: Port forwarding window & credit vectors ──────────────────────
+    let win512: et_core.proto.PortForwardWindow = et_core.proto.PortForwardWindow {
+        bytes: .Some(524_288i64),
+        packets: .Some(32i32),
+    }
+    let pf_req: et_core.proto.PortForwardDestinationRequest =
+        et_core.proto.PortForwardDestinationRequest {
+            fd: .Some(7i32),
+            window: .Some(win512),
+        }
+    let pf_req_b: Vec<u8> = pf_req.encode()
+    expect_vec(fixtures, mut seen, "proto_portforward_request_window", pf_req_b)?
+    let pf_req_dec: et_core.proto.PortForwardDestinationRequest =
+        try { et_core.proto.PortForwardDestinationRequest.decode(pf_req_b)? } catch { _ => fail OracleErr {} }
+    assert pf_req_dec == pf_req
+
+    let pf_resp: et_core.proto.PortForwardDestinationResponse =
+        et_core.proto.PortForwardDestinationResponse {
+            clientfd: .Some(7i32),
+            socketid: .Some(9i32),
+            window: .Some(win512),
+        }
+    let pf_resp_b: Vec<u8> = pf_resp.encode()
+    expect_vec(fixtures, mut seen, "proto_portforward_response_window", pf_resp_b)?
+    let pf_resp_dec: et_core.proto.PortForwardDestinationResponse =
+        try { et_core.proto.PortForwardDestinationResponse.decode(pf_resp_b)? } catch { _ => fail OracleErr {} }
+    assert pf_resp_dec == pf_resp
+
+    let pf_cred: et_core.proto.PortForwardData = et_core.proto.PortForwardData {
+        sourcetodestination: .Some(true),
+        socketid: .Some(9i32),
+        window: .Some(et_core.proto.PortForwardWindow {
+            bytes: .Some(131_072i64),
+            packets: .Some(8i32),
+        }),
+    }
+    let pf_cred_b: Vec<u8> = pf_cred.encode()
+    expect_vec(fixtures, mut seen, "proto_portforward_credit", pf_cred_b)?
+    let pf_cred_dec: et_core.proto.PortForwardData =
+        try { et_core.proto.PortForwardData.decode(pf_cred_b)? } catch { _ => fail OracleErr {} }
+    assert pf_cred_dec == pf_cred
+
+    // ── 36..45: Challenge, reset, timeout, flowcontrol, session kill ─────────
+    let cr_chal: et_core.proto.ConnectRequest = et_core.proto.ConnectRequest {
+        client_id: .Some("client-1"),
+        version: .Some(6i32),
+        reset_intent: .Some(true),
+        supports_challenge: .Some(true),
+    }
+    let cr_chal_b: Vec<u8> = cr_chal.encode()
+    expect_vec(fixtures, mut seen, "proto_connectrequest_challenge_reset", cr_chal_b)?
+    let cr_chal_dec: et_core.proto.ConnectRequest =
+        try { et_core.proto.ConnectRequest.decode(cr_chal_b)? } catch { _ => fail OracleErr {} }
+    assert cr_chal_dec == cr_chal
+
+    let resp_retry: et_core.proto.ConnectResponse = et_core.proto.ConnectResponse {
+        status: .Some(et_core.proto.ConnectStatus.RetryLater.to_i32()),
+    }
+    expect_vec(fixtures, mut seen, "proto_connectresponse_retry_later", resp_retry.encode())?
+
+    let auth_proof: et_core.proto.ConnectAuth = et_core.proto.ConnectAuth {
+        proof: .Some([0xabu8, 0xcdu8]),
+    }
+    let auth_b: Vec<u8> = auth_proof.encode()
+    expect_vec(fixtures, mut seen, "proto_connectauth_proof", auth_b)?
+    let auth_dec: et_core.proto.ConnectAuth =
+        try { et_core.proto.ConnectAuth.decode(auth_b)? } catch { _ => fail OracleErr {} }
+    assert auth_dec == auth_proof
+
+    let sh_reset: et_core.proto.SequenceHeader = et_core.proto.SequenceHeader {
+        sequence_number: .Some(0i32),
+        reset: .Some(true),
+        reset_salt: .Some([0x11u8, 0x22u8]),
+    }
+    let sh_reset_b: Vec<u8> = sh_reset.encode()
+    expect_vec(fixtures, mut seen, "proto_sequenceheader_reset", sh_reset_b)?
+    let sh_reset_dec: et_core.proto.SequenceHeader =
+        try { et_core.proto.SequenceHeader.decode(sh_reset_b)? } catch { _ => fail OracleErr {} }
+    assert sh_reset_dec == sh_reset
+
+    let init_to: et_core.proto.InitialPayload = et_core.proto.InitialPayload {
+        disconnect_timeout_seconds: .Some(30i32),
+    }
+    let init_to_b: Vec<u8> = init_to.encode()
+    expect_vec(fixtures, mut seen, "proto_initialpayload_disconnect_timeout", init_to_b)?
+    let init_to_dec: et_core.proto.InitialPayload =
+        try { et_core.proto.InitialPayload.decode(init_to_b)? } catch { _ => fail OracleErr {} }
+    assert init_to_dec == init_to
+
+    let init_fc: et_core.proto.InitialPayload = et_core.proto.InitialPayload {
+        flowcontrol: .Some(et_core.proto.FlowControlMode.Backpressure.to_i32()),
+    }
+    let init_fc_b: Vec<u8> = init_fc.encode()
+    expect_vec(fixtures, mut seen, "proto_initialpayload_flowcontrol_backpressure", init_fc_b)?
+    let init_fc_dec: et_core.proto.InitialPayload =
+        try { et_core.proto.InitialPayload.decode(init_fc_b)? } catch { _ => fail OracleErr {} }
+    assert init_fc_dec == init_fc
+
+    let ti_res: et_core.proto.TermInit = et_core.proto.TermInit {
+        hadreversetunnels: .Some(true),
+        disconnect_timeout_seconds: .Some(30i32),
+    }
+    let ti_res_b: Vec<u8> = ti_res.encode()
+    expect_vec(fixtures, mut seen, "proto_terminit_resume_timeout", ti_res_b)?
+    let ti_res_dec: et_core.proto.TermInit =
+        try { et_core.proto.TermInit.decode(ti_res_b)? } catch { _ => fail OracleErr {} }
+    assert ti_res_dec == ti_res
+
+    let ti_fc: et_core.proto.TermInit = et_core.proto.TermInit {
+        flowcontrol: .Some(et_core.proto.FlowControlMode.Discard.to_i32()),
+    }
+    let ti_fc_b: Vec<u8> = ti_fc.encode()
+    expect_vec(fixtures, mut seen, "proto_terminit_flowcontrol_discard", ti_fc_b)?
+    let ti_fc_dec: et_core.proto.TermInit =
+        try { et_core.proto.TermInit.decode(ti_fc_b)? } catch { _ => fail OracleErr {} }
+    assert ti_fc_dec == ti_fc
+
+    let tui_res: et_core.proto.TerminalUserInfo = et_core.proto.TerminalUserInfo {
+        ptyactive: .Some(true),
+        hadreversetunnels: .Some(true),
+        disconnect_timeout_seconds: .Some(30i32),
+    }
+    let tui_res_b: Vec<u8> = tui_res.encode()
+    expect_vec(fixtures, mut seen, "proto_terminaluserinfo_resume", tui_res_b)?
+    let tui_res_dec: et_core.proto.TerminalUserInfo =
+        try { et_core.proto.TerminalUserInfo.decode(tui_res_b)? } catch { _ => fail OracleErr {} }
+    assert tui_res_dec == tui_res
+
+    let info_kill: et_core.proto.TerminalInfo = et_core.proto.TerminalInfo {
+        command: .Some(et_core.proto.TerminalCommand.KillSession.to_i32()),
+        commandversion: .Some(et_core.SESSION_KILL_COMMAND_VERSION),
+    }
+    let info_kill_b: Vec<u8> = info_kill.encode()
+    expect_vec(fixtures, mut seen, "proto_terminalinfo_kill_v1", info_kill_b)?
+    let info_kill_dec: et_core.proto.TerminalInfo =
+        try { et_core.proto.TerminalInfo.decode(info_kill_b)? } catch { _ => fail OracleErr {} }
+    assert info_kill_dec == info_kill
+
+    // ── 46..49: Upstream #934 socket-connect registration & router byte ──────
+    let tui_sock: et_core.proto.TerminalUserInfo = et_core.proto.TerminalUserInfo {
+        id: .Some("aaaaaaaaaaaaaaaa"),
+        passkey: .Some("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef"),
+        uid: .Some(1000i64),
+        gid: .Some(1000i64),
+        supports_socket_connect: .Some(true),
+    }
+    let tui_sock_b: Vec<u8> = tui_sock.encode()
+    expect_vec(fixtures, mut seen, "proto_terminaluserinfo_socket_connect", tui_sock_b)?
+    let tui_sock_dec: et_core.proto.TerminalUserInfo =
+        try { et_core.proto.TerminalUserInfo.decode(tui_sock_b)? } catch { _ => fail OracleErr {} }
+    assert tui_sock_dec == tui_sock
+
+    let tui_only_sc: et_core.proto.TerminalUserInfo = et_core.proto.TerminalUserInfo {
+        supports_socket_connect: .Some(true),
+    }
+    expect_vec(
+        fixtures,
+        mut seen,
+        "proto_terminaluserinfo_supports_socket_connect",
+        tui_only_sc.encode(),
+    )?
+
+    let tui_etrs: et_core.proto.TerminalUserInfo = et_core.proto.TerminalUserInfo {
+        id: .Some("aaaaaaaaaaaaaaaa"),
+        passkey: .Some("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef"),
+        uid: .Some(1000i64),
+        gid: .Some(1000i64),
+        fd: .Some(-6i64),
+        supports_socket_connect: .Some(true),
+        upstream_router_stream: .Some(true),
+    }
+    let tui_etrs_b: Vec<u8> = tui_etrs.encode()
+    expect_vec(fixtures, mut seen, "proto_terminaluserinfo_etrs_socket_connect", tui_etrs_b)?
+    let tui_etrs_dec: et_core.proto.TerminalUserInfo =
+        try { et_core.proto.TerminalUserInfo.decode(tui_etrs_b)? } catch { _ => fail OracleErr {} }
+    assert tui_etrs_dec == tui_etrs
+
+    let router_byte: Vec<u8> = [et_core.proto.TerminalPacketType.TerminalSocketConnect.to_u8()]
+    expect_vec(fixtures, mut seen, "router_terminal_socket_connect", router_byte)?
+
+    // ── 50..52: Upstream #935 X11 forwarding & flowcontrol coexistence ───────
+    let dest: str = "et-x11:"
+    dest.push(repeat_str(97u8, 32u64)) // 32 x 'a'
+    let x11_req: et_core.proto.X11ForwardRequest = et_core.proto.X11ForwardRequest {
+        destination: .Some(move dest),
+        cookie: .Some(std.bytes.of_str("0123456789abcdef")),
+        screen: .Some(2i32),
+    }
+    let init_x11: et_core.proto.InitialPayload = et_core.proto.InitialPayload {
+        x11: .Some(x11_req.clone()),
+    }
+    let init_x11_b: Vec<u8> = init_x11.encode()
+    expect_vec(fixtures, mut seen, "proto_initialpayload_x11", init_x11_b)?
+    let init_x11_dec: et_core.proto.InitialPayload =
+        try { et_core.proto.InitialPayload.decode(init_x11_b)? } catch { _ => fail OracleErr {} }
+    assert init_x11_dec == init_x11
+
+    let init_resp_x11: et_core.proto.InitialResponse = et_core.proto.InitialResponse {
+        x11_ready: .Some(true),
+    }
+    let init_resp_x11_b: Vec<u8> = init_resp_x11.encode()
+    expect_vec(fixtures, mut seen, "proto_initialresponse_x11_ready", init_resp_x11_b)?
+    let init_resp_x11_dec: et_core.proto.InitialResponse =
+        try { et_core.proto.InitialResponse.decode(init_resp_x11_b)? } catch { _ => fail OracleErr {} }
+    assert init_resp_x11_dec == init_resp_x11
+
+    let init_comb: et_core.proto.InitialPayload = et_core.proto.InitialPayload {
+        x11: .Some(move x11_req),
+        flowcontrol: .Some(et_core.proto.FlowControlMode.Backpressure.to_i32()),
+    }
+    let init_comb_b: Vec<u8> = init_comb.encode()
+    expect_vec(fixtures, mut seen, "proto_initialpayload_etrs_flowcontrol_x11", init_comb_b)?
+    let init_comb_dec: et_core.proto.InitialPayload =
+        try { et_core.proto.InitialPayload.decode(init_comb_b)? } catch { _ => fail OracleErr {} }
+    assert init_comb_dec == init_comb
+    let init_comb_compat: et_core.proto.InitialPayload =
+        try { et_core.proto.InitialPayload.decode_compat(init_comb_b)? } catch { _ => fail OracleErr {} }
+    assert init_comb_compat == init_comb
+
+    // Every single fixture key in wire.json must have been verified!
+    assert seen.len() == 52u64
+    assert seen.len() == fixtures.len()
+}
+
+test "wire.json oracle: 52/52 exact byte-for-byte parity with upstream C++ and et.rs" {
+    provide { std.sys.Host, et_sys.sodium.Sodium } {
+        let res: Result<(), OracleErr> = try run_all_52_wire_oracle_vectors()
+        assert res.is_ok()
+    }
+}
+
+test "proto compat: raw pipe fields, exit status, half_close, non-UTF8 #936, and decode_compat #935" {
+    assert et_core.PROTOCOL_VERSION == 6i32
+    assert et_core.proto.TerminalPacketType.TerminalExitStatus.to_u8() == 12u8
+    assert et_core.proto.TerminalPacketType.TerminalSocketConnect.to_u8() == 13u8
+    assert et_core.proto.ConnectStatus.RetryLater.to_i32() == 5i32
+
+    // Empty defaults encode to 0 bytes
+    assert (et_core.proto.InitialPayload {}).encode().is_empty()
+    assert (et_core.proto.TermInit {}).encode().is_empty()
+    let leg_resp: Result<et_core.proto.InitialResponse, et_core.wire.WireError> =
+        try et_core.proto.InitialResponse.decode(Vec.new<u8>())
+    assert leg_resp == .Ok(et_core.proto.InitialResponse {})
+
+    // Raw pipe fields (-T / command)
+    let init_pipe: et_core.proto.InitialPayload = et_core.proto.InitialPayload {
+        no_pty: .Some(true),
+        command: .Some("id"),
+    }
+    let want_init_pipe: Vec<u8> = [0x20u8, 0x01u8, 0x2au8, 0x02u8, 105u8, 100u8]
+    assert init_pipe.encode() == want_init_pipe
+
+    let term_pipe: et_core.proto.TermInit = et_core.proto.TermInit {
+        no_pty: .Some(true),
+        command: .Some("id"),
+    }
+    let want_term_pipe: Vec<u8> = [0x18u8, 0x01u8, 0x22u8, 0x02u8, 105u8, 100u8]
+    assert term_pipe.encode() == want_term_pipe
+
+    let tb_out: et_core.proto.TerminalBuffer = et_core.proto.TerminalBuffer {
+        buffer: .Some(std.bytes.of_str("hi")),
+    }
+    let tb_err: et_core.proto.TerminalBuffer = et_core.proto.TerminalBuffer {
+        buffer: .Some(std.bytes.of_str("hi")),
+        is_stderr: .Some(true),
+    }
+    let want_tb_out: Vec<u8> = [0x0au8, 0x02u8, 104u8, 105u8]
+    let want_tb_err: Vec<u8> = [0x0au8, 0x02u8, 104u8, 105u8, 0x10u8, 0x01u8]
+    assert tb_out.encode() == want_tb_out
+    assert tb_err.encode() == want_tb_err
+
+    // Exit status & no_shell & half_close
+    let init_es: et_core.proto.InitialPayload = et_core.proto.InitialPayload {
+        supports_exit_status: .Some(true),
+        no_shell: .Some(true),
+    }
+    let want_init_es: Vec<u8> = [0x30u8, 0x01u8, 0x38u8, 0x01u8]
+    assert init_es.encode() == want_init_es
+
+    let term_ns: et_core.proto.TermInit = et_core.proto.TermInit { no_shell: .Some(true) }
+    let want_term_ns: Vec<u8> = [0x28u8, 0x01u8]
+    assert term_ns.encode() == want_term_ns
+
+    let exit_st: et_core.proto.TerminalExitStatus = et_core.proto.TerminalExitStatus { exitcode: .Some(143i32) }
+    let want_exit_st: Vec<u8> = [0x08u8, 0x8fu8, 0x01u8]
+    assert exit_st.encode() == want_exit_st
+
+    let half: et_core.proto.PortForwardData = et_core.proto.PortForwardData {
+        socketid: .Some(3i32),
+        closed: .Some(true),
+        half_close: .Some(true),
+    }
+    let want_half: Vec<u8> = [0x10u8, 0x03u8, 0x28u8, 0x01u8, 0x30u8, 0x01u8]
+    assert half.encode() == want_half
+
+    // #936: non-UTF-8 software identifiers must still decode cleanly
+    let raw_req: Vec<u8> = [0x0au8, 0x01u8, 99u8, 0x10u8, 0x06u8, 0x20u8, 0x01u8, 0x2au8, 0x04u8, 101u8, 116u8, 47u8, 0xffu8]
+    let dec_req: Result<et_core.proto.ConnectRequest, et_core.wire.WireError> =
+        try et_core.proto.ConnectRequest.decode(raw_req)
+    match move dec_req {
+        .Ok(r) => {
+            assert r.client_id == .Some("c")
+            let want_csw: Vec<u8> = [101u8, 116u8, 47u8, 0xffu8]
+            assert r.client_software == .Some(move want_csw)
+        }
+        .Err(_) => assert false,
+    }
+    let raw_resp: Vec<u8> = [0x1au8, 0x04u8, 90u8, 90u8, 90u8, 90u8, 0x3au8, 0x02u8, 101u8, 0xfeu8]
+    let dec_resp: Result<et_core.proto.ConnectResponse, et_core.wire.WireError> =
+        try et_core.proto.ConnectResponse.decode(raw_resp)
+    match move dec_resp {
+        .Ok(r) => {
+            let want_chal: Vec<u8> = [90u8, 90u8, 90u8, 90u8]
+            let want_ssw: Vec<u8> = [101u8, 0xfeu8]
+            assert r.auth_challenge == .Some(move want_chal)
+            assert r.server_software == .Some(move want_ssw)
+        }
+        .Err(_) => assert false,
+    }
+
+    // #935: decode_compat accepts pre-#935 tag 9 varint flowcontrol
+    let leg_fc_raw: Vec<u8> = [0x48u8, 0x01u8]
+    let leg_fc: Result<et_core.proto.InitialPayload, et_core.wire.WireError> =
+        try et_core.proto.InitialPayload.decode_compat(leg_fc_raw)
+    match move leg_fc {
+        .Ok(p) => {
+            assert p.flowcontrol == .Some(et_core.proto.FlowControlMode.Backpressure.to_i32())
+            assert p.x11.is_none()
+        }
+        .Err(_) => assert false,
+    }
+
+    // Both legacy tag 9 varint (=2) and tag 1000 varint (=1): tag 1000 wins!
+    let both_raw: Vec<u8> = [0x48u8, 0x02u8, 0xc0u8, 0x3eu8, 0x01u8]
+    let both_dec: Result<et_core.proto.InitialPayload, et_core.wire.WireError> =
+        try et_core.proto.InitialPayload.decode_compat(both_raw)
+    match move both_dec {
+        .Ok(p) => assert p.flowcontrol == .Some(et_core.proto.FlowControlMode.Backpressure.to_i32()),
+        .Err(_) => assert false,
+    }
+
+    // Malformed tag 9 wire type (Fixed64 = 0x49) must be rejected
+    let bad_tag9: Vec<u8> = [0x49u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let bad_dec: Result<et_core.proto.InitialPayload, et_core.wire.WireError> =
+        try et_core.proto.InitialPayload.decode_compat(bad_tag9)
+    assert bad_dec.is_err()
+}

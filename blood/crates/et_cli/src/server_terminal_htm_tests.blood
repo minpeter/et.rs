@@ -1,0 +1,390 @@
+namespace et_cli.tests
+
+test "server: defaults, ini, cli precedence, and shadowed invalid ini values" {
+    let args: et_cli.server.ServerArgs = et_cli.server.ServerArgs.try_parse_from(["etserver"])?
+    assert args.cfgfile == "/etc/et.cfg"
+    let cfg: et_cli.server.ServerConfig = et_cli.server.resolve_config(args, .None)?
+    assert cfg.port == et_cli.server.DEFAULT_PORT
+    assert cfg.bind_ip == std.sys.IpAddr.V4(std.sys.Ipv4Addr.UNSPECIFIED)
+    assert cfg.server_fifo is .None
+    assert cfg.listen_backlog == et_cli.server.DEFAULT_LISTEN_BACKLOG
+    assert cfg.disconnect_timeout_seconds == 0i32
+
+    // CLI precedence skips shadowed invalid INI values
+    let cli_args: et_cli.server.ServerArgs = et_cli.server.ServerArgs.try_parse_from([
+        "etserver",
+        "--port",
+        "8888",
+        "--bindip",
+        "127.0.0.1",
+        "--serverfifo",
+        "/run/cli.sock",
+    ])?
+    let bad_ini: str = "[Networking]\nport=invalid\nbind_ip=invalid\n[Debug]\nserverfifo=/run/ini.sock\n"
+    let cfg2: et_cli.server.ServerConfig = et_cli.server.resolve_config(cli_args, .Some(bad_ini))?
+    assert cfg2.port == 8888u16
+    assert cfg2.bind_ip == std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST)
+    assert cfg2.server_fifo == .Some("/run/cli.sock")
+
+    // INI Networking + Debug values
+    let ini: str = "[Networking]\nport=3022\nbind_ip=::1\nbacklog=256\ndisconnect_timeout=7\n[Debug]\nserverfifo=/run/et.sock\nverbose=3\nsilent=1\nlogdirectory=/var/log/et\nlogsize=1048576\ntelemetry=false\n"
+    let cfg3: et_cli.server.ServerConfig = et_cli.server.resolve_config(args, .Some(ini))?
+    assert cfg3.port == 3022u16
+    assert cfg3.bind_ip == std.sys.IpAddr.V6(std.sys.Ipv6Addr.LOCALHOST)
+    assert cfg3.listen_backlog == 256i32
+    assert cfg3.disconnect_timeout_seconds == 420i32
+    assert cfg3.server_fifo == .Some("/run/et.sock")
+    assert cfg3.verbose == 3u8
+    assert cfg3.silent
+    assert cfg3.log_directory == "/var/log/et"
+    assert cfg3.log_size == 1048576u64
+    assert !cfg3.telemetry
+}
+
+test "server: invalid ini & cli port, bindip, disconnect timeout" {
+    let args: et_cli.server.ServerArgs = et_cli.server.ServerArgs.try_parse_from(["etserver"])?
+
+    let bad_port_ini: bool = try {
+        let _: et_cli.server.ServerConfig = et_cli.server.resolve_config(args, .Some("[Networking]\nport=0\n"))?
+        false
+    } catch {
+        et_cli.server.ConfigError.InvalidPort { .. } => true,
+        e => { fail e },
+    }
+    assert bad_port_ini
+
+    let bad_bind_ini: bool = try {
+        let _: et_cli.server.ServerConfig = et_cli.server.resolve_config(args, .Some("[Networking]\nbind_ip=localhost\n"))?
+        false
+    } catch {
+        et_cli.server.ConfigError.InvalidBindIp { .. } => true,
+        e => { fail e },
+    }
+    assert bad_bind_ini
+
+    // #798 backlog: non-positive values fall back to DEFAULT_LISTEN_BACKLOG; non-integers fail.
+    let zero_backlog: et_cli.server.ServerConfig = et_cli.server.resolve_config(
+        args,
+        .Some("[Networking]\nbacklog=0\n"),
+    )?
+    assert zero_backlog.listen_backlog == et_cli.server.DEFAULT_LISTEN_BACKLOG
+
+    let neg_backlog: et_cli.server.ServerConfig = et_cli.server.resolve_config(
+        args,
+        .Some("[Networking]\nbacklog=-8\n"),
+    )?
+    assert neg_backlog.listen_backlog == et_cli.server.DEFAULT_LISTEN_BACKLOG
+
+    let bad_backlog: bool = try {
+        let _: et_cli.server.ServerConfig = et_cli.server.resolve_config(
+            args,
+            .Some("[Networking]\nbacklog=nope\n"),
+        )?
+        false
+    } catch {
+        et_cli.server.ConfigError.InvalidBacklog { .. } => true,
+        e => { fail e },
+    }
+    assert bad_backlog
+
+    let cli_port0: bool = try {
+        let _: et_cli.server.ServerArgs = et_cli.server.ServerArgs.try_parse_from(["etserver", "--port", "0"])?
+        false
+    } catch {
+        e => e.exit_code() == 1i32 && e.is_stderr(),
+    }
+    assert cli_port0
+
+    let cli_bad_bind: bool = try {
+        let _: et_cli.server.ServerArgs = et_cli.server.ServerArgs.try_parse_from([
+            "etserver",
+            "--bindip",
+            "localhost",
+        ])?
+        false
+    } catch {
+        e => e.exit_code() == 1i32 && e.is_stderr(),
+    }
+    assert cli_bad_bind
+
+    // Max valid minutes: 35791394 * 60 = 2147483640
+    let max_dt: et_cli.server.ServerArgs = et_cli.server.ServerArgs.try_parse_from([
+        "etserver",
+        "--disconnect-timeout",
+        "35791394",
+    ])?
+    let cfg_max: et_cli.server.ServerConfig = et_cli.server.resolve_config(
+        max_dt,
+        .Some("[Networking]\ndisconnect_timeout=invalid\n"),
+    )?
+    assert cfg_max.disconnect_timeout_seconds == 2147483640i32
+
+    // Overflow & negative rejected in both CLI and INI
+    let bad_vals: Vec<str> = ["-1", "35791395", "2147483648", "1.5", "nope"]
+    for i: u64 in 0u64..bad_vals.len() {
+        let bad: str = bad_vals[i].clone()
+        let cli_err: bool = try {
+            let _: et_cli.server.ServerArgs = et_cli.server.ServerArgs.try_parse_from([
+                "etserver",
+                "--disconnect-timeout=$bad",
+            ])?
+            false
+        } catch {
+            e => e.exit_code() == 1i32 && e.is_stderr(),
+        }
+        assert cli_err
+
+        let ini_err: bool = try {
+            let _: et_cli.server.ServerConfig = et_cli.server.resolve_config(
+                args,
+                .Some("[Networking]\ndisconnect_timeout=$bad\n"),
+            )?
+            false
+        } catch {
+            et_cli.server.ConfigError.InvalidDisconnectTimeout { .. } => true,
+            e => { fail e },
+        }
+        assert ini_err
+    }
+}
+
+test "server: ET_DEBUG / ET_VERBOSE / ET_LOGDIR precedence" {
+    let args: et_cli.server.ServerArgs = et_cli.server.ServerArgs.try_parse_from(["etserver"])?
+    let env: et_cli.server.ServerEnv = et_cli.server.ServerEnv {
+        et_debug: .Some("true"),
+        et_verbose: .None,
+        et_logdir: .None,
+        default_debug_logdir: "/home/u/.local/state/et-blood",
+        temp_dir: "/tmp",
+    }
+    let cfg: et_cli.server.ServerConfig = et_cli.server.resolve_config_with_env(
+        args,
+        .Some("[Debug]\nsilent=1\n"),
+        env,
+    )?
+    assert cfg.verbose == 2u8
+    assert !cfg.silent
+    assert cfg.log_directory == "/home/u/.local/state/et-blood"
+
+    // INI logdirectory beats environment default
+    let cfg_ini: et_cli.server.ServerConfig = et_cli.server.resolve_config_with_env(
+        args,
+        .Some("[Debug]\nlogdirectory=/var/log/et\n"),
+        env,
+    )?
+    assert cfg_ini.log_directory == "/var/log/et"
+}
+
+test "logging: timestamps, platform defaults, and env debug" {
+    assert et_cli.logging.is_env_debug_enabled(.Some("1"))
+    assert et_cli.logging.is_env_debug_enabled(.Some("True"))
+    assert et_cli.logging.is_env_debug_enabled(.Some("YES"))
+    assert et_cli.logging.is_env_debug_enabled(.Some("On"))
+    assert !et_cli.logging.is_env_debug_enabled(.Some("0"))
+    assert !et_cli.logging.is_env_debug_enabled(.None)
+
+    assert !et_cli.logging.resolve_silent(true, .Some("1"))
+    assert et_cli.logging.resolve_silent(true, .None)
+
+    let mac_dir: str = et_cli.logging.resolve_default_debug_log_directory(
+        .MacOs,
+        .Some("/Users/alice"),
+        .None,
+        .None,
+        "/tmp",
+    )
+    assert mac_dir == "/Users/alice/Library/Logs/et-blood"
+
+    let xdg_dir: str = et_cli.logging.resolve_default_debug_log_directory(
+        .Unix,
+        .Some("/home/alice"),
+        .Some("/state"),
+        .None,
+        "/tmp",
+    )
+    assert xdg_dir == "/state/et-blood"
+
+    let win_dir: str = et_cli.logging.resolve_default_debug_log_directory(
+        .Windows,
+        .None,
+        .None,
+        .Some("C:\\Users\\alice\\AppData\\Local"),
+        "C:\\Temp",
+    )
+    assert win_dir == "C:\\Users\\alice\\AppData\\Local\\et-blood"
+
+    // 1970-01-01 00:00:00.000Z
+    assert et_cli.logging.format_log_timestamp(0u64, 0u32) == "1970-01-01T00:00:00.000Z"
+    assert et_cli.logging.format_log_filename("etserver", 0u64, 42u32, .None)
+        == "etserver-1970-01-01_00-00-00.000042.log"
+    assert et_cli.logging.format_log_filename("etserver", 0u64, 42u32, .Some(99u32))
+        == "etserver-1970-01-01_00-00-00.000042_99.log"
+    // 2024-02-29 12:34:56.789Z (leap day: 1709210096)
+    assert et_cli.logging.format_log_timestamp(1709210096u64, 789u32) == "2024-02-29T12:34:56.789Z"
+}
+
+test "terminal: flags, verbosity forms, conflicts, and ready-socket dependency" {
+    let a: et_cli.terminal.TerminalArgs = et_cli.terminal.TerminalArgs.try_parse_from([
+        "etterminal",
+        "-vvv",
+        "--jump",
+        "--dsthost",
+        "10.0.0.1",
+        "--dstport",
+        "2022",
+        "--serverfifo",
+        "/tmp/et.sock",
+        "--logtostdout",
+        "-l",
+        "/tmp/logs",
+        "--session-child",
+        "--ready-socket",
+        "/tmp/ready.sock",
+    ])?
+    assert a.verbose == 3u8
+    assert a.jump
+    assert a.dsthost == .Some("10.0.0.1")
+    assert a.dstport == 2022u16
+    assert a.serverfifo == .Some("/tmp/et.sock")
+    assert a.logtostdout
+    assert a.logdir == .Some("/tmp/logs")
+    assert a.session_child
+    assert a.ready_socket == .Some("/tmp/ready.sock")
+
+    let v_num: et_cli.terminal.TerminalArgs = et_cli.terminal.TerminalArgs.try_parse_from([
+        "etterminal",
+        "-v",
+        "4",
+    ])?
+    assert v_num.verbose == 4u8
+
+    // Standalone -v followed by another flag increments verbosity (etterminal -v parity)
+    let v_short: et_cli.terminal.TerminalArgs = et_cli.terminal.TerminalArgs.try_parse_from([
+        "etterminal",
+        "-v",
+        "--jump",
+    ])?
+    assert v_short.verbose == 1u8
+    assert v_short.jump
+
+    let v_attached: et_cli.terminal.TerminalArgs = et_cli.terminal.TerminalArgs.try_parse_from([
+        "etterminal",
+        "-v2",
+    ])?
+    assert v_attached.verbose == 2u8
+
+    // #944 exit/stderr parity across etterminal, etserver, htm, htmd
+    let term_help: bool = try {
+        let _: et_cli.terminal.TerminalArgs = et_cli.terminal.TerminalArgs.try_parse_from(["etterminal", "--help"])?
+        false
+    } catch {
+        e => e.exit_code() == 0i32 && !e.is_stderr(),
+    }
+    assert term_help
+
+    let term_err: bool = try {
+        let _: et_cli.terminal.TerminalArgs = et_cli.terminal.TerminalArgs.try_parse_from(["etterminal", "--bogus"])?
+        false
+    } catch {
+        e => e.exit_code() == 1i32 && e.is_stderr(),
+    }
+    assert term_err
+
+    let srv_ver: bool = try {
+        let _: et_cli.server.ServerArgs = et_cli.server.ServerArgs.try_parse_from(["etserver", "-V"])?
+        false
+    } catch {
+        e => e.exit_code() == 0i32 && !e.is_stderr(),
+    }
+    assert srv_ver
+
+    let conflict_key: bool = try {
+        let _: et_cli.terminal.TerminalArgs = et_cli.terminal.TerminalArgs.try_parse_from([
+            "etterminal",
+            "--idpasskey",
+            "a/b",
+            "--idpasskeyfile",
+            "/tmp/k",
+        ])?
+        false
+    } catch {
+        et_cli.CliError.Conflict { .. } => true,
+        e => { fail e },
+    }
+    assert conflict_key
+
+    let ready_needs_child: bool = try {
+        let _: et_cli.terminal.TerminalArgs = et_cli.terminal.TerminalArgs.try_parse_from([
+            "etterminal",
+            "--ready-socket",
+            "/tmp/r.sock",
+        ])?
+        false
+    } catch {
+        et_cli.CliError.Conflict { .. } => true,
+        e => { fail e },
+    }
+    assert ready_needs_child
+}
+
+test "htm and htmd: flags, dump-panes conflict, and socket options" {
+    let h1: et_cli.htm.HtmArgs = et_cli.htm.HtmArgs.try_parse_from([
+        "htm",
+        "-x",
+        "--socket",
+        "/tmp/htm.sock",
+    ])?
+    assert h1.kill_other_sessions
+    assert !h1.dump_panes
+    assert h1.socket == .Some("/tmp/htm.sock")
+    assert !h1.daemon_child
+
+    let h2: et_cli.htm.HtmArgs = et_cli.htm.HtmArgs.try_parse_from([
+        "htm",
+        "--dump-panes",
+        "--socket=/tmp/htm2.sock",
+    ])?
+    assert h2.dump_panes
+    assert !h2.kill_other_sessions
+    assert h2.socket == .Some("/tmp/htm2.sock")
+
+    let h_conflict: bool = try {
+        let _: et_cli.htm.HtmArgs = et_cli.htm.HtmArgs.try_parse_from([
+            "htm",
+            "-x",
+            "--dump-panes",
+        ])?
+        false
+    } catch {
+        et_cli.CliError.Conflict { .. } => true,
+        e => { fail e },
+    }
+    assert h_conflict
+
+    let d1: et_cli.htm.HtmdArgs = et_cli.htm.HtmdArgs.try_parse_from([
+        "htmd",
+        "--socket",
+        "/tmp/htmd.sock",
+        "--ready-stdout",
+        "--daemon-child",
+    ])?
+    assert d1.socket == .Some("/tmp/htmd.sock")
+    assert d1.ready_stdout
+    assert d1.daemon_child
+
+    let htm_help: bool = try {
+        let _: et_cli.htm.HtmArgs = et_cli.htm.HtmArgs.try_parse_from(["htm", "-h"])?
+        false
+    } catch {
+        e => e.exit_code() == 0i32 && !e.is_stderr(),
+    }
+    assert htm_help
+
+    let htmd_err: bool = try {
+        let _: et_cli.htm.HtmdArgs = et_cli.htm.HtmdArgs.try_parse_from(["htmd", "--unknown"])?
+        false
+    } catch {
+        e => e.exit_code() == 1i32 && e.is_stderr(),
+    }
+    assert htmd_err
+}

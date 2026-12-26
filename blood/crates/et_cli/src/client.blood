@@ -1,0 +1,1087 @@
+/// `et` client argument parser, matching upstream `TerminalClientMain.cpp`
+/// (cxxopts + OpenSSH compatibility) and `et-cli/src/client.rs` + `#944`.
+///
+/// The `--telemetry` flag is accepted for script compatibility but is a no-op:
+/// `et.blood` never collects telemetry regardless of its value.
+namespace et_cli.client
+
+pub const DEFAULT_PORT: u16 = 2022u16
+pub const MAX_KEEPALIVE: u32 = 5u32
+
+/// Seconds a forward-only session may stay disconnected when `--disconnect-timeout`
+/// was omitted (5 minutes).
+pub const FORWARD_ONLY_DISCONNECT_TIMEOUT_SECONDS: i32 = 300i32
+
+pub const CLIENT_HELP: str = "Usage: et [OPTIONS] [user@]host[:port] [COMMAND...]\n\nConnect to a remote shell over a persistent, reconnectable session.\n\nOptions:\n  -u, --username <USER>           Username for remote host\n      --port <PORT>               ET server port [default: 2022]\n  -p <PORT>                       SSH port for bootstrap\n  -l <USER>                       OpenSSH login name\n  -c <CIPHER>                     SSH cipher spec\n  -e <CHAR>                       SSH escape character\n  -i <FILE>                       SSH identity file\n  -o <OPTION>                     OpenSSH session option (e.g. User=, ControlMaster=)\n  -F, --ssh-config <PATH>         Read only this SSH config file (or 'none')\n      --no-ssh-config             Do not read user or system SSH config\n  -L, --tunnel <SPEC>             Forward port or Unix socket\n  -r, -R, --reversetunnel <SPEC>  Reverse forward port or Unix socket\n  -D, --dynamic <[BIND:]PORT>     Dynamic SOCKS4/SOCKS5 port forward\n  -W, --stdio-forward <HOST:PORT> Forward stdio without a remote shell\n  -j, -J, --jumphost <HOST>       ET jumphost destination\n      --jport <PORT>              ET jumphost port [default: 2022]\n      --jserverfifo <PATH>        ET jumphost server fifo path\n  -M                              ControlMaster=yes\n  -S <PATH>                       ControlPath socket (or 'none')\n  -O <CMD>                        ControlMaster command (check, exit, ...)\n      --ctl                       Enable local control socket\n      --ctl-socket <PATH>         Local control socket path\n      --no-persist                Disable ControlPersist\n  -X / -Y / -x                    Untrusted / trusted / disable X11 forwarding\n  -f                              Background before command execution\n  -t                              Force pseudo-terminal allocation\n  -T, --no-pty                    Run command on pipes instead of a PTY\n  -N                              Do not execute a remote command\n      --no-terminal               Do not allocate a local terminal\n      --command <CMD>             Remote command to execute\n      --noexit, --no-exit         Do not exit after --command\n      --terminal-path <PATH>      Path to remote etterminal binary\n      --macserver                 Set --terminal-path=/usr/local/bin/etterminal\n      --winserver                 Windows server bootstrap (cmd.exe, et.exe)\n      --remote-shell <KIND>       posix, cmd, or powershell\n      --name <NAME>               Save session under ~/.et/sessions/<name>\n      --attach <NAME>             Reattach a saved session\n      --list                      List saved sessions\n      --kill <NAME>               End a saved session\n      --kill-other-sessions       Kill other ET sessions\n      --close-on-hangup           Terminate remote session on SIGHUP\n      --disconnect-timeout <MIN>  Disconnect timeout in minutes (0 disables)\n  -k, --keepalive <SEC>           Keepalive interval in seconds (1..=5) [default: 5]\n      --flow-control <MODE>       none, backpressure, or discard [default: none]\n      --forward-ssh-agent         Forward SSH agent\n      --ssh-socket <PATH>         SSH agent socket path\n      --serverfifo <PATH>         Remote server fifo path\n      --ssh-option <OPT>          Extra option forwarded to ssh\n  -v                              Increase verbosity (repeatable)\n      --verbose <LEVEL>           Explicit verbosity level\n      --logdir <DIR>              Directory for log files\n      --logtostdout               Mirror logs to stdout\n      --silent                    Disable logging\n  -V                              Print OpenSSH-compatible version and exit\n  -G                              Print resolved SSH configuration and exit\n      --version                   Print et.blood version and exit\n  -h, --help                      Print help\n"
+
+@derive(Copy, std.Eq)
+pub enum ControlMasterMode {
+    No,
+    Yes,
+    Auto,
+}
+
+pub fn parse_control_master_mode(value: str) -> ControlMasterMode fails { et_cli.CliError } {
+    let lower: str = std.text.ascii_lower_str(value)
+    if lower == "no" || lower == "false" {
+        return .No
+    }
+    if lower == "yes" || lower == "true" {
+        return .Yes
+    }
+    if lower == "auto" {
+        return .Auto
+    }
+    fail et_cli.CliError.InvalidValue { message: "invalid ControlMaster: $value" }
+}
+
+@derive(Copy, std.Eq)
+pub struct ControlPersist {
+    pub enabled: bool,
+    /// Zero means indefinitely when enabled.
+    pub seconds: u64,
+}
+
+pub fn parse_control_persist(value: str) -> ControlPersist fails { et_cli.CliError } {
+    let lower: str = std.text.ascii_lower_str(value)
+    if lower == "no" || lower == "false" {
+        return ControlPersist { enabled: false, seconds: 0u64 }
+    }
+    if lower == "yes" || lower == "true" {
+        return ControlPersist { enabled: true, seconds: 0u64 }
+    }
+    let secs: u64 = parse_time_seconds(value)?
+    ControlPersist { enabled: true, seconds: secs }
+}
+
+priv fn parse_time_seconds(value: str) -> u64 fails { et_cli.CliError } {
+    let n: u64 = value.len()
+    if n == 0u64 {
+        fail et_cli.CliError.InvalidValue { message: "invalid empty ControlPersist" }
+    }
+    let total: u64 = 0u64
+    let digits: str = ""
+    for i: u64 in 0u64..n {
+        let b: u8 = value.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            digits.push_byte(b)
+        } else {
+            if digits.len() == 0u64 {
+                fail et_cli.CliError.InvalidValue { message: "invalid ControlPersist: $value" }
+            }
+            let .Some(amount) = et_cli.parse_u64_exact(digits) else {
+                fail et_cli.CliError.InvalidValue { message: "invalid ControlPersist: $value" }
+            }
+            digits = ""
+            let lb: u8 = std.text.ascii_lower(b)
+            let mult: u64 = if lb == 119u8 {
+                604800u64
+            } else if lb == 100u8 {
+                86400u64
+            } else if lb == 104u8 {
+                3600u64
+            } else if lb == 109u8 {
+                60u64
+            } else if lb == 115u8 {
+                1u64
+            } else {
+                fail et_cli.CliError.InvalidValue { message: "invalid ControlPersist: $value" }
+            }
+            let next: u64 = try {
+                let prod: u64 = amount.checked_mul(mult)?
+                total.checked_add(prod)?
+            } catch {
+                std.Overflow { .. } => fail et_cli.CliError.InvalidValue {
+                    message: "invalid ControlPersist: $value",
+                },
+            }
+            total = next
+        }
+    }
+    if digits.len() > 0u64 {
+        let .Some(rem) = et_cli.parse_u64_exact(digits) else {
+            fail et_cli.CliError.InvalidValue { message: "invalid ControlPersist: $value" }
+        }
+        let next: u64 = try {
+            total.checked_add(rem)?
+        } catch {
+            std.Overflow { .. } => fail et_cli.CliError.InvalidValue {
+                message: "invalid ControlPersist: $value",
+            },
+        }
+        total = next
+    }
+    total
+}
+
+/// Remote login-shell grammar.
+@derive(Copy, std.Eq)
+pub enum RemoteShellKind {
+    Posix,
+    Cmd,
+    Powershell,
+}
+
+/// Terminal-output behavior when the producer outruns the network.
+@derive(Copy, std.Eq)
+pub enum FlowControlMode {
+    None,
+    Backpressure,
+    Discard,
+}
+
+/// Optional protobuf value; `None` stays absent for legacy wire parity.
+pub fn FlowControlMode.protocol_value(mode: FlowControlMode) -> Option<i32> {
+    match mode {
+        .None => .None,
+        .Backpressure => .Some(1i32),
+        .Discard => .Some(2i32),
+    }
+}
+
+/// Split an OpenSSH `-o` option, accepting both `Key=value` and `Key value`.
+pub fn split_ssh_option(option: str) -> (str, str) {
+    let trimmed: str = et_cli.trim_ascii(option)
+    let n: u64 = trimmed.len()
+    let end: u64 = n
+    for i: u64 in 0u64..n {
+        let b: u8 = trimmed.byte(i)
+        if b == 61u8 || std.text.is_ascii_space(b) {
+            end = i
+            break
+        }
+    }
+    let key: str = trimmed[0u64..end].clone()
+    let pos: u64 = end
+    while pos < n && std.text.is_ascii_space(trimmed.byte(pos)) {
+        pos += 1u64
+    }
+    while pos < n && trimmed.byte(pos) == 61u8 {
+        pos += 1u64
+    }
+    while pos < n && std.text.is_ascii_space(trimmed.byte(pos)) {
+        pos += 1u64
+    }
+    let val: str = trimmed[pos..n].clone()
+    (key, val)
+}
+
+/// Effective `InitialPayload.disconnect_timeout_seconds` for this session.
+pub fn effective_disconnect_timeout_seconds(
+    explicit_seconds: Option<i32>,
+    forward_only: bool,
+) -> Option<i32> {
+    if explicit_seconds is .Some(s) {
+        return .Some(s)
+    }
+    if forward_only {
+        .Some(FORWARD_ONLY_DISCONNECT_TIMEOUT_SECONDS)
+    } else {
+        .None
+    }
+}
+
+@derive(std.Eq)
+pub struct ClientArgs {
+    pub host: Option<str>,
+    pub command_operands: Vec<str>,
+    pub ssh_version: bool,
+    pub print_config: bool,
+    pub ssh_port: Option<u16>,
+    pub login_name: Option<str>,
+    pub cipher: Option<str>,
+    pub escape_char: Option<str>,
+    pub identity_files: Vec<str>,
+    pub forward_x11: bool,
+    pub trust_x11: bool,
+    pub disable_x11: bool,
+    pub background: bool,
+    pub force_pty: bool,
+    pub no_remote_command: bool,
+    pub verbose_count: u8,
+    pub session_options: Vec<str>,
+    pub master: bool,
+    pub control_path: Option<str>,
+    pub control_command: Option<str>,
+    pub control_master: Option<ControlMasterMode>,
+    pub control_persist: Option<ControlPersist>,
+    pub control_path_explicit_none: bool,
+    pub ctl: bool,
+    pub ctl_socket: Option<str>,
+    pub no_persist: bool,
+    pub keepalive_explicit: bool,
+    pub username: Option<str>,
+    pub port: u16,
+    pub command: Option<str>,
+    pub no_exit: bool,
+    pub terminal_path: Option<str>,
+    pub tunnel: Vec<str>,
+    pub reverse_tunnel: Vec<str>,
+    pub dynamic: Vec<str>,
+    pub stdio_forward: Option<str>,
+    pub jumphost: Option<str>,
+    pub jport: u16,
+    pub jserverfifo: Option<str>,
+    pub kill_other_sessions: bool,
+    pub session_name: Option<str>,
+    pub attach: Option<str>,
+    pub list_sessions: bool,
+    pub kill_named: Option<str>,
+    pub disconnect_timeout: Option<i64>,
+    pub close_on_hangup: bool,
+    pub macserver: bool,
+    pub winserver: bool,
+    pub remote_shell: Option<RemoteShellKind>,
+    pub verbose: u8,
+    pub keepalive: u32,
+    pub logdir: Option<str>,
+    pub flow_control: FlowControlMode,
+    pub logtostdout: bool,
+    pub silent: bool,
+    pub no_terminal: bool,
+    pub no_pty: bool,
+    pub forward_ssh_agent: bool,
+    pub ssh_socket: Option<str>,
+    pub serverfifo: Option<str>,
+    pub ssh_option: Vec<str>,
+    pub ssh_config: Option<str>,
+    pub no_ssh_config: bool,
+    pub telemetry: bool,
+}
+
+priv fn default_client_args() -> ClientArgs {
+    ClientArgs {
+        host: .None,
+        command_operands: Vec.new<str>(),
+        ssh_version: false,
+        print_config: false,
+        ssh_port: .None,
+        login_name: .None,
+        cipher: .None,
+        escape_char: .None,
+        identity_files: Vec.new<str>(),
+        forward_x11: false,
+        trust_x11: false,
+        disable_x11: false,
+        background: false,
+        force_pty: false,
+        no_remote_command: false,
+        verbose_count: 0u8,
+        session_options: Vec.new<str>(),
+        master: false,
+        control_path: .None,
+        control_command: .None,
+        control_master: .None,
+        control_persist: .None,
+        control_path_explicit_none: false,
+        ctl: false,
+        ctl_socket: .None,
+        no_persist: false,
+        keepalive_explicit: false,
+        username: .None,
+        port: DEFAULT_PORT,
+        command: .None,
+        no_exit: false,
+        terminal_path: .None,
+        tunnel: Vec.new<str>(),
+        reverse_tunnel: Vec.new<str>(),
+        dynamic: Vec.new<str>(),
+        stdio_forward: .None,
+        jumphost: .None,
+        jport: DEFAULT_PORT,
+        jserverfifo: .None,
+        kill_other_sessions: false,
+        session_name: .None,
+        attach: .None,
+        list_sessions: false,
+        kill_named: .None,
+        disconnect_timeout: .None,
+        close_on_hangup: false,
+        macserver: false,
+        winserver: false,
+        remote_shell: .None,
+        verbose: 0u8,
+        keepalive: MAX_KEEPALIVE,
+        logdir: .None,
+        flow_control: .None,
+        logtostdout: false,
+        silent: false,
+        no_terminal: false,
+        no_pty: false,
+        forward_ssh_agent: false,
+        ssh_socket: .None,
+        serverfifo: .None,
+        ssh_option: Vec.new<str>(),
+        ssh_config: .None,
+        no_ssh_config: false,
+        telemetry: true,
+    }
+}
+
+/// Returns whether a long option name (without leading `--`) is known by `et`,
+/// and if so whether it takes a value:
+/// - `0`: unknown
+/// - `1`: known flag (no value)
+/// - `2`: known required-value option
+/// - `3`: known optional-bool option (`--telemetry`)
+priv fn classify_long_option(name: str) -> u8 {
+    if name == "help"
+        || name == "version"
+        || name == "ctl"
+        || name == "no-persist"
+        || name == "noexit"
+        || name == "no-exit"
+        || name == "kill-other-sessions"
+        || name == "list"
+        || name == "close-on-hangup"
+        || name == "macserver"
+        || name == "winserver"
+        || name == "logtostdout"
+        || name == "silent"
+        || name == "no-terminal"
+        || name == "no-pty"
+        || name == "forward-ssh-agent"
+        || name == "no-ssh-config"
+    {
+        return 1u8
+    }
+    if name == "ctl-socket"
+        || name == "username"
+        || name == "port"
+        || name == "command"
+        || name == "terminal-path"
+        || name == "tunnel"
+        || name == "reversetunnel"
+        || name == "reverse-tunnel"
+        || name == "dynamic"
+        || name == "stdio-forward"
+        || name == "jumphost"
+        || name == "jport"
+        || name == "jserverfifo"
+        || name == "name"
+        || name == "attach"
+        || name == "kill"
+        || name == "disconnect-timeout"
+        || name == "remote-shell"
+        || name == "verbose"
+        || name == "keepalive"
+        || name == "logdir"
+        || name == "flow-control"
+        || name == "ssh-socket"
+        || name == "serverfifo"
+        || name == "ssh-option"
+        || name == "ssh-config"
+    {
+        return 2u8
+    }
+    if name == "telemetry" {
+        return 3u8
+    }
+    0u8
+}
+
+/// Returns short option kind for ASCII byte `b`:
+/// - `0`: unknown
+/// - `1`: known flag (no value)
+/// - `2`: known value option
+priv fn classify_short_option(b: u8) -> u8 {
+    // h V G X Y x f t T N v M
+    if b == 104u8
+        || b == 86u8
+        || b == 71u8
+        || b == 88u8
+        || b == 89u8
+        || b == 120u8
+        || b == 102u8
+        || b == 116u8
+        || b == 84u8
+        || b == 78u8
+        || b == 118u8
+        || b == 77u8
+    {
+        return 1u8
+    }
+    // p l c e i o S O u L r R D W j J k F
+    if b == 112u8
+        || b == 108u8
+        || b == 99u8
+        || b == 101u8
+        || b == 105u8
+        || b == 111u8
+        || b == 83u8
+        || b == 79u8
+        || b == 117u8
+        || b == 76u8
+        || b == 114u8
+        || b == 82u8
+        || b == 68u8
+        || b == 87u8
+        || b == 106u8
+        || b == 74u8
+        || b == 107u8
+        || b == 70u8
+    {
+        return 2u8
+    }
+    0u8
+}
+
+/// Ignored OpenSSH short options that take an operand (`BbEImPQw`).
+priv fn is_ignored_ssh_value_short(b: u8) -> bool {
+    b == 66u8
+        || b == 98u8
+        || b == 69u8
+        || b == 73u8
+        || b == 109u8
+        || b == 80u8
+        || b == 81u8
+        || b == 119u8
+}
+
+priv fn is_known_client_option(token: str) -> bool {
+    let n: u64 = token.len()
+    if n < 2u64 || token.byte(0u64) != 45u8 {
+        return false
+    }
+    if token.byte(1u64) == 45u8 {
+        if n == 2u64 {
+            return false
+        }
+        let body: str = token[2u64..n].clone()
+        let name: str = if et_cli.find_byte(body, 61u8) is .Some(eq) {
+            body[0u64..eq].clone()
+        } else {
+            body
+        }
+        return classify_long_option(name) != 0u8
+    }
+    classify_short_option(token.byte(1u64)) != 0u8
+}
+
+priv fn parse_disconnect_minutes(raw: str) -> i64 fails { et_cli.CliError } {
+    let .Some(minutes) = et_cli.parse_i64_exact(raw) else {
+        fail et_cli.CliError.InvalidValue {
+            message: "disconnect timeout must be a number of minutes",
+        }
+    }
+    if minutes < 0i64 {
+        fail et_cli.CliError.InvalidValue { message: "disconnect timeout cannot be negative" }
+    }
+    let seconds: i64 = try {
+        minutes.checked_mul(60i64)?
+    } catch {
+        std.Overflow { .. } => fail et_cli.CliError.InvalidValue {
+            message: "disconnect timeout overflows",
+        },
+    }
+    if seconds > 2147483647i64 {
+        fail et_cli.CliError.InvalidValue { message: "disconnect timeout overflows" }
+    }
+    minutes
+}
+
+priv fn parse_keepalive_value(raw: str) -> u32 fails { et_cli.CliError } {
+    let .Some(n) = et_cli.parse_u32_exact(raw) else {
+        fail et_cli.CliError.InvalidValue { message: "`$raw` is not a number" }
+    }
+    if n < 1u32 || n > MAX_KEEPALIVE {
+        fail et_cli.CliError.InvalidValue {
+            message: "keepalive must be between 1 and $MAX_KEEPALIVE",
+        }
+    }
+    n
+}
+
+priv fn parse_remote_shell(raw: str) -> RemoteShellKind fails { et_cli.CliError } {
+    let lower: str = std.text.ascii_lower_str(raw)
+    if lower == "posix" {
+        return .Posix
+    }
+    if lower == "cmd" {
+        return .Cmd
+    }
+    if lower == "powershell" {
+        return .Powershell
+    }
+    fail et_cli.CliError.InvalidValue { message: "invalid remote-shell: $raw" }
+}
+
+priv fn parse_flow_control(raw: str) -> FlowControlMode fails { et_cli.CliError } {
+    let lower: str = std.text.ascii_lower_str(raw)
+    if lower == "none" {
+        return .None
+    }
+    if lower == "backpressure" {
+        return .Backpressure
+    }
+    if lower == "discard" {
+        return .Discard
+    }
+    fail et_cli.CliError.InvalidValue { message: "invalid flow-control mode: $raw" }
+}
+
+priv fn parse_bool_strict(raw: str, flag_name: str) -> bool fails { et_cli.CliError } {
+    if raw == "true" {
+        return true
+    }
+    if raw == "false" {
+        return false
+    }
+    fail et_cli.CliError.InvalidValue { message: "invalid boolean for --$flag_name: $raw" }
+}
+
+/// Apply one parsed long option (`name` without `--`) with optional inline/next `val`.
+priv fn apply_long_option(
+    mut parsed: ClientArgs,
+    mut verbose_explicit: bool,
+    name: str,
+    val: Option<str>,
+) fails { et_cli.CliError } {
+    if name == "help" {
+        fail et_cli.CliError.DisplayHelp { text: CLIENT_HELP }
+    }
+    if name == "version" {
+        fail et_cli.CliError.DisplayVersion { text: et_cli.LONG_VERSION }
+    }
+    let kind: u8 = classify_long_option(name)
+    if kind == 0u8 {
+        fail et_cli.CliError.UnknownOption { option: "--$name" }
+    }
+    if kind == 1u8 {
+        if val is .Some(_) {
+            fail et_cli.CliError.InvalidValue { message: "--$name does not take a value" }
+        }
+        if name == "ctl" {
+            parsed.ctl = true
+        } else if name == "no-persist" {
+            parsed.no_persist = true
+        } else if name == "noexit" || name == "no-exit" {
+            parsed.no_exit = true
+        } else if name == "kill-other-sessions" {
+            parsed.kill_other_sessions = true
+        } else if name == "list" {
+            parsed.list_sessions = true
+        } else if name == "close-on-hangup" {
+            parsed.close_on_hangup = true
+        } else if name == "macserver" {
+            parsed.macserver = true
+        } else if name == "winserver" {
+            parsed.winserver = true
+        } else if name == "logtostdout" {
+            parsed.logtostdout = true
+        } else if name == "silent" {
+            parsed.silent = true
+        } else if name == "no-terminal" {
+            parsed.no_terminal = true
+        } else if name == "no-pty" {
+            parsed.no_pty = true
+            parsed.force_pty = false
+        } else if name == "forward-ssh-agent" {
+            parsed.forward_ssh_agent = true
+        } else if name == "no-ssh-config" {
+            parsed.no_ssh_config = true
+        }
+        return ()
+    }
+    if kind == 3u8 {
+        // --telemetry[=true|false]
+        if val is .Some(raw) {
+            parsed.telemetry = parse_bool_strict(raw, "telemetry")?
+        } else {
+            parsed.telemetry = true
+        }
+        return ()
+    }
+    let .Some(v_view) = val else {
+        fail et_cli.CliError.MissingValue { option: "--$name" }
+    }
+    let v: str = v_view.clone()
+    if name == "ctl-socket" {
+        parsed.ctl_socket = .Some(v)
+    } else if name == "username" {
+        parsed.username = .Some(v)
+    } else if name == "port" {
+        let .Some(p) = et_cli.parse_u16_exact(v) else {
+            fail et_cli.CliError.InvalidValue { message: "invalid --port: $v" }
+        }
+        parsed.port = p
+    } else if name == "command" {
+        parsed.command = .Some(v)
+    } else if name == "terminal-path" {
+        parsed.terminal_path = .Some(v)
+    } else if name == "tunnel" {
+        parsed.tunnel.push(v)
+    } else if name == "reversetunnel" || name == "reverse-tunnel" {
+        parsed.reverse_tunnel.push(v)
+    } else if name == "dynamic" {
+        parsed.dynamic.push(v)
+    } else if name == "stdio-forward" {
+        parsed.stdio_forward = .Some(v)
+    } else if name == "jumphost" {
+        parsed.jumphost = .Some(v)
+    } else if name == "jport" {
+        let .Some(p) = et_cli.parse_u16_exact(v) else {
+            fail et_cli.CliError.InvalidValue { message: "invalid --jport: $v" }
+        }
+        parsed.jport = p
+    } else if name == "jserverfifo" {
+        parsed.jserverfifo = .Some(v)
+    } else if name == "name" {
+        parsed.session_name = .Some(v)
+    } else if name == "attach" {
+        parsed.attach = .Some(v)
+    } else if name == "kill" {
+        parsed.kill_named = .Some(v)
+    } else if name == "disconnect-timeout" {
+        parsed.disconnect_timeout = .Some(parse_disconnect_minutes(v)?)
+    } else if name == "remote-shell" {
+        parsed.remote_shell = .Some(parse_remote_shell(v)?)
+    } else if name == "verbose" {
+        let .Some(lv) = et_cli.parse_u8_exact(v) else {
+            fail et_cli.CliError.InvalidValue { message: "invalid --verbose: $v" }
+        }
+        parsed.verbose = lv
+        verbose_explicit = true
+    } else if name == "keepalive" {
+        parsed.keepalive = parse_keepalive_value(v)?
+        parsed.keepalive_explicit = true
+    } else if name == "logdir" {
+        parsed.logdir = .Some(v)
+    } else if name == "flow-control" {
+        parsed.flow_control = parse_flow_control(v)?
+    } else if name == "ssh-socket" {
+        parsed.ssh_socket = .Some(v)
+    } else if name == "serverfifo" {
+        parsed.serverfifo = .Some(v)
+    } else if name == "ssh-option" {
+        parsed.ssh_option.push(v)
+    } else if name == "ssh-config" {
+        parsed.ssh_config = .Some(v)
+    }
+}
+
+/// Apply one known short flag (`b`) with optional value `val`.
+priv fn apply_short_option(
+    mut parsed: ClientArgs,
+    mut login_seq: Option<u64>,
+    mut option_seqs: Vec<u64>,
+    mut dedicated_control_path: Option<str>,
+    seq: u64,
+    b: u8,
+    val: Option<str>,
+) fails { et_cli.CliError } {
+    if b == 104u8 {
+        fail et_cli.CliError.DisplayHelp { text: CLIENT_HELP }
+    }
+    if b == 86u8 {
+        parsed.ssh_version = true
+        return ()
+    }
+    if b == 71u8 {
+        parsed.print_config = true
+        return ()
+    }
+    if b == 88u8 {
+        parsed.forward_x11 = true
+        parsed.trust_x11 = false
+        parsed.disable_x11 = false
+        return ()
+    }
+    if b == 89u8 {
+        parsed.trust_x11 = true
+        parsed.forward_x11 = false
+        parsed.disable_x11 = false
+        return ()
+    }
+    if b == 120u8 {
+        parsed.disable_x11 = true
+        parsed.forward_x11 = false
+        parsed.trust_x11 = false
+        return ()
+    }
+    if b == 102u8 {
+        parsed.background = true
+        return ()
+    }
+    if b == 116u8 {
+        parsed.force_pty = true
+        parsed.no_pty = false
+        return ()
+    }
+    if b == 84u8 {
+        parsed.no_pty = true
+        parsed.force_pty = false
+        return ()
+    }
+    if b == 78u8 {
+        parsed.no_remote_command = true
+        return ()
+    }
+    if b == 118u8 {
+        if parsed.verbose_count < 255u8 {
+            parsed.verbose_count += 1u8
+        }
+        return ()
+    }
+    if b == 77u8 {
+        parsed.master = true
+        return ()
+    }
+
+    let flag_s: str = "-"
+    if b < 128u8 {
+        flag_s.push_byte(b)
+    }
+    let .Some(v_view) = val else {
+        fail et_cli.CliError.MissingValue { option: flag_s }
+    }
+    let v: str = v_view.clone()
+    if b == 112u8 {
+        let .Some(p) = et_cli.parse_u16_exact(v) else {
+            fail et_cli.CliError.InvalidValue { message: "invalid -p port: $v" }
+        }
+        if p == 0u16 {
+            fail et_cli.CliError.InvalidValue { message: "invalid -p port: $v" }
+        }
+        parsed.ssh_port = .Some(p)
+    } else if b == 108u8 {
+        // OpenSSH keeps the first login selector (`-l`).
+        if parsed.login_name is .None {
+            parsed.login_name = .Some(v)
+            login_seq = .Some(seq)
+        }
+    } else if b == 99u8 {
+        parsed.cipher = .Some(v)
+    } else if b == 101u8 {
+        parsed.escape_char = .Some(v)
+    } else if b == 105u8 {
+        parsed.identity_files.push(v)
+    } else if b == 111u8 {
+        parsed.session_options.push(v)
+        option_seqs.push(seq)
+    } else if b == 83u8 {
+        dedicated_control_path = .Some(v)
+    } else if b == 79u8 {
+        parsed.control_command = .Some(v)
+    } else if b == 117u8 {
+        parsed.username = .Some(v)
+    } else if b == 76u8 {
+        parsed.tunnel.push(v)
+    } else if b == 114u8 || b == 82u8 {
+        parsed.reverse_tunnel.push(v)
+    } else if b == 68u8 {
+        parsed.dynamic.push(v)
+    } else if b == 87u8 {
+        parsed.stdio_forward = .Some(v)
+    } else if b == 106u8 || b == 74u8 {
+        parsed.jumphost = .Some(v)
+    } else if b == 107u8 {
+        parsed.keepalive = parse_keepalive_value(v)?
+        parsed.keepalive_explicit = true
+    } else if b == 70u8 {
+        parsed.ssh_config = .Some(v)
+    }
+}
+
+/// Parse `et` client arguments starting with `argv[0]` (mirrors `ClientArgs::try_parse_from`).
+pub fn ClientArgs.try_parse_from(values: [str]) -> ClientArgs fails { et_cli.CliError } {
+    if values.len() <= 1u64 {
+        let empty: Vec<str> = Vec.new<str>()
+        return ClientArgs.parse_args(empty)?
+    }
+    let slice: Vec<str> = Vec.with_capacity<str>(values.len() - 1u64)
+    for i: u64 in 1u64..values.len() {
+        slice.push(values[i].clone())
+    }
+    ClientArgs.parse_args(slice)?
+}
+
+/// Parse `et` client arguments without `argv[0]` (direct `std.os.args()` input).
+pub fn ClientArgs.parse_args(args: [str]) -> ClientArgs fails { et_cli.CliError } {
+    let parsed: ClientArgs = default_client_args()
+    let positionals: Vec<str> = Vec.new<str>()
+    let option_seqs: Vec<u64> = Vec.new<u64>()
+    let login_seq: Option<u64> = .None
+    let dedicated_control_path: Option<str> = .None
+    let verbose_explicit: bool = false
+
+    let options_ended: bool = false
+    let host_seen: bool = false
+    let seq: u64 = 0u64
+    let index: u64 = 0u64
+    let argc: u64 = args.len()
+
+    while index < argc {
+        let token: str = args[index].clone()
+        let tlen: u64 = token.len()
+
+        if !options_ended && token == "--" {
+            options_ended = true
+            index += 1u64
+            continue
+        }
+
+        let option_token: bool = !options_ended && tlen >= 2u64 && token.byte(0u64) == 45u8
+        if !option_token || (host_seen && !is_known_client_option(token)) {
+            host_seen = true
+            positionals.push(token)
+            index += 1u64
+            continue
+        }
+
+        if token.byte(1u64) == 45u8 {
+            // Long option: `--name` or `--name=value`
+            let body: str = token[2u64..tlen].clone()
+            let name: str = ""
+            let inline_val: Option<str> = .None
+            if et_cli.find_byte(body, 61u8) is .Some(eq) {
+                name = body[0u64..eq].clone()
+                inline_val = .Some(body[eq + 1u64..body.len()].clone())
+            } else {
+                name = body
+            }
+            let kind: u8 = classify_long_option(name)
+            if kind == 0u8 {
+                fail et_cli.CliError.UnknownOption { option: "--$name" }
+            }
+            let val: Option<str> = inline_val
+            if val is .None {
+                if kind == 2u8 {
+                    if index + 1u64 >= argc {
+                        fail et_cli.CliError.MissingValue { option: "--$name" }
+                    }
+                    index += 1u64
+                    val = .Some(args[index].clone())
+                } else if kind == 3u8 {
+                    if index + 1u64 < argc {
+                        let peek: str = args[index + 1u64].clone()
+                        if peek == "true" || peek == "false" {
+                            index += 1u64
+                            val = .Some(peek)
+                        }
+                    }
+                }
+            }
+            apply_long_option(mut parsed, mut verbose_explicit, name, val)?
+            seq += 1u64
+        } else {
+            // Short option cluster: `-abc`, `-luser`, `-S/tmp/s`, etc.
+            let pos: u64 = 1u64
+            while pos < tlen {
+                let dec: std.text.Decoded = std.text.decode_char(token, pos)
+                let next_pos: u64 = pos + dec.len
+                let is_ascii: bool = dec.len == 1u64
+                let b: u8 = if is_ascii { token.byte(pos) } else { 0u8 }
+                let kind: u8 = if is_ascii { classify_short_option(b) } else { 0u8 }
+                let takes_value: bool = kind == 2u8 || (is_ascii && is_ignored_ssh_value_short(b))
+
+                if takes_value {
+                    let val: Option<str> = if next_pos < tlen {
+                        .Some(token[next_pos..tlen].clone())
+                    } else if index + 1u64 < argc {
+                        index += 1u64
+                        .Some(args[index].clone())
+                    } else {
+                        .None
+                    }
+                    let .Some(actual) = val else {
+                        let f_str: str = "-"
+                        if is_ascii && b < 128u8 {
+                            f_str.push_byte(b)
+                        } else {
+                            f_str.push(token[pos..next_pos].clone())
+                        }
+                        fail et_cli.CliError.MissingValue { option: f_str }
+                    }
+                    if kind == 2u8 {
+                        apply_short_option(
+                            mut parsed,
+                            mut login_seq,
+                            mut option_seqs,
+                            mut dedicated_control_path,
+                            seq,
+                            b,
+                            .Some(actual),
+                        )?
+                        seq += 1u64
+                    }
+                    break
+                } else {
+                    if kind == 1u8 {
+                        apply_short_option(
+                            mut parsed,
+                            mut login_seq,
+                            mut option_seqs,
+                            mut dedicated_control_path,
+                            seq,
+                            b,
+                            .None,
+                        )?
+                        seq += 1u64
+                    }
+                    pos = next_pos
+                }
+            }
+        }
+        index += 1u64
+    }
+
+    // Positionals: first is destination host, rest are remote command words.
+    if positionals.len() > 0u64 {
+        parsed.host = .Some(positionals[0u64].clone())
+        if positionals.len() > 1u64 {
+            for i: u64 in 1u64..positionals.len() {
+                parsed.command_operands.push(positionals[i].clone())
+            }
+            parsed.command = .Some(std.text.join(parsed.command_operands.clone(), " "))
+        }
+    }
+
+    // Session mode conflict checks (--name / --attach / --list / --kill).
+    let mode_count: u8 = 0u8
+    if parsed.session_name is .Some(_) {
+        mode_count += 1u8
+    }
+    if parsed.attach is .Some(_) {
+        mode_count += 1u8
+    }
+    if parsed.list_sessions {
+        mode_count += 1u8
+    }
+    if parsed.kill_named is .Some(_) {
+        mode_count += 1u8
+    }
+    if mode_count > 1u8 {
+        fail et_cli.CliError.Conflict {
+            message: "--name, --attach, --list, and --kill are mutually exclusive",
+        }
+    }
+
+    // --ssh-config conflicts with --no-ssh-config.
+    if parsed.ssh_config is .Some(_) && parsed.no_ssh_config {
+        fail et_cli.CliError.Conflict {
+            message: "--ssh-config (-F) cannot be combined with --no-ssh-config",
+        }
+    }
+
+    // Required host check (#944: exits 1 on stderr when missing).
+    let host_optional: bool = parsed.list_sessions
+        || (parsed.attach is .Some(_))
+        || (parsed.kill_named is .Some(_))
+        || parsed.ssh_version
+        || (parsed.control_command is .Some(_))
+    if parsed.host is .None && !host_optional {
+        fail et_cli.CliError.MissingHost { message: "a destination host is required" }
+    }
+
+    // Verbosity fallback to -v count when --verbose was omitted.
+    if !verbose_explicit {
+        parsed.verbose = parsed.verbose_count
+    }
+
+    // Username resolution: -l overrides -u; earliest -o User=... beats -l if it came first.
+    if parsed.login_name is .Some(login) {
+        parsed.username = .Some(login.clone())
+    }
+    let first_opt_user: Option<(u64, str)> = .None
+    for i: u64 in 0u64..parsed.session_options.len() {
+        let (k, v): (str, str) = split_ssh_option(parsed.session_options[i])
+        if std.text.eq_ignore_ascii_case(k, "User") {
+            first_opt_user = .Some((option_seqs[i], v))
+            break
+        }
+    }
+    if first_opt_user is .Some((opt_seq, opt_user)) {
+        let opt_wins: bool = match login_seq {
+            .None => true,
+            .Some(l_seq) => opt_seq < l_seq,
+        }
+        if opt_wins {
+            parsed.username = .Some(opt_user)
+        }
+    }
+
+    // ControlMaster / ControlPersist / ControlPath resolution from -o options (first wins).
+    let path: Option<str> = .None
+    for i: u64 in 0u64..parsed.session_options.len() {
+        let (k, v): (str, str) = split_ssh_option(parsed.session_options[i])
+        if std.text.eq_ignore_ascii_case(k, "ControlMaster") && parsed.control_master is .None {
+            parsed.control_master = .Some(parse_control_master_mode(v)?)
+        } else if std.text.eq_ignore_ascii_case(k, "ControlPersist")
+            && parsed.control_persist is .None
+        {
+            parsed.control_persist = .Some(parse_control_persist(v)?)
+        } else if std.text.eq_ignore_ascii_case(k, "ControlPath") && path is .None {
+            path = .Some(v)
+        }
+    }
+
+    // Dedicated mux flags (-M, -S) override their -o counterparts regardless of order.
+    if parsed.master {
+        parsed.control_master = .Some(.Yes)
+    }
+    if dedicated_control_path is .Some(dedicated) {
+        path = .Some(dedicated)
+    }
+    if path is .Some(p) {
+        if std.text.eq_ignore_ascii_case(p, "none") {
+            parsed.control_path_explicit_none = true
+            path = .None
+        }
+    }
+    parsed.control_path = path
+
+    if parsed.control_command is .Some(cmd) {
+        parsed.control_command = .Some(std.text.ascii_lower_str(cmd))
+    }
+
+    parsed.forward_x11 = parsed.forward_x11 || parsed.trust_x11
+    parsed.no_pty = parsed.no_pty && !parsed.no_remote_command
+
+    if parsed.no_pty && parsed.stdio_forward is .Some(_) {
+        fail et_cli.CliError.Conflict {
+            message: "-W/--stdio-forward cannot be combined with -T/--no-pty",
+        }
+    }
+
+    parsed
+}
+
+/// Seconds from `--disconnect-timeout`, before the forward-only default.
+pub fn ClientArgs.disconnect_timeout_seconds(a: ClientArgs) -> Option<i32> {
+    match a.disconnect_timeout {
+        .None => .None,
+        .Some(minutes) => .Some((minutes * 60i64).to_i32()),
+    }
+}
+
+/// Effective remote shell grammar (`--remote-shell` wins, else `Cmd` if `--winserver`, else `Posix`).
+pub fn ClientArgs.effective_remote_shell(a: ClientArgs) -> RemoteShellKind {
+    match a.remote_shell {
+        .Some(k) => k,
+        .None => if a.winserver { .Cmd } else { .Posix },
+    }
+}
+
+/// Whether the remote host is Windows (`Cmd` or `Powershell`).
+pub fn ClientArgs.remote_is_windows(a: ClientArgs) -> bool {
+    match a.effective_remote_shell() {
+        .Posix => false,
+        .Cmd => true,
+        .Powershell => true,
+    }
+}
+
+/// Effective remote `etterminal` path: `--terminal-path` wins over `--macserver` / Windows defaults.
+pub fn ClientArgs.effective_terminal_path(a: ClientArgs) -> Option<str> {
+    if a.terminal_path is .Some(p) {
+        return .Some(p.clone())
+    }
+    if a.macserver {
+        return .Some("/usr/local/bin/etterminal")
+    }
+    if a.remote_is_windows() {
+        return .Some("et.exe")
+    }
+    .None
+}

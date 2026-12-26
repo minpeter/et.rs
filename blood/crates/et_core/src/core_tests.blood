@@ -1,0 +1,826 @@
+/// Unit tests for `et_core`: keys, crypto, framing, packet, keepalive,
+/// `BackedReader`, and `BackedWriter` (including EternalTerminal #946 overhead bounds).
+namespace et_core.core_tests
+
+// ── Keys tests ───────────────────────────────────────────────────────────────
+
+priv fn is_alnum_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+test "keys: generation, alphanumeric alphabet, passkey_to_key, and parse_id_passkey" {
+    provide { std.sys.Host } {
+        let round: u64 = 0u64
+        while round < 100u64 {
+            let res: Result<et_core.keys.IdPasskey, std.os.Errno> = try et_core.keys.gen_id_passkey()
+            let .Ok(pair) = move res else {
+                assert false
+                return
+            }
+            let id_b: [u8] = pair.id
+            let pk_b: [u8] = pair.passkey
+            assert id_b.len == et_core.keys.ID_LEN
+            assert pk_b.len == et_core.keys.PASSKEY_LEN
+            let i: u64 = 0u64
+            while i < id_b.len {
+                assert is_alnum_byte(id_b[i])
+                i += 1u64
+            }
+            let j: u64 = 0u64
+            while j < pk_b.len {
+                assert is_alnum_byte(pk_b[j])
+                j += 1u64
+            }
+            let joined: str = pair.id.clone()
+            joined.push("/")
+            joined.push(pair.passkey)
+            let parsed: Option<et_core.keys.IdPasskey> = et_core.keys.parse_id_passkey(joined)
+            assert parsed == .Some(pair)
+            round += 1u64
+        }
+    }
+
+    let pk: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef"
+    let .Some(key) = et_core.keys.passkey_to_key(pk) else {
+        assert false
+        return
+    }
+    let pk_raw: [u8] = pk
+    assert std.slice.eq<u8>(key, pk_raw)
+
+    assert et_core.keys.passkey_to_key("short").is_none()
+    assert et_core.keys.passkey_to_key("ABCDEFGHIJKLMNOPQRSTUVWXYZabcde!").is_none()
+    assert et_core.keys.parse_id_passkey("short/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef").is_none()
+    assert et_core.keys.parse_id_passkey("abcdefghijklmno!/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef").is_none()
+    assert et_core.keys.parse_id_passkey("nodelimiter").is_none()
+    assert et_core.keys.parse_id_passkey("/short").is_none()
+    assert et_core.keys.parse_id_passkey("id/short").is_none()
+}
+
+// ── Crypto tests ─────────────────────────────────────────────────────────────
+
+test "crypto: roundtrip, in-place, nonce rollback, blake2b proofs, and rekey" {
+    provide { et_sys.sodium.Sodium } {
+        let key: [u8; 32] = [0x42u8; 32]
+        let pt: Vec<u8> = std.bytes.of_str("the quick brown fox")
+        let enc: et_core.crypto.CryptoHandler =
+            et_core.crypto.CryptoHandler.new(key, et_core.crypto.DIR_CLIENT_TO_SERVER)
+        let dec: et_core.crypto.CryptoHandler =
+            et_core.crypto.CryptoHandler.new(key, et_core.crypto.DIR_CLIENT_TO_SERVER)
+
+        let ct1: Result<Vec<u8>, et_core.crypto.EncryptError> = try enc.encrypt(pt)
+        let .Ok(c1) = move ct1 else { assert false; return }
+        let pt1: Result<Vec<u8>, et_core.crypto.DecryptError> = try dec.decrypt(c1)
+        assert pt1 == .Ok(pt.clone())
+
+        let empty: Vec<u8> = Vec.new<u8>()
+        let ct_e: Result<Vec<u8>, et_core.crypto.EncryptError> = try enc.encrypt(empty)
+        let .Ok(ce) = move ct_e else { assert false; return }
+        let pt_e: Result<Vec<u8>, et_core.crypto.DecryptError> = try dec.decrypt(ce)
+        assert pt_e == .Ok(Vec.new<u8>())
+
+        // Nonce advances on every call
+        let x: Vec<u8> = [120u8]
+        let .Ok(xa) = try enc.encrypt(x) else { assert false; return }
+        let .Ok(xb) = try enc.encrypt(x) else { assert false; return }
+        let .Ok(xc) = try enc.encrypt(x) else { assert false; return }
+        assert xa != xb
+        assert xb != xc
+
+        // encrypt_into / decrypt_into / decrypt_in_place & small-buffer no-bump
+        let enc2: et_core.crypto.CryptoHandler =
+            et_core.crypto.CryptoHandler.new(key, et_core.crypto.DIR_CLIENT_TO_SERVER)
+        let dec2: et_core.crypto.CryptoHandler =
+            et_core.crypto.CryptoHandler.new(key, et_core.crypto.DIR_CLIENT_TO_SERVER)
+        let small: [u8; 10] = [0u8; 10]
+        let small_res: Result<u64, et_core.crypto.EncryptError> = try enc2.encrypt_into(mut small, pt)
+        assert small_res.is_err()
+
+        let ct_buf: Vec<u8> = Vec.filled<u8>(pt.len() + et_core.crypto.MAC_LEN, 0u8)
+        let ct_view: [u8] = ct_buf.view_of_mut()
+        let enc_len_res: Result<u64, et_core.crypto.EncryptError> = try enc2.encrypt_into(mut ct_view, pt)
+        assert enc_len_res == .Ok(pt.len() + et_core.crypto.MAC_LEN)
+
+        let small_out: [u8; 5] = [0u8; 5]
+        assert dec2.decrypt_into(mut small_out, ct_buf).is_none()
+
+        let rec: Vec<u8> = Vec.filled<u8>(pt.len(), 0u8)
+        let rec_view: [u8] = rec.view_of_mut()
+        assert dec2.decrypt_into(mut rec_view, ct_buf) == .Some(pt.len())
+        assert rec == pt
+
+        let enc3: et_core.crypto.CryptoHandler =
+            et_core.crypto.CryptoHandler.new(key, et_core.crypto.DIR_CLIENT_TO_SERVER)
+        let dec3: et_core.crypto.CryptoHandler =
+            et_core.crypto.CryptoHandler.new(key, et_core.crypto.DIR_CLIENT_TO_SERVER)
+        let ip: Vec<u8> = Vec.filled<u8>(pt.len() + et_core.crypto.MAC_LEN, 0u8)
+        let ip_view: [u8] = ip.view_of_mut()
+        assert (try enc3.encrypt_into(mut ip_view, pt)).is_ok()
+        let ip_view2: [u8] = ip.view_of_mut()
+        assert dec3.decrypt_in_place(mut ip_view2) == .Some(pt.len())
+        assert std.slice.eq<u8>(ip.view_range(0u64, pt.len()), pt.view_of())
+
+        // Wrong direction -> BadMac; tampered -> BadMac without advancing nonce
+        let enc4: et_core.crypto.CryptoHandler =
+            et_core.crypto.CryptoHandler.new([9u8; 32], et_core.crypto.DIR_CLIENT_TO_SERVER)
+        let dec_wrong: et_core.crypto.CryptoHandler =
+            et_core.crypto.CryptoHandler.new([9u8; 32], et_core.crypto.DIR_SERVER_TO_CLIENT)
+        let dec_ok: et_core.crypto.CryptoHandler =
+            et_core.crypto.CryptoHandler.new([9u8; 32], et_core.crypto.DIR_CLIENT_TO_SERVER)
+        let .Ok(good_ct) = try enc4.encrypt(std.bytes.of_str("hello")) else { assert false; return }
+        assert (try dec_wrong.decrypt(good_ct)) == .Err(et_core.crypto.DecryptError.BadMac)
+
+        let tampered: Vec<u8> = good_ct.clone()
+        tampered[0] = tampered[0] ^ 0xffu8
+        assert (try dec_ok.decrypt(tampered)) == .Err(et_core.crypto.DecryptError.BadMac)
+        assert (try dec_ok.decrypt(good_ct)) == .Ok(std.bytes.of_str("hello"))
+        let short_ct: [u8; 15] = [0u8; 15]
+        assert (try dec_ok.decrypt(short_ct)) == .Err(et_core.crypto.DecryptError.Short)
+        let .Ok(next_ct) = try enc4.encrypt(std.bytes.of_str("next")) else { assert false; return }
+        assert (try dec_ok.decrypt(next_ct)) == .Ok(std.bytes.of_str("next"))
+
+        // Keyed BLAKE2b-256 golden vectors (connection_proof + generichash)
+        let pkey: [u8; 32] = [0x11u8; 32]
+        let chal: [u8; 32] = [0x22u8; 32]
+        let .Ok(proof) = try et_core.crypto.connection_proof(pkey, "client-id", 6i32, chal, false) else {
+            assert false
+            return
+        }
+        let want_proof: [u8; 32] = [
+            0x4au8, 0x27u8, 0xc7u8, 0xb8u8, 0x3cu8, 0x68u8, 0x61u8, 0x2cu8,
+            0xc6u8, 0xc6u8, 0x2du8, 0x5du8, 0xacu8, 0x1cu8, 0x00u8, 0xdeu8,
+            0xb4u8, 0x1fu8, 0xe1u8, 0xe2u8, 0xf2u8, 0x01u8, 0x7fu8, 0x42u8,
+            0xb5u8, 0xbdu8, 0xdbu8, 0x8du8, 0xdau8, 0x62u8, 0x25u8, 0xaau8,
+        ]
+        assert std.slice.eq<u8>(proof, want_proof)
+        assert et_core.crypto.verify_connection_proof(proof, pkey, "client-id", 6i32, chal, false)
+        assert !et_core.crypto.verify_connection_proof(proof, pkey, "client-id", 6i32, chal, true)
+        assert !et_core.crypto.verify_connection_proof(proof, pkey, "other", 6i32, chal, false)
+        let short_chal: [u8; 16] = [0u8; 16]
+        assert (try et_core.crypto.connection_proof(pkey, "client-id", 6i32, short_chal, false)).is_err()
+
+        let .Ok(derived) = try et_core.crypto.generichash([0x66u8; 32], [0x77u8; 32]) else {
+            assert false
+            return
+        }
+        let want_derived: [u8; 32] = [
+            0x1au8, 0xadu8, 0x8du8, 0x08u8, 0xcfu8, 0x2eu8, 0xcbu8, 0x6cu8,
+            0x81u8, 0x90u8, 0x29u8, 0xc6u8, 0x5bu8, 0x9fu8, 0xa2u8, 0x8cu8,
+            0xe1u8, 0xf1u8, 0x56u8, 0x2eu8, 0xd1u8, 0x4cu8, 0x2du8, 0x80u8,
+            0x8fu8, 0xb0u8, 0x41u8, 0xfbu8, 0x9eu8, 0xe8u8, 0xd1u8, 0xfeu8,
+        ]
+        assert std.slice.eq<u8>(derived, want_derived)
+
+        // reset_decision_proof salt/flag checks
+        let rkey: [u8; 32] = [0x33u8; 32]
+        let rchal: [u8; 32] = [0x44u8; 32]
+        let rsalt: [u8; 32] = [0x55u8; 32]
+        let .Ok(rproof) = try et_core.crypto.reset_decision_proof(rkey, "id", 6i32, rchal, 2i32, true, rsalt) else {
+            assert false
+            return
+        }
+        assert et_core.crypto.verify_reset_decision_proof(rproof, rkey, "id", 6i32, rchal, 2i32, true, rsalt)
+        assert !et_core.crypto.verify_reset_decision_proof(rproof, rkey, "id", 6i32, rchal, 1i32, true, rsalt)
+        assert (try et_core.crypto.reset_decision_proof(rkey, "id", 6i32, rchal, 1i32, false, rsalt)).is_err()
+        assert (try et_core.crypto.reset_decision_proof(rkey, "id", 6i32, rchal, 2i32, true, Vec.new<u8>())).is_err()
+
+        // Repeated rekeys always derive from original_key
+        let rk_h: et_core.crypto.CryptoHandler =
+            et_core.crypto.CryptoHandler.new([0x42u8; 32], et_core.crypto.DIR_CLIENT_TO_SERVER)
+        assert (try rk_h.rekey([0x11u8; 32])).is_ok()
+        assert (try rk_h.encrypt(std.bytes.of_str("epoch one"))).is_ok()
+        assert (try rk_h.rekey([0x22u8; 32])).is_ok()
+        let .Ok(ep2) = try rk_h.encrypt(std.bytes.of_str("epoch two")) else { assert false; return }
+
+        let fresh: et_core.crypto.CryptoHandler =
+            et_core.crypto.CryptoHandler.new([0x42u8; 32], et_core.crypto.DIR_CLIENT_TO_SERVER)
+        assert (try fresh.rekey([0x22u8; 32])).is_ok()
+        assert (try fresh.decrypt(ep2)) == .Ok(std.bytes.of_str("epoch two"))
+    }
+}
+
+// ── Framing & Packet tests ───────────────────────────────────────────────────
+
+test "framing and packet: native_i64, be_u32, serialize, and append_terminal_buffer" {
+    let payload: [u8; 2] = [0x08u8, 0x2au8]
+    let framed: Vec<u8> = et_core.framing.frame_native_i64(payload)
+    assert (try et_core.framing.parse_native_i64_len(framed)) == .Ok(2u64)
+    assert std.slice.eq<u8>(framed.view_range(8u64, framed.len()), payload)
+
+    let empty_f: Vec<u8> = et_core.framing.frame_native_i64(Vec.new<u8>())
+    assert std.slice.eq<u8>(empty_f, [0u8; 8])
+    assert (try et_core.framing.parse_native_i64_len(empty_f)) == .Ok(0u64)
+    assert (try et_core.framing.parse_native_i64_len([0u8; 7])) == .Err(et_core.framing.FrameError.Short)
+    assert (try et_core.framing.parse_native_i64_len([0xffu8; 8])) == .Err(et_core.framing.FrameError.Negative)
+
+    let big_buf: Vec<u8> = Vec.new<u8>()
+    big_buf.push_u64_le((et_core.framing.MAX_PROTO_LEN + 1i64).to_u64())
+    assert (try et_core.framing.parse_native_i64_len(big_buf)) == .Err(et_core.framing.FrameError.TooLarge)
+
+    let be_in: [u8; 4] = [0xdeu8, 0xadu8, 0xbeu8, 0xefu8]
+    let be_out: Vec<u8> = et_core.framing.frame_be_u32(be_in)
+    let want_be: [u8; 8] = [0u8, 0u8, 0u8, 4u8, 0xdeu8, 0xadu8, 0xbeu8, 0xefu8]
+    assert std.slice.eq<u8>(be_out, want_be)
+    assert (try et_core.framing.parse_be_u32_len(be_out)) == .Ok(4u64)
+    assert (try et_core.framing.parse_be_u32_len([0u8; 3])) == .Err(et_core.framing.FrameError.Short)
+
+    // Packet roundtrip & short reject
+    let p: et_core.packet.Packet = et_core.packet.Packet.new(7u8, [1u8, 2u8, 3u8])
+    let ser: Vec<u8> = p.serialize()
+    assert (try et_core.packet.Packet.from_serialized(ser)) == .Ok(p)
+    assert (try et_core.packet.Packet.from_serialized([0u8])) == .Err(et_core.packet.PacketError.Short)
+
+    // append_terminal_buffer widens varint length prefix in-place
+    let tb_pkt: et_core.packet.Packet =
+        et_core.packet.Packet.new(0u8, et_core.packet.encode_terminal_buffer(Vec.filled<u8>(100u64, 1u8), true))
+    assert et_core.packet.append_terminal_buffer(mut tb_pkt, Vec.filled<u8>(100u64, 2u8), true, 16u64 * 1024u64)
+    let expected_body: Vec<u8> = Vec.filled<u8>(100u64, 1u8)
+    expected_body.push_bytes(Vec.filled<u8>(100u64, 2u8))
+    assert std.slice.eq<u8>(tb_pkt.payload(), et_core.packet.encode_terminal_buffer(expected_body, true))
+    let .Some(span) = et_core.packet.decode_terminal_buffer(tb_pkt.payload()) else {
+        assert false
+        return
+    }
+    assert span.is_stderr
+    assert std.slice.eq<u8>(tb_pkt.payload()[span.start..span.end], expected_body)
+    // Stream mismatch, over limit, or encrypted: untouched
+    assert !et_core.packet.append_terminal_buffer(mut tb_pkt, [120u8], false, 16u64 * 1024u64)
+    assert !et_core.packet.append_terminal_buffer(mut tb_pkt, Vec.filled<u8>(200u64, 3u8), true, 300u64)
+    let sealed: et_core.packet.Packet =
+        et_core.packet.Packet.raw(true, 0u8, et_core.packet.encode_terminal_buffer([97u8], false))
+    assert !et_core.packet.append_terminal_buffer(mut sealed, [98u8], false, 16u64 * 1024u64)
+}
+
+// ── KeepAlive tests ──────────────────────────────────────────────────────────
+
+priv fn deliver_pair(
+    mut writer: et_core.backed_writer.BackedWriter,
+    mut reader: et_core.backed_reader.BackedReader,
+    ack: [u8],
+) -> et_core.packet.Packet needs { et_sys.sodium.Sodium } {
+    let hdr: u8 = et_core.proto.TerminalPacketType.KeepAlive.to_u8()
+    let .Ok(out) = try writer.write_packet(hdr, ack) else {
+        assert false
+        return et_core.packet.Packet.new(hdr, Vec.new<u8>())
+    }
+    let .Send { frame } = move out else {
+        assert false
+        return et_core.packet.Packet.new(hdr, Vec.new<u8>())
+    }
+    reader.feed(frame)
+    let .Ok(item) = try reader.pop() else {
+        assert false
+        return et_core.packet.Packet.new(hdr, Vec.new<u8>())
+    }
+    match move item {
+        .Packet { packet } => move packet,
+        .NeedMore => {
+            assert false
+            et_core.packet.Packet.new(hdr, Vec.new<u8>())
+        }
+    }
+}
+
+test "keepalive: encode/decode, AckSchedule rules, and 3600-exchange idle hour" {
+    assert et_core.keepalive.decode_ack(et_core.keepalive.encode_ack(0i64)) == .Some(0i64)
+    assert et_core.keepalive.decode_ack(et_core.keepalive.encode_ack(42i64)) == .Some(42i64)
+    assert et_core.keepalive.decode_ack(et_core.keepalive.encode_ack(std.i64.MAX)) == .Some(std.i64.MAX)
+    assert et_core.keepalive.decode_ack(et_core.keepalive.encode_ack(-5i64)) == .Some(0i64)
+    assert et_core.keepalive.decode_ack(Vec.new<u8>()).is_none()
+    assert et_core.keepalive.decode_ack([0u8; 7]).is_none()
+    assert et_core.keepalive.decode_ack([0u8; 9]).is_none()
+    assert et_core.keepalive.decode_ack([0xffu8; 8]).is_none()
+    assert et_core.keepalive.decode_ack([0x80u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]).is_none()
+
+    // Initiator announces then attaches only news
+    let acks: et_core.keepalive.AckSchedule = et_core.keepalive.AckSchedule.new()
+    assert acks.next(et_core.keepalive.AckQuery { side: .Initiator, sequence: 3i64, data_sequence: 3i64 })
+        == .Some(et_core.keepalive.encode_ack(3i64))
+    assert acks.next(et_core.keepalive.AckQuery { side: .Initiator, sequence: 4i64, data_sequence: 3i64, peer_acknowledges: true }).is_none()
+    assert acks.next(et_core.keepalive.AckQuery { side: .Initiator, sequence: 6i64, data_sequence: 5i64, peer_acknowledges: true })
+        == .Some(et_core.keepalive.encode_ack(6i64))
+    assert acks.next(et_core.keepalive.AckQuery { side: .Initiator, sequence: 7i64, data_sequence: 5i64, peer_acknowledges: true }).is_none()
+    assert acks.next(et_core.keepalive.AckQuery { side: .Initiator, sequence: 7i64, data_sequence: 5i64, peer_acknowledges: true, volume: true })
+        == .Some(et_core.keepalive.encode_ack(7i64))
+
+    // Idle acknowledgements advance every ACK_RETAIN_FLOOR_PACKETS
+    let idle: et_core.keepalive.AckSchedule = et_core.keepalive.AckSchedule.new()
+    assert idle.next(et_core.keepalive.AckQuery { side: .Initiator, sequence: 0i64, data_sequence: 0i64 }).is_some()
+    let floor: i64 = et_core.backed_writer.ACK_RETAIN_FLOOR_PACKETS.to_i64()
+    let seq: i64 = 1i64
+    while seq < floor {
+        assert idle.next(et_core.keepalive.AckQuery { side: .Initiator, sequence: seq, data_sequence: 0i64, peer_acknowledges: true }).is_none()
+        seq += 1i64
+    }
+    assert idle.next(et_core.keepalive.AckQuery { side: .Initiator, sequence: floor, data_sequence: 0i64, peer_acknowledges: true })
+        == .Some(et_core.keepalive.encode_ack(floor))
+
+    // Legacy peers get empty keepalives
+    let leg_c: et_core.keepalive.AckSchedule = et_core.keepalive.AckSchedule.new()
+    assert leg_c.next(et_core.keepalive.AckQuery { side: .Initiator, sequence: 0i64, data_sequence: 0i64 }).is_some()
+    assert leg_c.next(et_core.keepalive.AckQuery { side: .Initiator, sequence: 40i64, data_sequence: 40i64, volume: true }).is_none()
+    let leg_s: et_core.keepalive.AckSchedule = et_core.keepalive.AckSchedule.new()
+    assert leg_s.next(et_core.keepalive.AckQuery { side: .Responder, sequence: 1i64, data_sequence: 0i64 }).is_none()
+    assert leg_s.next(et_core.keepalive.AckQuery { side: .Responder, sequence: 41i64, data_sequence: 40i64, peer_acknowledges: true })
+        == .Some(et_core.keepalive.encode_ack(41i64))
+
+    // Full 3600-exchange idle hour keeps both replay backups bounded
+    provide { et_sys.sodium.Sodium } {
+        let key: [u8; 32] = [3u8; 32]
+        let cw: et_core.backed_writer.BackedWriter = et_core.backed_writer.BackedWriter.new(
+            et_core.crypto.CryptoHandler.new(key, et_core.crypto.DIR_CLIENT_TO_SERVER), true,
+        )
+        let sr: et_core.backed_reader.BackedReader = et_core.backed_reader.BackedReader.new(
+            et_core.crypto.CryptoHandler.new(key, et_core.crypto.DIR_CLIENT_TO_SERVER), true,
+        )
+        let sw: et_core.backed_writer.BackedWriter = et_core.backed_writer.BackedWriter.new(
+            et_core.crypto.CryptoHandler.new(key, et_core.crypto.DIR_SERVER_TO_CLIENT), true,
+        )
+        let cr: et_core.backed_reader.BackedReader = et_core.backed_reader.BackedReader.new(
+            et_core.crypto.CryptoHandler.new(key, et_core.crypto.DIR_SERVER_TO_CLIENT), true,
+        )
+        let c_acks: et_core.keepalive.AckSchedule = et_core.keepalive.AckSchedule.new()
+        let s_acks: et_core.keepalive.AckSchedule = et_core.keepalive.AckSchedule.new()
+        let c_attached: u64 = 0u64
+        let s_attached: u64 = 0u64
+        let exchanges: u64 = 3600u64
+        let ex: u64 = 0u64
+        while ex < exchanges {
+            let ca: Option<[u8; 8]> = c_acks.next(et_core.keepalive.AckQuery {
+                side: .Initiator,
+                sequence: cr.sequence(),
+                data_sequence: cr.data_sequence(),
+                peer_acknowledges: cw.delivery_backlog().is_some(),
+            })
+            if ca.is_some() { c_attached += 1u64 }
+            let probe: et_core.packet.Packet = deliver_pair(mut cw, mut sr, et_core.keepalive.ack_bytes(ca))
+            if et_core.keepalive.decode_ack(probe.payload()) is .Some(sseq) {
+                sw.acknowledge(sseq)
+            }
+            let sa: Option<[u8; 8]> = s_acks.next(et_core.keepalive.AckQuery {
+                side: .Responder,
+                sequence: sr.sequence(),
+                data_sequence: sr.data_sequence(),
+                peer_acknowledges: sw.delivery_backlog().is_some(),
+            })
+            if sa.is_some() { s_attached += 1u64 }
+            let echo: et_core.packet.Packet = deliver_pair(mut sw, mut cr, et_core.keepalive.ack_bytes(sa))
+            if et_core.keepalive.decode_ack(echo.payload()) is .Some(cseq) {
+                cw.acknowledge(cseq)
+            }
+            ex += 1u64
+        }
+        let bound: u64 = et_core.backed_writer.ACK_RETAIN_SLACK_PACKETS + et_core.backed_writer.ACK_RETAIN_FLOOR_PACKETS + 1u64
+        assert (try cw.recover(cw.sequence() - bound.to_i64() - 1i64)).is_err()
+        assert (try sw.recover(sw.sequence() - bound.to_i64() - 1i64)).is_err()
+        assert c_attached <= exchanges / et_core.backed_writer.ACK_RETAIN_FLOOR_PACKETS + 1u64
+        assert s_attached <= exchanges / et_core.backed_writer.ACK_RETAIN_FLOOR_PACKETS + 1u64
+    }
+}
+
+// ── BackedReader tests ───────────────────────────────────────────────────────
+
+priv fn socket_read_step(mut reader: et_core.backed_reader.BackedReader, stream: [u8], mut pos: u64) -> u64 {
+    let slice: [u8] = reader.prepare_socket_read()
+    let avail: u64 = stream.len - pos
+    let count: u64 = std.num.min<u64>(slice.len, avail)
+    let _copied: u64 = std.slice.copy_bytes(mut slice, stream[pos..pos + count])
+    pos += count
+    reader.commit_socket_read(count)
+    count
+}
+
+priv fn drain_reader(mut reader: et_core.backed_reader.BackedReader) needs { et_sys.sodium.Sodium } {
+    while true {
+        let .Ok(item) = try reader.pop() else {
+            assert false
+            return
+        }
+        match item {
+            .Packet { packet: _ } => {}
+            .NeedMore => return,
+        }
+    }
+}
+
+test "backed_reader: live framing, partial, replay, forged catchup, tamper, adaptive reads, data_sequence" {
+    provide { et_sys.sodium.Sodium } {
+        let key: [u8; 32] = [9u8; 32]
+        let w: et_core.backed_writer.BackedWriter = et_core.backed_writer.BackedWriter.new(
+            et_core.crypto.CryptoHandler.new(key, et_core.crypto.DIR_CLIENT_TO_SERVER), true,
+        )
+        let r: et_core.backed_reader.BackedReader = et_core.backed_reader.BackedReader.new(
+            et_core.crypto.CryptoHandler.new(key, et_core.crypto.DIR_CLIENT_TO_SERVER), true,
+        )
+
+        // Single frame & partial frame
+        let .Ok(.Send { frame: f1 }) = try w.write_packet(7u8, std.bytes.of_str("payload")) else { assert false; return }
+        r.feed(f1.view_range(0u64, 3u64))
+        assert (try r.pop()) == .Ok(et_core.backed_reader.ReadItem.NeedMore)
+        r.feed(f1.view_range(3u64, f1.len()))
+        let .Ok(.Packet { packet: p1 }) = try r.pop() else { assert false; return }
+        assert p1.header() == 7u8
+        assert std.slice.eq<u8>(p1.payload(), std.bytes.of_str("payload"))
+
+        // Multiple packets in one feed
+        let combined: Vec<u8> = Vec.new<u8>()
+        let v: u8 = 0u8
+        while v < 5u8 {
+            let .Ok(.Send { frame: fv }) = try w.write_packet(v, [v]) else { assert false; return }
+            combined.push_bytes(fv)
+            v += 1u8
+        }
+        r.feed(combined)
+        let k: u8 = 0u8
+        while k < 5u8 {
+            let .Ok(.Packet { packet: pk }) = try r.pop() else { assert false; return }
+            assert pk.header() == k
+            assert std.slice.eq<u8>(pk.payload(), [k])
+            k += 1u8
+        }
+        assert (try r.pop()) == .Ok(et_core.backed_reader.ReadItem.NeedMore)
+
+        // Invalidate discards partial transport bytes
+        let .Ok(.Send { frame: fclean }) = try w.write_packet(4u8, std.bytes.of_str("clean")) else { assert false; return }
+        r.feed(fclean.view_range(0u64, 3u64))
+        r.invalidate()
+        assert (try r.revive(Vec.new<Vec<u8>>())).is_ok()
+        r.feed(fclean)
+        let .Ok(.Packet { packet: pclean }) = try r.pop() else { assert false; return }
+        assert pclean.header() == 4u8
+
+        // Unencrypted live packet rejected
+        let r_unenc: et_core.backed_reader.BackedReader = et_core.backed_reader.BackedReader.new(
+            et_core.crypto.CryptoHandler.new(key, et_core.crypto.DIR_CLIENT_TO_SERVER), true,
+        )
+        let plain_pkt: et_core.packet.Packet = et_core.packet.Packet.raw(false, 0u8, std.bytes.of_str("plaintext"))
+        r_unenc.feed(et_core.framing.frame_be_u32(plain_pkt.serialize()))
+        assert (try r_unenc.pop()) == .Err(et_core.backed_reader.ReadError.Unencrypted)
+
+        // Tiny frame (< 2 bytes) rejected as FrameError.TooSmall
+        let r_tiny: et_core.backed_reader.BackedReader = et_core.backed_reader.BackedReader.new(
+            et_core.crypto.CryptoHandler.new([3u8; 32], et_core.crypto.DIR_CLIENT_TO_SERVER), true,
+        )
+        r_tiny.feed([0u8, 0u8, 0u8, 1u8, 0u8])
+        assert (try r_tiny.pop()) == .Err(et_core.backed_reader.ReadError.Frame { err: .TooSmall })
+        assert r_tiny.sequence() == 0i64
+
+        // Forged catchup rejected atomically without poisoning sequence or connected state
+        let good_k: [u8; 32] = [6u8; 32]
+        let bad_k: [u8; 32] = [7u8; 32]
+        let bad_w: et_core.backed_writer.BackedWriter = et_core.backed_writer.BackedWriter.new(
+            et_core.crypto.CryptoHandler.new(bad_k, et_core.crypto.DIR_CLIENT_TO_SERVER), false,
+        )
+        assert (try bad_w.write_packet(1u8, std.bytes.of_str("forged"))).is_ok()
+        let .Ok(bad_catchup) = try bad_w.recover(0i64) else { assert false; return }
+        let r_forge: et_core.backed_reader.BackedReader = et_core.backed_reader.BackedReader.new(
+            et_core.crypto.CryptoHandler.new(good_k, et_core.crypto.DIR_CLIENT_TO_SERVER), false,
+        )
+        match try r_forge.revive(bad_catchup) {
+            .Err(e) => assert e == et_core.backed_reader.ReadError.Crypto { err: .BadMac },
+            .Ok(_) => assert false,
+        }
+        assert r_forge.sequence() == 0i64
+        assert !r_forge.connected()
+
+        let good_w: et_core.backed_writer.BackedWriter = et_core.backed_writer.BackedWriter.new(
+            et_core.crypto.CryptoHandler.new(good_k, et_core.crypto.DIR_CLIENT_TO_SERVER), false,
+        )
+        assert (try good_w.write_packet(2u8, std.bytes.of_str("valid"))).is_ok()
+        let .Ok(good_catchup) = try good_w.recover(0i64) else { assert false; return }
+        assert (try r_forge.revive(good_catchup)).is_ok()
+        let .Ok(.Packet { packet: pv }) = try r_forge.pop() else { assert false; return }
+        assert std.slice.eq<u8>(pv.payload(), std.bytes.of_str("valid"))
+        assert r_forge.sequence() == 1i64
+
+        // Authenticated replay survives another disconnect
+        let w8: et_core.backed_writer.BackedWriter = et_core.backed_writer.BackedWriter.new(
+            et_core.crypto.CryptoHandler.new([8u8; 32], et_core.crypto.DIR_CLIENT_TO_SERVER), false,
+        )
+        assert (try w8.write_packet(1u8, std.bytes.of_str("first"))).is_ok()
+        assert (try w8.write_packet(2u8, std.bytes.of_str("second"))).is_ok()
+        let .Ok(cu8) = try w8.recover(0i64) else { assert false; return }
+        let r8: et_core.backed_reader.BackedReader = et_core.backed_reader.BackedReader.new(
+            et_core.crypto.CryptoHandler.new([8u8; 32], et_core.crypto.DIR_CLIENT_TO_SERVER), false,
+        )
+        assert (try r8.revive(cu8)).is_ok()
+        let .Ok(.Packet { packet: p_first }) = try r8.pop() else { assert false; return }
+        assert std.slice.eq<u8>(p_first.payload(), std.bytes.of_str("first"))
+        r8.invalidate()
+        assert (try r8.pop()) == .Ok(et_core.backed_reader.ReadItem.NeedMore)
+        assert (try r8.revive(Vec.new<Vec<u8>>())).is_ok()
+        let .Ok(.Packet { packet: p_second }) = try r8.pop() else { assert false; return }
+        assert std.slice.eq<u8>(p_second.payload(), std.bytes.of_str("second"))
+        assert r8.sequence() == 2i64
+
+        // Tampered live frame keeps nonce for genuine retransmission
+        let wt: et_core.backed_writer.BackedWriter = et_core.backed_writer.BackedWriter.new(
+            et_core.crypto.CryptoHandler.new([9u8; 32], et_core.crypto.DIR_CLIENT_TO_SERVER), true,
+        )
+        let .Ok(.Send { frame: real_f }) = try wt.write_packet(1u8, std.bytes.of_str("real")) else { assert false; return }
+        let bad_f: Vec<u8> = real_f.clone()
+        bad_f[6] = bad_f[6] ^ 0xffu8
+        let rt: et_core.backed_reader.BackedReader = et_core.backed_reader.BackedReader.new(
+            et_core.crypto.CryptoHandler.new([9u8; 32], et_core.crypto.DIR_CLIENT_TO_SERVER), true,
+        )
+        rt.feed(bad_f)
+        assert (try rt.pop()) == .Err(et_core.backed_reader.ReadError.Crypto { err: .BadMac })
+        assert rt.sequence() == 0i64
+        rt.feed(real_f)
+        let .Ok(.Packet { packet: p_real }) = try rt.pop() else { assert false; return }
+        assert std.slice.eq<u8>(p_real.payload(), std.bytes.of_str("real"))
+        assert rt.sequence() == 1i64
+
+        // Adaptive socket reads grow for bulk, align on frames, and shrink/release when idle
+        let wb: et_core.backed_writer.BackedWriter = et_core.backed_writer.BackedWriter.new(
+            et_core.crypto.CryptoHandler.new(key, et_core.crypto.DIR_CLIENT_TO_SERVER), true,
+        )
+        let rb: et_core.backed_reader.BackedReader = et_core.backed_reader.BackedReader.new(
+            et_core.crypto.CryptoHandler.new(key, et_core.crypto.DIR_CLIENT_TO_SERVER), true,
+        )
+        let bulk: Vec<u8> = Vec.new<u8>()
+        let blk_payload: Vec<u8> = Vec.filled<u8>(60u64 * 1024u64, 7u8)
+        while bulk.len() < 2u64 * 1024u64 * 1024u64 {
+            let .Ok(.Send { frame: bf }) = try wb.write_packet(1u8, blk_payload) else { assert false; return }
+            bulk.push_bytes(bf)
+        }
+        let pos: u64 = 0u64
+        assert socket_read_step(mut rb, bulk, mut pos) == et_core.backed_reader.MIN_SOCKET_READ
+        drain_reader(mut rb)
+        assert socket_read_step(mut rb, bulk, mut pos) == 4u64 * et_core.backed_reader.MIN_SOCKET_READ
+        drain_reader(mut rb)
+        let step_i: u64 = 0u64
+        while step_i < 4u64 {
+            let sz: u64 = socket_read_step(mut rb, bulk, mut pos)
+            drain_reader(mut rb)
+            assert sz > et_core.backed_reader.MAX_SOCKET_READ / 2u64 && sz <= et_core.backed_reader.MAX_SOCKET_READ
+            assert rb.buffered_unread() == 0u64
+            step_i += 1u64
+        }
+        while pos < bulk.len() {
+            let _n: u64 = socket_read_step(mut rb, bulk, mut pos)
+            drain_reader(mut rb)
+        }
+        assert rb.partial_capacity() > 4u64 * et_core.backed_reader.MIN_SOCKET_READ
+
+        let idle_i: u64 = 0u64
+        while idle_i < 5u64 {
+            let .Ok(.Send { frame: kaf }) = try wb.write_packet(0u8, std.bytes.of_str("ka")) else { assert false; return }
+            let kpos: u64 = 0u64
+            let _n: u64 = socket_read_step(mut rb, kaf, mut kpos)
+            drain_reader(mut rb)
+            idle_i += 1u64
+        }
+        assert rb.prepare_socket_read().len == et_core.backed_reader.MIN_SOCKET_READ
+        assert rb.partial_capacity() <= 2u64 * et_core.backed_reader.MIN_SOCKET_READ
+
+        // data_sequence follows latest non-keepalive packet (live & catchup)
+        let ka_hdr: u8 = et_core.proto.TerminalPacketType.KeepAlive.to_u8()
+        let out_hdr: u8 = et_core.proto.TerminalPacketType.TerminalBuffer.to_u8()
+        let wd: et_core.backed_writer.BackedWriter = et_core.backed_writer.BackedWriter.new(
+            et_core.crypto.CryptoHandler.new([5u8; 32], et_core.crypto.DIR_CLIENT_TO_SERVER), true,
+        )
+        let rd: et_core.backed_reader.BackedReader = et_core.backed_reader.BackedReader.new(
+            et_core.crypto.CryptoHandler.new([5u8; 32], et_core.crypto.DIR_CLIENT_TO_SERVER), true,
+        )
+        let p_a: et_core.packet.Packet = deliver_pair(mut wd, mut rd, std.bytes.of_str("x"))
+        assert p_a.header() == ka_hdr
+        assert rd.sequence() == 1i64 && rd.data_sequence() == 0i64
+        let .Ok(.Send { frame: fo }) = try wd.write_packet(out_hdr, std.bytes.of_str("x")) else { assert false; return }
+        rd.feed(fo)
+        assert (try rd.pop()).is_ok()
+        let p_b: et_core.packet.Packet = deliver_pair(mut wd, mut rd, std.bytes.of_str("x"))
+        assert p_b.header() == ka_hdr
+        assert rd.sequence() == 3i64 && rd.data_sequence() == 2i64
+
+        // Catchup data_sequence
+        let wdc: et_core.backed_writer.BackedWriter = et_core.backed_writer.BackedWriter.new(
+            et_core.crypto.CryptoHandler.new([5u8; 32], et_core.crypto.DIR_CLIENT_TO_SERVER), false,
+        )
+        assert (try wdc.write_packet(ka_hdr, Vec.new<u8>())).is_ok()
+        let rdc: et_core.backed_reader.BackedReader = et_core.backed_reader.BackedReader.new(
+            et_core.crypto.CryptoHandler.new([5u8; 32], et_core.crypto.DIR_CLIENT_TO_SERVER), true,
+        )
+        let .Ok(c0) = try wdc.recover(0i64) else { assert false; return }
+        assert (try rdc.revive(c0)).is_ok()
+        assert rdc.sequence() == 1i64 && rdc.data_sequence() == 0i64
+        assert (try wdc.write_packet(out_hdr, std.bytes.of_str("output"))).is_ok()
+        let .Ok(c1) = try wdc.recover(1i64) else { assert false; return }
+        assert (try rdc.revive(c1)).is_ok()
+        assert rdc.sequence() == 2i64 && rdc.data_sequence() == 2i64
+    }
+}
+
+// ── BackedWriter tests (including EternalTerminal #946 overhead bounds) ──────
+
+priv fn make_writer(connected: bool) -> et_core.backed_writer.BackedWriter {
+    et_core.backed_writer.BackedWriter.new(
+        et_core.crypto.CryptoHandler.new([3u8; 32], et_core.crypto.DIR_CLIENT_TO_SERVER),
+        connected,
+    )
+}
+
+test "backed_writer: send, disconnect buffer, recover, caps, ack slack, revive, and #946 overhead" {
+    provide { et_sys.sodium.Sodium } {
+        // Connected write emits frame and advances sequence
+        let w1: et_core.backed_writer.BackedWriter = make_writer(true)
+        let .Ok(.Send { frame: f1 }) = try w1.write_packet(0u8, std.bytes.of_str("hi")) else { assert false; return }
+        assert f1.len() >= 8u64 && f1.len() <= 28u64
+        assert w1.sequence() == 1i64
+
+        // Disconnected write buffers & overflow skips without advancing sequence
+        let w2: et_core.backed_writer.BackedWriter = make_writer(false)
+        assert (try w2.write_packet(0u8, std.bytes.of_str("x"))) == .Ok(.BufferedOnly)
+        assert w2.sequence() == 1i64
+        let w_over: et_core.backed_writer.BackedWriter = make_writer(false)
+        let huge: Vec<u8> = Vec.filled<u8>((et_core.backed_writer.DISCONNECT_BUFFER_BYTES + 1i64).to_u64(), 0u8)
+        assert (try w_over.write_packet(0u8, huge)) == .Ok(.Skipped)
+        assert w_over.sequence() == 0i64
+
+        // Recover oldest-first & AheadOfServer
+        let w3: et_core.backed_writer.BackedWriter = make_writer(true)
+        assert (try w3.write_packet(1u8, std.bytes.of_str("a"))).is_ok()
+        assert (try w3.write_packet(2u8, std.bytes.of_str("bb"))).is_ok()
+        assert (try w3.write_packet(3u8, std.bytes.of_str("ccc"))).is_ok()
+        let .Ok(rec2) = try w3.recover(1i64) else { assert false; return }
+        assert rec2.len() == 2u64
+        let .Ok(rec0) = try w3.recover(3i64) else { assert false; return }
+        assert rec0.len() == 0u64
+        assert (try w3.recover(4i64)) == .Err(et_core.backed_writer.RecoverError.AheadOfServer)
+
+        // Connected backup without acknowledgements keeps 64 MiB upstream cap
+        let w_cap: et_core.backed_writer.BackedWriter = make_writer(true)
+        let chunk4m: Vec<u8> = Vec.filled<u8>(4u64 * 1024u64 * 1024u64 - 128u64, 0u8)
+        let i: u64 = 0u64
+        while i < 17u64 {
+            assert (try w_cap.write_packet(0u8, chunk4m)).is_ok()
+            i += 1u64
+        }
+        assert (try w_cap.recover(0i64)) == .Err(et_core.backed_writer.RecoverError.TooFarBehind)
+        let .Ok(rec16) = try w_cap.recover(1i64) else { assert false; return }
+        assert rec16.len() == 16u64
+
+        // Unacknowledged packets kept beyond 8 MiB connected cap; acknowledged trimmed to 8 MiB
+        let w_unack: et_core.backed_writer.BackedWriter = make_writer(true)
+        let chunk1m: Vec<u8> = Vec.filled<u8>(1024u64 * 1024u64, 0u8)
+        assert (try w_unack.write_packet(0u8, chunk1m)).is_ok()
+        w_unack.acknowledge(1i64)
+        let j: u64 = 0u64
+        while j < 12u64 {
+            assert (try w_unack.write_packet(0u8, chunk1m)).is_ok()
+            j += 1u64
+        }
+        let .Ok(rec12) = try w_unack.recover(1i64) else { assert false; return }
+        assert rec12.len() == 12u64
+
+        let w_trim: et_core.backed_writer.BackedWriter = make_writer(true)
+        let chunk3m: Vec<u8> = Vec.filled<u8>(3u64 * 1024u64 * 1024u64, 0u8)
+        let t: u64 = 0u64
+        while t < 3u64 {
+            assert (try w_trim.write_packet(0u8, chunk3m)).is_ok()
+            t += 1u64
+        }
+        w_trim.acknowledge(2i64)
+        assert (try w_trim.write_packet(0u8, chunk3m)).is_ok()
+        let .Ok(rec_t) = try w_trim.recover(2i64) else { assert false; return }
+        assert rec_t.len() == 2u64
+        assert (try w_trim.recover(1i64)) == .Err(et_core.backed_writer.RecoverError.TooFarBehind)
+
+        // Connected backup trims acknowledged history to CONNECTED_BACKUP_PACKETS
+        let w_pc: et_core.backed_writer.BackedWriter = make_writer(true)
+        let p_cnt: u64 = 0u64
+        while p_cnt < et_core.backed_writer.CONNECTED_BACKUP_PACKETS + 10u64 {
+            assert (try w_pc.write_packet(0u8, Vec.new<u8>())).is_ok()
+            p_cnt += 1u64
+        }
+        let acked_pc: i64 = w_pc.sequence()
+        w_pc.acknowledge(acked_pc)
+        let p_cnt2: u64 = 0u64
+        while p_cnt2 < et_core.backed_writer.CONNECTED_BACKUP_PACKETS + 10u64 {
+            assert (try w_pc.write_packet(0u8, Vec.new<u8>())).is_ok()
+            p_cnt2 += 1u64
+        }
+        let .Ok(rec_pc) = try w_pc.recover(acked_pc) else { assert false; return }
+        assert rec_pc.len() == et_core.backed_writer.CONNECTED_BACKUP_PACKETS + 10u64
+        assert (try w_pc.recover(acked_pc - 1i64)) == .Err(et_core.backed_writer.RecoverError.TooFarBehind)
+
+        // Acknowledge slack retention, floor, byte slack, delivery_backlog, and implausible acks
+        let w_sl: et_core.backed_writer.BackedWriter = make_writer(true)
+        let total_sl: u64 = et_core.backed_writer.ACK_RETAIN_SLACK_PACKETS + 100u64
+        let si: u64 = 0u64
+        while si < total_sl {
+            assert (try w_sl.write_packet(0u8, [120u8])).is_ok()
+            si += 1u64
+        }
+        w_sl.acknowledge(w_sl.sequence())
+        let oldest_sl: i64 = (total_sl - et_core.backed_writer.ACK_RETAIN_SLACK_PACKETS).to_i64()
+        let .Ok(rec_sl) = try w_sl.recover(oldest_sl) else { assert false; return }
+        assert rec_sl.len() == et_core.backed_writer.ACK_RETAIN_SLACK_PACKETS
+        assert (try w_sl.recover(oldest_sl - 1i64)) == .Err(et_core.backed_writer.RecoverError.TooFarBehind)
+
+        let w_fl: et_core.backed_writer.BackedWriter = make_writer(true)
+        let chunk64k: Vec<u8> = Vec.filled<u8>(64u64 * 1024u64, 0u8)
+        let fi: u64 = 0u64
+        while fi < 100u64 {
+            assert (try w_fl.write_packet(0u8, chunk64k)).is_ok()
+            fi += 1u64
+        }
+        w_fl.acknowledge(w_fl.sequence() - 5i64)
+        let kept_fl: u64 = 5u64 + et_core.backed_writer.ACK_RETAIN_FLOOR_PACKETS
+        let oldest_fl: i64 = w_fl.sequence() - kept_fl.to_i64()
+        let .Ok(rec_fl) = try w_fl.recover(oldest_fl) else { assert false; return }
+        assert rec_fl.len() == kept_fl
+        assert (try w_fl.recover(oldest_fl - 1i64)) == .Err(et_core.backed_writer.RecoverError.TooFarBehind)
+
+        let w_bs: et_core.backed_writer.BackedWriter = make_writer(true)
+        let chunk4k: Vec<u8> = Vec.filled<u8>(4u64 * 1024u64, 0u8)
+        let bi: u64 = 0u64
+        while bi < et_core.backed_writer.ACK_RETAIN_SLACK_PACKETS {
+            assert (try w_bs.write_packet(0u8, chunk4k)).is_ok()
+            bi += 1u64
+        }
+        w_bs.acknowledge(w_bs.sequence())
+        let wire4k: u64 = 2u64 + 4u64 * 1024u64 + et_core.crypto.MAC_LEN
+        let kept_bs: u64 = et_core.backed_writer.ACK_RETAIN_SLACK_BYTES / wire4k
+        assert kept_bs > et_core.backed_writer.ACK_RETAIN_FLOOR_PACKETS
+        let oldest_bs: i64 = w_bs.sequence() - kept_bs.to_i64()
+        let .Ok(rec_bs) = try w_bs.recover(oldest_bs) else { assert false; return }
+        assert rec_bs.len() == kept_bs
+        assert (try w_bs.recover(oldest_bs - 1i64)) == .Err(et_core.backed_writer.RecoverError.TooFarBehind)
+
+        // delivery_backlog
+        let w_dl: et_core.backed_writer.BackedWriter = make_writer(true)
+        let p1000: Vec<u8> = Vec.filled<u8>(1000u64, 0u8)
+        let wlen1000: i64 = (2u64 + 1000u64 + et_core.crypto.MAC_LEN).to_i64()
+        let di: u64 = 0u64
+        while di < 10u64 {
+            assert (try w_dl.write_packet(0u8, p1000)).is_ok()
+            di += 1u64
+        }
+        assert w_dl.delivery_backlog().is_none()
+        w_dl.acknowledge(4i64)
+        assert w_dl.delivery_backlog() == .Some(et_core.backed_writer.DeliveryBacklog {
+            acknowledged: 4i64,
+            unacknowledged_bytes: 6i64 * wlen1000,
+        })
+        assert (try w_dl.write_packet(0u8, p1000)).is_ok()
+        assert w_dl.delivery_backlog() == .Some(et_core.backed_writer.DeliveryBacklog {
+            acknowledged: 4i64,
+            unacknowledged_bytes: 7i64 * wlen1000,
+        })
+        w_dl.acknowledge(w_dl.sequence())
+        assert w_dl.delivery_backlog() == .Some(et_core.backed_writer.DeliveryBacklog {
+            acknowledged: 11i64,
+            unacknowledged_bytes: 0i64,
+        })
+
+        // Implausible and disconnected acks ignored
+        let w_ig: et_core.backed_writer.BackedWriter = make_writer(true)
+        let igi: u64 = 0u64
+        while igi < et_core.backed_writer.ACK_RETAIN_SLACK_PACKETS + 50u64 {
+            assert (try w_ig.write_packet(0u8, [120u8])).is_ok()
+            igi += 1u64
+        }
+        let .Ok(full_ig) = try w_ig.recover(0i64) else { assert false; return }
+        w_ig.acknowledge(w_ig.sequence() + 1i64)
+        w_ig.acknowledge(-1i64)
+        w_ig.invalidate()
+        w_ig.acknowledge(w_ig.sequence())
+        w_ig.revive()
+        let .Ok(after_ig) = try w_ig.recover(0i64) else { assert false; return }
+        assert after_ig.len() == full_ig.len()
+
+        // Revive trims oldest history above MAX_BACKUP_BYTES
+        let w_rv: et_core.backed_writer.BackedWriter = make_writer(true)
+        let rvi: u64 = 0u64
+        while rvi < 6u64 {
+            assert (try w_rv.write_packet(0u8, chunk1m)).is_ok()
+            rvi += 1u64
+        }
+        w_rv.invalidate()
+        let chunk20m: Vec<u8> = Vec.filled<u8>(20u64 * 1024u64 * 1024u64, 0u8)
+        let rvj: u64 = 0u64
+        while rvj < 3u64 {
+            assert (try w_rv.write_packet(0u8, chunk20m)) == .Ok(.BufferedOnly)
+            rvj += 1u64
+        }
+        let seq_rv: i64 = w_rv.sequence()
+        w_rv.revive()
+        assert (try w_rv.recover(0i64)).is_err()
+        let .Ok(rec_rv) = try w_rv.recover(seq_rv - 3i64) else { assert false; return }
+        assert rec_rv.len() == 3u64
+        let .Ok(.Send { frame: _ }) = try w_rv.write_packet(0u8, [121u8]) else { assert false; return }
+
+        // EternalTerminal #946: per-packet overhead (PACKET_OVERHEAD_BYTES = 64) accounted in backup_size
+        let w_946: et_core.backed_writer.BackedWriter = make_writer(true)
+        let n_small: u64 = 1000u64
+        let s946: u64 = 0u64
+        while s946 < n_small {
+            assert (try w_946.write_packet(0u8, Vec.new<u8>())).is_ok()
+            s946 += 1u64
+        }
+        let expected_mem: i64 = n_small.to_i64() * et_core.backed_writer.packet_memory_bytes(18i64)
+        assert w_946.backup_size() == expected_mem
+        assert w_946.backup_size() == 1000i64 * (18i64 + et_core.backed_writer.PACKET_OVERHEAD_BYTES)
+    }
+}

@@ -1,0 +1,404 @@
+/// Bounded, nonblocking Unix control-mode client bridge (`et-htm/src/client.rs` parity
+/// + upstream EternalTerminal #947 `POLLNVAL` guard).
+namespace et_htm.client
+
+pub const DRAIN_TIMEOUT_MS: i64 = 250i64
+
+@derive(std.Eq, std.Show)
+pub enum ClientError {
+    Io { pub errno_code: i32 },
+    Framing { pub message: str },
+    QueueFull,
+}
+
+pub fn ClientError.message(e: ClientError) -> str {
+    match e {
+        .Io { errno_code } => "client I/O error (errno $errno_code)",
+        .Framing { message } => message.clone(),
+        .QueueFull => "command queue full",
+    }
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct InputFdResolution {
+    pub effective_input_fd: i32,
+    pub poll_input: bool,
+    pub redirected_to_output: bool,
+}
+
+/// Upstream EternalTerminal #947 (`51b43987`) `POLLNVAL` guard.
+///
+/// On macOS, `poll(POLLIN, 0)` on `STDIN_FILENO` when stdin is `/dev/tty` can
+/// return `POLLNVAL` immediately, spinning the relay loop at 100% CPU. Probe
+/// `input_fd` before entering the loop:
+/// - If `input_fd` does not report `POLLNVAL`, poll/read `input_fd` normally.
+/// - If `input_fd` reports `POLLNVAL` and both `input_fd` and `output_fd` are
+///   ttys and `output_fd` is readable (not `O_WRONLY`) and pollable, switch
+///   input reads and polling to `output_fd`.
+/// - Otherwise omit `input_fd` from `poll()` (`poll_input = false`) so the loop
+///   never spins on `POLLNVAL`.
+pub fn resolve_input_fd(input_fd: i32, output_fd: i32) -> InputFdResolution needs { et_htm.sys.HtmSys } {
+    if input_fd < 0i32 {
+        return InputFdResolution {
+            effective_input_fd: -1i32,
+            poll_input: false,
+            redirected_to_output: false,
+        }
+    }
+    if !et_htm.sys.poll_nval_probe(input_fd) {
+        return InputFdResolution {
+            effective_input_fd: input_fd,
+            poll_input: true,
+            redirected_to_output: false,
+        }
+    }
+    if output_fd >= 0i32
+        && et_htm.sys.isatty(input_fd)
+        && et_htm.sys.isatty(output_fd)
+        && et_htm.sys.fd_is_readable(output_fd)
+        && !et_htm.sys.poll_nval_probe(output_fd)
+    {
+        return InputFdResolution {
+            effective_input_fd: output_fd,
+            poll_input: true,
+            redirected_to_output: true,
+        }
+    }
+    InputFdResolution {
+        effective_input_fd: -1i32,
+        poll_input: false,
+        redirected_to_output: false,
+    }
+}
+
+priv struct ByteQueue {
+    priv buf: Vec<u8>,
+    priv head: u64,
+}
+
+priv fn ByteQueue.new() -> ByteQueue {
+    ByteQueue { buf: Vec.new<u8>(), head: 0u64 }
+}
+
+priv fn ByteQueue.len(this: ByteQueue) -> u64 {
+    this.buf.len() - this.head
+}
+
+priv fn ByteQueue.is_empty(this: ByteQueue) -> bool {
+    this.head >= this.buf.len()
+}
+
+priv fn ByteQueue.push_slice(mut this: ByteQueue, bytes: [u8]) {
+    if this.head > 0u64 && this.head == this.buf.len() {
+        this.buf.clear()
+        this.head = 0u64
+    }
+    this.buf.push_bytes(bytes)
+}
+
+priv fn ByteQueue.push_byte(mut this: ByteQueue, b: u8) {
+    if this.head > 0u64 && this.head == this.buf.len() {
+        this.buf.clear()
+        this.head = 0u64
+    }
+    this.buf.push(b)
+}
+
+priv fn ByteQueue.consume(mut this: ByteQueue, count: u64) {
+    this.head += count
+    if this.head >= this.buf.len() {
+        this.buf.clear()
+        this.head = 0u64
+    } else if this.head >= 8192u64 && this.head * 2u64 >= this.buf.len() {
+        let rem_len: u64 = this.buf.len() - this.head
+        let next: Vec<u8> = Vec.with_capacity<u8>(rem_len)
+        for i: u64 in this.head..this.buf.len() {
+            next.push(this.buf[i])
+        }
+        this.buf = move next
+        this.head = 0u64
+    }
+}
+
+priv fn drain_queue(fd: i32, mut queue: ByteQueue) -> bool needs { et_htm.sys.HtmSys } fails { ClientError } {
+    while !queue.is_empty() {
+        let status: et_htm.sys.WriteStatus = try {
+            et_htm.sys.write_nonblock(fd, queue.buf[queue.head..queue.buf.len()])?
+        } catch {
+            et_htm.sys.SysError { errno_code } => fail ClientError.Io { errno_code },
+        }
+        match status {
+            .Wrote { len } => {
+                if len == 0u64 {
+                    return false
+                }
+                queue.consume(len)
+            },
+            .WouldBlock => return true,
+            .BrokenPipe => return false,
+        }
+    }
+    true
+}
+
+priv fn is_detach_line(line: str) -> bool {
+    let n: u64 = line.len()
+    let has_non_ws: bool = for i: u64 in 0u64..n {
+        let b: u8 = line.byte(i)
+        if b != 32u8 && b != 9u8 && b != 10u8 && b != 13u8 && b != 12u8 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_non_ws {
+        return true
+    }
+    let commands: Vec<Vec<str>> = et_htm.framing.parse(line)
+    for i: u64 in 0u64..commands.len() {
+        if commands[i].len() == 0u64 {
+            return true
+        }
+        let cmd: str = commands[i][0u64].clone()
+        if cmd == "detach-client" || cmd == "detach" || cmd == "exit" {
+            return true
+        }
+    }
+    false
+}
+
+/// Bridge `stream_fd` (HTM daemon IPC) with `input_fd` and `output_fd` (terminal stdio).
+pub fn run(
+    stream_fd: i32,
+    input_fd: i32,
+    output_fd: i32,
+) needs { et_htm.sys.HtmSys } fails { ClientError } {
+    let resolved: InputFdResolution = resolve_input_fd(input_fd, output_fd)
+    let eff_in: i32 = resolved.effective_input_fd
+
+    let saved_out_fl: Option<i32> = et_htm.sys.get_fl(output_fd)
+    let saved_in_fl: Option<i32> = if eff_in >= 0i32 && !resolved.redirected_to_output {
+        et_htm.sys.get_fl(eff_in)
+    } else {
+        .None
+    }
+
+    let _: bool = try {
+        et_htm.sys.set_nonblock(output_fd, true)?
+    } catch {
+        et_htm.sys.SysError { errno_code } => fail ClientError.Io { errno_code },
+    }
+    if eff_in >= 0i32 && !resolved.redirected_to_output {
+        let ok_in: Option<i32> = try {
+            let _: bool = et_htm.sys.set_nonblock(eff_in, true)?
+            .None
+        } catch {
+            et_htm.sys.SysError { errno_code } => .Some(errno_code),
+        }
+        if ok_in is .Some(code) {
+            if saved_out_fl is .Some(fl) {
+                et_htm.sys.set_fl(output_fd, fl)
+            }
+            fail ClientError.Io { errno_code: code }
+        }
+    }
+
+    let relay_err: Option<ClientError> = try {
+        relay(stream_fd, eff_in, output_fd, resolved.poll_input)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+
+    if relay_err is .Some(_) {
+        let _: bool = try {
+            let _: et_htm.sys.WriteStatus = et_htm.sys.write_nonblock(
+                output_fd,
+                std.bytes.of_str(et_htm.codes.LEAVE_HTM_MODE),
+            )?
+            true
+        } catch {
+            et_htm.sys.SysError { .. } => false,
+        }
+    }
+
+    // Do not leave control commands for `htm; exec $SHELL` to consume.
+    if eff_in >= 0i32 {
+        et_htm.sys.tcflush_input(eff_in)
+    }
+    if saved_in_fl is .Some(fl) {
+        et_htm.sys.set_fl(eff_in, fl)
+    }
+    if saved_out_fl is .Some(fl) {
+        et_htm.sys.set_fl(output_fd, fl)
+    }
+
+    if relay_err is .Some(err) {
+        fail err
+    }
+}
+
+priv fn relay(
+    stream_fd: i32,
+    input_fd: i32,
+    output_fd: i32,
+    initial_poll_input: bool,
+) needs { et_htm.sys.HtmSys } fails { ClientError } {
+    let _: bool = try {
+        et_htm.sys.set_nonblock(stream_fd, true)?
+    } catch {
+        et_htm.sys.SysError { errno_code } => fail ClientError.Io { errno_code },
+    }
+
+    let to_daemon: ByteQueue = ByteQueue.new()
+    let to_terminal: ByteQueue = ByteQueue.new()
+    to_terminal.push_slice(std.bytes.of_str(et_htm.codes.ENTER_HTM_MODE))
+
+    let lines: et_htm.framing.Lines = et_htm.framing.Lines.new()
+    let stopping_ms: Option<i64> = .None
+    let poll_input: bool = initial_poll_input
+    let input_closed: bool = !initial_poll_input
+    let daemon_closed: bool = false
+    let did_shutdown_write: bool = false
+    let output_poll_ok: bool = !et_htm.sys.poll_nval_probe(output_fd)
+
+    let buffer: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    let fds: Vec<i32> = [stream_fd, input_fd, output_fd]
+    let evs: Vec<i16> = [0i16, 0i16, 0i16]
+    let revs: Vec<i16> = [0i16, 0i16, 0i16]
+
+    while true {
+        if daemon_closed && stopping_ms is .None {
+            stopping_ms = .Some(et_htm.sys.monotonic_ms())
+        }
+        if stopping_ms is .Some(start_ms) {
+            let elapsed: i64 = et_htm.sys.monotonic_ms() - start_ms
+            if (to_terminal.is_empty() && to_daemon.is_empty()) || elapsed >= DRAIN_TIMEOUT_MS {
+                let _: bool = try {
+                    let _: et_htm.sys.WriteStatus = et_htm.sys.write_nonblock(
+                        output_fd,
+                        std.bytes.of_str(et_htm.codes.LEAVE_HTM_MODE),
+                    )?
+                    true
+                } catch {
+                    et_htm.sys.SysError { .. } => false,
+                }
+                return ()
+            }
+        }
+
+        evs[0u64] = if daemon_closed {
+            if to_daemon.is_empty() { 0i16 } else { et_htm.sys.POLL_OUT }
+        } else if to_daemon.is_empty() {
+            et_htm.sys.POLL_IN
+        } else {
+            et_htm.sys.POLL_IN | et_htm.sys.POLL_OUT
+        }
+
+        let want_in: bool = poll_input
+            && !input_closed
+            && stopping_ms is .None
+            && (to_daemon.len() + 4096u64 < et_htm.framing.MAX_QUEUE)
+        fds[1u64] = if want_in { input_fd } else { -1i32 }
+        evs[1u64] = if want_in { et_htm.sys.POLL_IN } else { 0i16 }
+
+        let want_out: bool = output_poll_ok && !to_terminal.is_empty()
+        fds[2u64] = if want_out { output_fd } else { -1i32 }
+        evs[2u64] = if want_out { et_htm.sys.POLL_OUT } else { 0i16 }
+
+        let _: i32 = try {
+            et_htm.sys.poll_many(fds, evs, mut revs, 10i32)?
+        } catch {
+            et_htm.sys.SysError { errno_code } => fail ClientError.Io { errno_code },
+        }
+
+        // #947 runtime safety net: never spin on POLLNVAL for input or output.
+        if (revs[1u64] & et_htm.sys.POLL_NVAL) != 0i16 {
+            poll_input = false
+            input_closed = true
+        }
+        if (revs[2u64] & et_htm.sys.POLL_NVAL) != 0i16 {
+            output_poll_ok = false
+        }
+
+        if (revs[1u64] & (et_htm.sys.POLL_IN | et_htm.sys.POLL_HUP)) != 0i16 && !input_closed {
+            let rd: et_htm.sys.ReadStatus = try {
+                et_htm.sys.read_nonblock(input_fd, mut buffer)?
+            } catch {
+                et_htm.sys.SysError { errno_code } => fail ClientError.Io { errno_code },
+            }
+            match rd {
+                .Eof => {
+                    input_closed = true
+                },
+                .WouldBlock => {},
+                .Data { len } => {
+                    let parsed_lines: Vec<str> = try {
+                        lines.feed(buffer[0u64..len])?
+                    } catch {
+                        e => fail ClientError.Framing { message: e.message() },
+                    }
+                    for li: u64 in 0u64..parsed_lines.len() {
+                        let line: str = parsed_lines[li].clone()
+                        let detach: bool = is_detach_line(line)
+                        if to_daemon.len() + line.len() + 1u64 > et_htm.framing.MAX_QUEUE {
+                            fail ClientError.QueueFull
+                        }
+                        to_daemon.push_slice(std.bytes.of_str(line))
+                        to_daemon.push_byte(10u8)
+                        if detach {
+                            stopping_ms = .Some(et_htm.sys.monotonic_ms())
+                            input_closed = true
+                            break
+                        }
+                    }
+                },
+            }
+        }
+
+        if !to_daemon.is_empty() {
+            let ok: bool = drain_queue(stream_fd, mut to_daemon)?
+            if !ok {
+                daemon_closed = true
+            }
+        }
+        if input_closed && to_daemon.is_empty() && stopping_ms is .None && !did_shutdown_write {
+            et_htm.sys.shutdown_write(stream_fd)
+            did_shutdown_write = true
+        }
+
+        if (revs[0u64] & (et_htm.sys.POLL_IN | et_htm.sys.POLL_HUP | et_htm.sys.POLL_ERR)) != 0i16
+            && !daemon_closed
+        {
+            let rd: et_htm.sys.ReadStatus = try {
+                et_htm.sys.read_nonblock(stream_fd, mut buffer)?
+            } catch {
+                et_htm.sys.SysError { errno_code } => fail ClientError.Io { errno_code },
+            }
+            match rd {
+                .Eof => {
+                    daemon_closed = true
+                },
+                .WouldBlock => {},
+                .Data { len } => {
+                    if to_terminal.len() + len <= et_htm.framing.MAX_QUEUE {
+                        to_terminal.push_slice(buffer[0u64..len])
+                    } else {
+                        stopping_ms = .Some(et_htm.sys.monotonic_ms())
+                        daemon_closed = true
+                    }
+                },
+            }
+        }
+
+        if (revs[2u64] & et_htm.sys.POLL_OUT) != 0i16 || (!output_poll_ok && !to_terminal.is_empty()) {
+            let ok: bool = drain_queue(output_fd, mut to_terminal)?
+            if !ok {
+                return ()
+            }
+        }
+        if (revs[2u64] & (et_htm.sys.POLL_HUP | et_htm.sys.POLL_ERR)) != 0i16 {
+            return ()
+        }
+    }
+}

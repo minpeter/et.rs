@@ -1,0 +1,2308 @@
+/// Comprehensive automated test suite for `et_server`:
+/// - `registry`: validation, #890 kernel SO_PEERCRED uid/gid enforcement, #942 constant-time
+///   dead-peer uid/key verification & superseded registration cleanup, recent removal tracking
+/// - `router`: Unix router bind/mode/.cap sidecar/stale-socket/inode-guarded retire, peer
+///   credential enforcement, TerminalUserInfo registration round-trip, #942 superseded & idle watch
+/// - `session`: SessionTable claim/activate/teardown, #942 superseded active session replacement
+///   + shutdown, disconnect timeout teardown, #944 binary-safe pipe_mode vs PTY interrupt flush
+/// - `x11_authority`: synthetic MIT-MAGIC-COOKIE-1 0600 Xauthority file generation, display bind,
+///   cleanup, and X11 setup cookie rewriting
+/// - `runtime`: live loopback ET v6 server bind (port 0 + ephemeral temp dir) + client handshake
+///   + bidirectional terminal I/O + reconnect recovery + wrong-key rejection + #946 handler reaping
+///   + #944 no_pty jumphost handling + clean shutdown
+namespace et_server.tests
+
+// ── Shared Test Helpers ──────────────────────────────────────────────────────
+
+priv const TEST_ID_1: str = "AbCdEfGh12345678"
+priv const TEST_ID_2: str = "AgEnTsOcK1234567"
+priv const TEST_ID_3: str = "JmPhOsT123456789"
+priv const TEST_PASSKEY_1: str = "0123456789abcdef0123456789abcdef"
+priv const TEST_PASSKEY_2: str = "fedcba9876543210fedcba9876543210"
+
+priv fn make_temp_dir(tag: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path: str = "/tmp/et_srv_test_${tag}_${std.perf.now_ns()}"
+    std.sys.Fs.create_dir_mode(path, 0o700u32)?
+    path
+}
+
+priv fn cleanup_path_quiet(path: str) needs { std.sys.Fs } {
+    let _r: Result<(), std.sys.IoError> = try std.sys.Fs.remove(path)
+}
+
+priv fn unix_pair_raw() -> (i32, i32) needs { std.sys.Unix } fails { std.sys.IoError } {
+    let (a, b): (std.os.Fd, std.os.Fd) = std.sys.Unix.pair()?
+    (std.os.into_raw(move a), std.os.into_raw(move b))
+}
+
+priv fn tcp_loopback_pair() -> (i32, i32) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener: std.os.Fd = et_net.bind_tcp_host(.Some("127.0.0.1"), 0u16, 16i32)?
+    let port_res: Result<u16, std.sys.IoError> = try std.sys.Net.local_port(listener)
+    let port: u16 = match port_res {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            fail e
+        }
+    }
+    let addr: std.sys.SocketAddr = match try std.sys.SocketAddr.parse_ip("127.0.0.1", port) {
+        .Ok(a) => a,
+        .Err(_) => {
+            std.sys.Net.close_quiet(move listener)
+            fail std.sys.IoError { kind: .Invalid, path: "127.0.0.1" }
+        }
+    }
+    let client_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(addr, .None)
+    let client: std.os.Fd = match move client_res {
+        .Ok(f) => move f,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            fail e
+        }
+    }
+    let server_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept(listener)
+    std.sys.Net.close_quiet(move listener)
+    let server: std.os.Fd = match move server_res {
+        .Ok(f) => move f,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move client)
+            fail e
+        }
+    }
+    (std.os.into_raw(move client), std.os.into_raw(move server))
+}
+
+priv fn make_user_info(
+    id: str,
+    passkey: str,
+    startup_ack: bool,
+    upstream_stream: bool,
+) -> et_core.proto.TerminalUserInfo {
+    et_core.proto.TerminalUserInfo {
+        id: .Some(id.clone()),
+        passkey: .Some(passkey.clone()),
+        uid: .Some(0i64),
+        gid: .Some(0i64),
+        fd: if startup_ack { .Some(-6i64) } else { .None },
+        upstream_router_stream: if upstream_stream { .Some(true) } else { .None },
+        ptyactive: .None,
+        hadreversetunnels: .None,
+        disconnect_timeout_seconds: .None,
+        supports_socket_connect: .None,
+    }
+}
+
+priv fn current_uid_or_default() -> u32 {
+    match std.os.current_euid() {
+        .Some(u) => u,
+        .None => 1000u32,
+    }
+}
+
+priv fn read_router_msg_deadline(
+    fd: i32,
+    mut dec: et_net.local_ipc.RouterStreamDecoder,
+    deadline_ns: u64,
+) -> et_core.packet.Packet needs { std.os.Libc, et_sys.posix.EtSys } fails { et_net.local_ipc.LocalPacketError } {
+    while true {
+        if dec.read_from_socket(fd)? is .Some(pkt) {
+            return move pkt
+        }
+        if std.perf.now_ns() >= deadline_ns {
+            fail et_net.local_ipc.LocalPacketError.TimedOut
+        }
+        let pr: Result<et_net.PollWaitResult, std.os.Errno> =
+            try et_net.poll_fd_until(fd, std.os.POLLIN, deadline_ns)
+        match pr {
+            .Ok(.Ready { revents: _ }) => {}
+            .Ok(.TimedOut) => fail et_net.local_ipc.LocalPacketError.TimedOut,
+            .Err(e) => fail et_net.local_ipc.LocalPacketError.Os { err: e },
+        }
+    }
+    fail et_net.local_ipc.LocalPacketError.Eof
+}
+
+priv fn read_next_terminal_buffer(
+    mut conn: et_net.connection.Connection,
+    deadline_ns: u64,
+) -> Vec<u8> needs { std.os.Libc, et_sys.sodium.Sodium } fails { et_net.connection.ConnError } {
+    while true {
+        let pkt: et_core.packet.Packet = conn.read_packet_until(deadline_ns)?
+        if pkt.header() == et_core.proto.TerminalPacketType.KeepAlive.to_u8()
+            || pkt.header() == et_core.proto.EtPacketType.Heartbeat.to_u8()
+        {
+            continue
+        }
+        if pkt.header() == et_core.proto.TerminalPacketType.TerminalBuffer.to_u8() {
+            let decoded: Result<et_core.proto.TerminalBuffer, et_core.wire.WireError> =
+                try et_core.proto.TerminalBuffer.decode(pkt.payload())
+            match move decoded {
+                .Ok(tb) => {
+                    return match move tb.buffer {
+                        .Some(b) => move b,
+                        .None => Vec.new<u8>(),
+                    }
+                }
+                .Err(e) => fail et_net.connection.ConnError.Wire { err: e },
+            }
+        }
+    }
+    Vec.new<u8>()
+}
+
+priv fn build_x11_setup_packet(little: bool, cookie: [u8; 16], tail: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled<u8>(48u64, 0u8)
+    out[0] = if little { 108u8 } else { 66u8 }
+    if little {
+        out[2] = 11u8
+        out[6] = 18u8
+        out[8] = 16u8
+    } else {
+        out[3] = 11u8
+        out[7] = 18u8
+        out[9] = 16u8
+    }
+    let proto: [u8] = et_net.x11.X11_AUTH_PROTOCOL
+    let i: u64 = 0u64
+    while i < proto.len {
+        out[12u64 + i] = proto[i]
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < 16u64 {
+        out[32u64 + j] = cookie[j]
+        j += 1u64
+    }
+    out.push_bytes(tail)
+    out
+}
+
+// ── 1. Registry Tests (#890, #942) ───────────────────────────────────────────
+
+test "registry: validation, kernel peer creds override (#890), and removal grace" {
+    provide { std.sys.Host, std.os.Libc, et_sys.posix.EtSys } {
+        assert et_server.registry.valid_client_id(TEST_ID_1)
+        assert !et_server.registry.valid_client_id("too_short")
+        assert !et_server.registry.valid_client_id("AbCdEfGh1234567!")
+
+        // Kernel SO_PEERCRED uid/gid must override peer-claimed uid=0/gid=0 (#890)
+        let info: et_core.proto.TerminalUserInfo =
+            make_user_info(TEST_ID_1, TEST_PASSKEY_1, true, true)
+        let peer: et_net.local_ipc.PeerCreds = et_net.local_ipc.PeerCreds {
+            uid: 1001u32,
+            gid: 1002u32,
+            pid: .Some(4242i32),
+        }
+        let .Ok(reg) = try et_server.registry.validate_registration(info, peer, 1u64) else {
+            assert false
+            return
+        }
+        assert reg.uid == 1001u32
+        assert reg.gid == 1002u32
+        assert reg.pid == .Some(4242i32)
+        assert reg.startup_ack
+        assert reg.router_framing == et_net.local_ipc.RouterFraming.Upstream
+
+        // Bad id / passkey rejected
+        let bad_info: et_core.proto.TerminalUserInfo =
+            make_user_info("bad", TEST_PASSKEY_1, true, true)
+        assert (try et_server.registry.validate_registration(bad_info, peer, 2u64)).is_err()
+
+        let .Ok(registry) = try et_server.registry.Registry.new() else {
+            assert false
+            return
+        }
+        defer registry.close_all()
+
+        let .Ok((srv_fd, cli_fd)) = try unix_pair_raw() else {
+            assert false
+            return
+        }
+        defer et_sys.posix.close_quiet(cli_fd)
+
+        let .Ok(outcome) = try registry.register(info, peer, srv_fd) else {
+            et_sys.posix.close_quiet(srv_fd)
+            assert false
+            return
+        }
+        assert outcome.superseded.is_none()
+        assert registry.len() == 1u64
+        let ident: et_server.registry.RegistrationIdentity = outcome.registration.identity()
+        assert registry.contains_identity(ident)
+
+        // dup stream cloning & startup status tracking
+        let .Ok(dup_fd) = try registry.clone_stream(ident) else {
+            assert false
+            return
+        }
+        assert dup_fd >= 0i32
+        et_sys.posix.close_quiet(dup_fd)
+
+        assert registry.startup_status(ident) == .Some(et_server.registry.StartupStatus.Pending)
+        assert registry.set_startup_status(ident, et_server.registry.StartupStatus.Ready)
+        assert registry.startup_status(ident) == .Some(et_server.registry.StartupStatus.Ready)
+
+        // Removal marks recent removal within RECOVERY_GRACE_NS, then prunes after grace
+        let t0: u64 = 1_000_000_000u64
+        assert registry.remove_identity(ident, t0)
+        assert !registry.contains_identity(ident)
+        assert registry.was_removed(TEST_ID_1, t0 + 1_000_000u64)
+        assert !registry.was_removed(TEST_ID_1, t0 + et_core.RECOVERY_GRACE_NS + 1u64)
+    }
+}
+
+test "registry: #942 dead-peer uid/key verification and superseded cleanup" {
+    provide { std.sys.Host, std.os.Libc, et_sys.posix.EtSys } {
+        let .Ok(registry) = try et_server.registry.Registry.new() else {
+            assert false
+            return
+        }
+        defer registry.close_all()
+
+        let peer_a: et_net.local_ipc.PeerCreds = et_net.local_ipc.PeerCreds {
+            uid: 1000u32,
+            gid: 1000u32,
+            pid: .Some(101i32),
+        }
+        let peer_other_uid: et_net.local_ipc.PeerCreds = et_net.local_ipc.PeerCreds {
+            uid: 2000u32,
+            gid: 2000u32,
+            pid: .Some(202i32),
+        }
+
+        let .Ok((srv1, cli1)) = try unix_pair_raw() else {
+            assert false
+            return
+        }
+        let info1: et_core.proto.TerminalUserInfo =
+            make_user_info(TEST_ID_1, TEST_PASSKEY_1, true, true)
+        let .Ok(out1) = try registry.register(info1, peer_a, srv1) else {
+            et_sys.posix.close_quiet(srv1)
+            et_sys.posix.close_quiet(cli1)
+            assert false
+            return
+        }
+        let ident1: et_server.registry.RegistrationIdentity = out1.registration.identity()
+
+        // While peer1 is still alive, duplicate registration with same uid+key must fail
+        assert !et_server.registry.peer_closed(srv1)
+        let .Ok((srv_dup, cli_dup)) = try unix_pair_raw() else {
+            et_sys.posix.close_quiet(cli1)
+            assert false
+            return
+        }
+        defer et_sys.posix.close_quiet(cli_dup)
+        let dup_res = try registry.register(info1, peer_a, srv_dup)
+        assert dup_res is .Err(.Duplicate)
+        et_sys.posix.close_quiet(srv_dup)
+
+        // Queue unread bytes on cli1 AND close cli1: #942 peer_closed must still detect POLLHUP
+        let unread: [u8; 4] = [0x41u8, 0x42u8, 0x43u8, 0x44u8]
+        let _w: Result<u64, std.os.Errno> = try et_net.send_raw(cli1, unread)
+        et_sys.posix.close_quiet(cli1)
+        assert et_server.registry.peer_closed(srv1)
+
+        // Dead peer + different uid must still fail Duplicate
+        let .Ok((srv_uid, cli_uid)) = try unix_pair_raw() else {
+            assert false
+            return
+        }
+        defer et_sys.posix.close_quiet(cli_uid)
+        assert (try registry.register(info1, peer_other_uid, srv_uid)) is .Err(.Duplicate)
+        et_sys.posix.close_quiet(srv_uid)
+
+        // Dead peer + same uid + wrong key must still fail Duplicate
+        let .Ok((srv_key, cli_key)) = try unix_pair_raw() else {
+            assert false
+            return
+        }
+        defer et_sys.posix.close_quiet(cli_key)
+        let wrong_key_info: et_core.proto.TerminalUserInfo =
+            make_user_info(TEST_ID_1, TEST_PASSKEY_2, true, true)
+        assert (try registry.register(wrong_key_info, peer_a, srv_key)) is .Err(.Duplicate)
+        et_sys.posix.close_quiet(srv_key)
+
+        // Dead peer + same uid + matching key succeeds and reports superseded generation (#942)
+        let .Ok((srv2, cli2)) = try unix_pair_raw() else {
+            assert false
+            return
+        }
+        defer et_sys.posix.close_quiet(cli2)
+        let .Ok(out2) = try registry.register(info1, peer_a, srv2) else {
+            et_sys.posix.close_quiet(srv2)
+            assert false
+            return
+        }
+        assert out2.superseded == .Some(ident1.clone())
+        assert out2.registration.generation > ident1.generation
+        assert !registry.contains_identity(ident1)
+        assert registry.contains_identity(out2.registration.identity())
+        assert registry.len() == 1u64
+    }
+}
+
+// ── 2. Router Tests ──────────────────────────────────────────────────────────
+
+test "router: bind, permissions, .cap sidecar, stale cleanup, and inode-guarded retire" {
+    provide { std.sys.Host, std.os.Libc, et_sys.posix.EtSys } {
+        assert et_server.router.socket_mode_for_euid(0u32) == 0o666u32
+        assert et_server.router.socket_mode_for_euid(1000u32) == 0o600u32
+
+        let .Ok(dir) = try make_temp_dir("router_bind") else {
+            assert false
+            return
+        }
+        let sock_path: str = "$dir/router.sock"
+        let reg_file: str = "$dir/not_a_socket"
+        defer cleanup_path_quiet(et_net.local_ipc.capability_path(sock_path))
+        defer cleanup_path_quiet(sock_path)
+        defer cleanup_path_quiet(reg_file)
+        defer cleanup_path_quiet(dir)
+
+        // Non-socket file at path must fail NotASocket
+        assert (try std.sys.Fs.write(reg_file, std.bytes.of_str("hello"))).is_ok()
+        assert (try et_server.router.BoundRouter.bind(reg_file)) is .Err(.NotASocket { .. })
+
+        // First bind succeeds, writes .cap sidecar, and rejects AlreadyRunning on second bind
+        let .Ok(bound1) = try et_server.router.BoundRouter.bind(sock_path) else {
+            assert false
+            return
+        }
+        assert et_net.local_ipc.supports_registration_ack(sock_path)
+        assert (try et_server.router.BoundRouter.bind(sock_path)) is .Err(.AlreadyRunning { .. })
+
+        // Simulate stale socket: close listener fd without removing path -> second bind cleans up
+        et_sys.posix.close_quiet(bound1.listener_fd)
+        bound1.listener_fd = -1i32
+        let .Ok(bound2) = try et_server.router.BoundRouter.bind(sock_path) else {
+            bound1.retire()
+            assert false
+            return
+        }
+        assert et_net.local_ipc.supports_registration_ack(sock_path)
+
+        // Inode-guarded retire: unlink sock_path while bound2's open fd pins its inode,
+        // bind bound3 on a guaranteed distinct inode, then verify bound2.retire() does NOT
+        // clobber bound3's socket or .cap sidecar.
+        assert (try std.sys.Fs.remove(sock_path)).is_ok()
+        let .Ok(bound3) = try et_server.router.BoundRouter.bind(sock_path) else {
+            bound2.retire()
+            assert false
+            return
+        }
+        assert bound3.inode != bound2.inode
+        assert et_net.local_ipc.supports_registration_ack(sock_path)
+
+        bound2.retire()
+        assert et_net.local_ipc.supports_registration_ack(sock_path)
+
+        // Retiring bound3 removes both socket and .cap
+        bound3.retire()
+        assert !et_net.local_ipc.supports_registration_ack(sock_path)
+        assert (try std.sys.Fs.lstat(sock_path)).is_err()
+    }
+}
+
+test "router: peer credential enforcement and TerminalUserInfo registration round-trip" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, et_sys.posix.EtSys } {
+        let .Ok(dir) = try make_temp_dir("router_loop") else {
+            assert false
+            return
+        }
+        let sock_path: str = "$dir/router.sock"
+        defer cleanup_path_quiet(et_net.local_ipc.capability_path(sock_path))
+        defer cleanup_path_quiet(sock_path)
+        defer cleanup_path_quiet(dir)
+
+        let .Ok(bound) = try et_server.router.BoundRouter.bind(sock_path) else {
+            assert false
+            return
+        }
+        let .Ok(reg_val) = try et_server.registry.Registry.new() else {
+            bound.retire()
+            assert false
+            return
+        }
+        let .Ok((wake_r_fd, wake_w_fd)) = try et_net.local_ipc.wake_pair() else {
+            reg_val.close_all()
+            bound.retire()
+            assert false
+            return
+        }
+        let wake_r: i32 = std.os.into_raw(move wake_r_fd)
+        let wake_w: i32 = std.os.into_raw(move wake_w_fd)
+        let listener_fd: i32 = bound.listener_fd
+        let my_uid: u32 = current_uid_or_default()
+
+        let reg_shared: std.sync.Shared<std.sync.Mutex<et_server.registry.Registry>> =
+            std.sync.Shared.new_mutex(move reg_val)
+        let cmd_ch: std.sync.Channel<et_server.router.RouterCommand> =
+            std.sync.Channel.unbounded<et_server.router.RouterCommand>()
+        let ev_ch: std.sync.Channel<et_server.router.RouterEvent> =
+            std.sync.Channel.unbounded<et_server.router.RouterEvent>()
+        let ev_sink: std.sync.Sink<et_server.router.RouterEvent> = ev_ch.sink()
+        let state_seq: std.sync.Shared<std.sync.Atomic<u64>> =
+            std.sync.Shared.new_atomic<u64>(0u64)
+        let shut_flag: std.sync.Shared<std.sync.Atomic<bool>> =
+            std.sync.Shared.new_atomic<bool>(false)
+
+        // Phase A: peer credential enforcement — wrong expected euid rejects connection
+        let wrong_uid: u32 = my_uid + 1u32
+        scope {
+            let reject_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                provide { std.sys.Unix.Live } {
+                    et_server.router.run_router_loop(
+                        listener_fd,
+                        wrong_uid,
+                        wake_r,
+                        reg_shared,
+                        cmd_ch,
+                        ev_sink,
+                        state_seq,
+                        shut_flag,
+                    )
+                }
+            }
+            let .Ok(c_obj) = try et_net.local_ipc.connect_unix(sock_path) else {
+                std.sync.Shared.with(shut_flag, { a => a.store(true, std.sync.Ordering.Release) })
+                let b1: [u8; 1] = [1u8]
+                let _w: Result<u64, std.os.Errno> = try et_net.send_raw(wake_w, b1)
+                let _j: () = std.tasks.Task.join_ok<()>(move reject_task)
+                assert false
+                return
+            }
+            let cfd: i32 = std.os.into_raw(move c_obj)
+            let dl_rej: u64 = et_net.deadline_after(std.perf.now_ns(), 2_000_000_000u64)
+            let info: et_core.proto.TerminalUserInfo =
+                make_user_info(TEST_ID_1, TEST_PASSKEY_1, true, true)
+            let _w_ign: Result<(), et_net.local_ipc.LocalPacketError> =
+                try et_net.local_ipc.write_local_packet_deadline(
+                    cfd,
+                    et_core.packet.Packet.new(
+                        et_core.proto.TerminalPacketType.TerminalUserInfo.to_u8(),
+                        info.encode(),
+                    ),
+                    dl_rej,
+                )
+            // Router closes unauthorized peer immediately (EOF or ECONNRESET)
+            let read_res = try et_net.local_ipc.read_local_packet_limited(
+                cfd,
+                et_net.local_ipc.MAX_REGISTRATION_LEN,
+                .Some(dl_rej),
+            )
+            assert read_res.is_err()
+            et_sys.posix.close_quiet(cfd)
+
+            let reg_len: u64 = std.sync.Shared.with_mutex(reg_shared, { mut r => r.len() })
+            assert reg_len == 0u64
+
+            let _sc = cmd_ch.try_send(et_server.router.RouterCommand.Shutdown)
+            let b2: [u8; 1] = [1u8]
+            let _ww: Result<u64, std.os.Errno> = try et_net.send_raw(wake_w, b2)
+            let _j: () = std.tasks.Task.join_ok<()>(move reject_task)
+        }
+
+        // Phase B: matching euid registration round-trip + idle disconnect watch
+        ev_sink.release()
+        ev_ch.release()
+        let ev_ch2: std.sync.Channel<et_server.router.RouterEvent> =
+            std.sync.Channel.unbounded<et_server.router.RouterEvent>()
+        let ev_sink2: std.sync.Sink<et_server.router.RouterEvent> = ev_ch2.sink()
+        let cmd_ch2: std.sync.Channel<et_server.router.RouterCommand> =
+            std.sync.Channel.unbounded<et_server.router.RouterCommand>()
+
+        scope {
+            let loop_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                provide { std.sys.Unix.Live } {
+                    et_server.router.run_router_loop(
+                        listener_fd,
+                        my_uid,
+                        wake_r,
+                        reg_shared,
+                        cmd_ch2,
+                        ev_sink2,
+                        state_seq,
+                        shut_flag,
+                    )
+                }
+            }
+            let .Ok(t_obj) = try et_net.local_ipc.connect_unix(sock_path) else {
+                let _sc = cmd_ch2.try_send(et_server.router.RouterCommand.Shutdown)
+                let b1: [u8; 1] = [1u8]
+                let _ww: Result<u64, std.os.Errno> = try et_net.send_raw(wake_w, b1)
+                let _j: () = std.tasks.Task.join_ok<()>(move loop_task)
+                assert false
+                return
+            }
+            let tfd: i32 = std.os.into_raw(move t_obj)
+            let dl: u64 = et_net.deadline_after(std.perf.now_ns(), 2_000_000_000u64)
+            let info: et_core.proto.TerminalUserInfo =
+                make_user_info(TEST_ID_1, TEST_PASSKEY_1, true, true)
+            assert (try et_net.local_ipc.write_local_packet_deadline(
+                tfd,
+                et_core.packet.Packet.new(
+                    et_core.proto.TerminalPacketType.TerminalUserInfo.to_u8(),
+                    info.encode(),
+                ),
+                dl,
+            )).is_ok()
+
+            let .Ok(ack_pkt) = try et_net.local_ipc.read_local_packet_limited(
+                tfd,
+                et_net.local_ipc.MAX_REGISTRATION_LEN,
+                .Some(dl),
+            ) else {
+                et_sys.posix.close_quiet(tfd)
+                let _sc = cmd_ch2.try_send(et_server.router.RouterCommand.Shutdown)
+                let b1: [u8; 1] = [1u8]
+                let _ww: Result<u64, std.os.Errno> = try et_net.send_raw(wake_w, b1)
+                let _j: () = std.tasks.Task.join_ok<()>(move loop_task)
+                assert false
+                return
+            }
+            let .Ok(framing) = try et_net.local_ipc.parse_registration_status(ack_pkt) else {
+                et_sys.posix.close_quiet(tfd)
+                assert false
+                return
+            }
+            assert framing == et_net.local_ipc.RouterFraming.Upstream
+
+            let .Ok(ev1) = try ev_ch2.recv() else {
+                et_sys.posix.close_quiet(tfd)
+                assert false
+                return
+            }
+            assert ev1 is .Registered { .. }
+
+            // Close idle terminal -> router watcher must emit Disconnected and prune registry
+            et_sys.posix.close_quiet(tfd)
+            let .Ok(ev2) = try ev_ch2.recv() else {
+                assert false
+                return
+            }
+            assert ev2 is .Disconnected { .. }
+            let final_len: u64 = std.sync.Shared.with_mutex(reg_shared, { mut r => r.len() })
+            assert final_len == 0u64
+
+            let _sc = cmd_ch2.try_send(et_server.router.RouterCommand.Shutdown)
+            let b3: [u8; 1] = [1u8]
+            let _ww: Result<u64, std.os.Errno> = try et_net.send_raw(wake_w, b3)
+            let _j: () = std.tasks.Task.join_ok<()>(move loop_task)
+        }
+
+        cmd_ch.release()
+        cmd_ch2.release()
+        ev_sink2.release()
+        ev_ch2.release()
+        std.sync.Shared.release_atomic<u64>(move state_seq)
+        std.sync.Shared.release_atomic<bool>(move shut_flag)
+        std.sync.Shared.release_mutex_with(move reg_shared, { move r => r.close_all() })
+        et_sys.posix.close_quiet(wake_r)
+        et_sys.posix.close_quiet(wake_w)
+        bound.retire()
+    }
+}
+
+// ── 3. Session Tests (#942, #944, Disconnect Timeout) ────────────────────────
+
+test "session: SessionTable claim, activate, #942 superseded replacement + shutdown, and #944 pipe_mode" {
+    provide { std.sys.Host, std.os.Libc, et_sys.posix.EtSys } {
+        let .Some(key) = et_core.keys.passkey_to_key(TEST_PASSKEY_1) else {
+            assert false
+            return
+        }
+        let .Ok(table) = try et_server.session.SessionTable.new() else {
+            assert false
+            return
+        }
+        defer table.close_all()
+
+        let id_gen1: et_server.registry.RegistrationIdentity =
+            et_server.registry.RegistrationIdentity { id: TEST_ID_1, generation: 1u64 }
+        let id_gen2: et_server.registry.RegistrationIdentity =
+            et_server.registry.RegistrationIdentity { id: TEST_ID_1, generation: 2u64 }
+
+        // 1. Register gen1
+        let rep0 = table.note_registered(id_gen1)
+        assert rep0.is_none()
+        if move rep0 is .Some(h) {
+            h.release()
+        }
+        assert table.state(TEST_ID_1) == .Some(et_server.session.SessionState.Registered)
+
+        // Obsolete registration claim must fail
+        let obs_res = try table.claim(id_gen1, -1i32, false)
+        match move obs_res {
+            .Err(.ObsoleteRegistration) => {}
+            .Err(_) => {
+                assert false
+                return
+            }
+            .Ok(.New { identity: _, replaced }) => {
+                if move replaced is .Some(h) {
+                    h.release()
+                }
+                assert false
+                return
+            }
+            .Ok(.Returning { session }) => {
+                session.release()
+                assert false
+                return
+            }
+        }
+
+        // 2. Claim gen1 -> Starting
+        let .Ok(claim1) = try table.claim(id_gen1, -1i32, true) else {
+            assert false
+            return
+        }
+        match move claim1 {
+            .New { identity, replaced } => {
+                assert identity == id_gen1
+                assert replaced.is_none()
+                if move replaced is .Some(h) {
+                    h.release()
+                }
+            }
+            .Returning { session } => {
+                session.release()
+                assert false
+                return
+            }
+        }
+        assert table.state(TEST_ID_1) == .Some(et_server.session.SessionState.Starting)
+
+        // 3. Activate gen1 -> Active
+        let .Ok((c1, s1)) = try tcp_loopback_pair() else {
+            assert false
+            return
+        }
+        defer et_sys.posix.close_quiet(c1)
+        let conn1: et_net.connection.Connection = et_net.connection.Connection.new_server_raw(s1, key)
+        let .Ok(active1) = try et_server.session.ActiveSessionHandle.new(move conn1, .None, false) else {
+            assert false
+            return
+        }
+        let active1_obs: et_server.session.ActiveSessionHandle = active1.share()
+        defer active1_obs.release()
+
+        assert (try table.activate(id_gen1, move active1)).is_ok()
+        assert table.state(TEST_ID_1) == .Some(et_server.session.SessionState.Active)
+        assert !active1_obs.is_shutdown()
+
+        // 4. Returning claim on same generation returns active handle
+        let .Ok(claim_ret) = try table.claim(id_gen1, -1i32, true) else {
+            assert false
+            return
+        }
+        match move claim_ret {
+            .Returning { session } => {
+                assert session.transport_generation() == 1u64
+                session.release()
+            }
+            .New { identity: _, replaced } => {
+                if move replaced is .Some(h) {
+                    h.release()
+                }
+                assert false
+                return
+            }
+        }
+
+        // 5. #942: note_registered for gen2 supersedes gen1 and returns active1 handle to shut down
+        let rep1 = table.note_registered(id_gen2)
+        let .Some(replaced_h) = move rep1 else {
+            assert false
+            return
+        }
+        replaced_h.shutdown()
+        replaced_h.release()
+        assert active1_obs.is_shutdown()
+        assert table.state(TEST_ID_1) == .Some(et_server.session.SessionState.Registered)
+
+        // 6. Claim & activate gen2, then claim gen3 directly to test SessionTable.claim replacement
+        let .Ok(claim2) = try table.claim(id_gen2, -1i32, true) else {
+            assert false
+            return
+        }
+        match move claim2 {
+            .New { identity: _, replaced } => {
+                if move replaced is .Some(h) {
+                    h.release()
+                }
+            }
+            .Returning { session } => {
+                session.release()
+                assert false
+                return
+            }
+        }
+        let .Ok((c2, s2)) = try tcp_loopback_pair() else {
+            assert false
+            return
+        }
+        defer et_sys.posix.close_quiet(c2)
+        let conn2: et_net.connection.Connection = et_net.connection.Connection.new_server_raw(s2, key)
+        let .Ok(active2) = try et_server.session.ActiveSessionHandle.new(move conn2, .None, false) else {
+            assert false
+            return
+        }
+        let active2_obs: et_server.session.ActiveSessionHandle = active2.share()
+        defer active2_obs.release()
+        assert (try table.activate(id_gen2, move active2)).is_ok()
+
+        let id_gen3: et_server.registry.RegistrationIdentity =
+            et_server.registry.RegistrationIdentity { id: TEST_ID_1, generation: 3u64 }
+        let .Ok(claim3) = try table.claim(id_gen3, -1i32, true) else {
+            assert false
+            return
+        }
+        match move claim3 {
+            .New { identity, replaced } => {
+                assert identity == id_gen3
+                let .Some(old2) = move replaced else {
+                    assert false
+                    return
+                }
+                old2.shutdown()
+                old2.release()
+            }
+            .Returning { session } => {
+                session.release()
+                assert false
+                return
+            }
+        }
+        assert active2_obs.is_shutdown()
+
+        // 7. #944: pipe_mode suppresses Ctrl-C output queue flush; PTY mode flushes it
+        let big_out: Vec<u8> = Vec.filled<u8>(et_core.output_interrupt.FLUSH_THRESHOLD + 1024u64, 0x41u8)
+        let tb_out: Vec<u8> = et_core.proto.TerminalBuffer {
+            buffer: .Some(big_out),
+            is_stderr: .None,
+        }.encode()
+        let ctrl_c_payload: Vec<u8> = et_core.proto.TerminalBuffer {
+            buffer: .Some([0x03u8]),
+            is_stderr: .None,
+        }.encode()
+
+        let flow_pipe: et_server.session.FlowControlState =
+            et_server.session.FlowControlState.new(.None, true)
+        assert (try flow_pipe.queue.push(et_core.packet.Packet.new(
+            et_core.proto.TerminalPacketType.TerminalBuffer.to_u8(),
+            tb_out.clone(),
+        ))).is_ok()
+        let pipe_flushed: u64 = flow_pipe.note_client_terminal_input(ctrl_c_payload)
+        assert pipe_flushed == 0u64
+        assert flow_pipe.queue.terminal_bytes() >= et_core.output_interrupt.FLUSH_THRESHOLD
+
+        let flow_pty: et_server.session.FlowControlState =
+            et_server.session.FlowControlState.new(.None, false)
+        assert (try flow_pty.queue.push(et_core.packet.Packet.new(
+            et_core.proto.TerminalPacketType.TerminalBuffer.to_u8(),
+            tb_out,
+        ))).is_ok()
+        let pty_flushed: u64 = flow_pty.note_client_terminal_input(ctrl_c_payload)
+        assert pty_flushed > 0u64
+    }
+}
+
+test "session: disconnect timeout tears down TerminalBridge promptly after client drops" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, et_sys.posix.EtSys, et_sys.sodium.Sodium } {
+        let .Some(key) = et_core.keys.passkey_to_key(TEST_PASSKEY_1) else {
+            assert false
+            return
+        }
+        let .Ok((c_fd, s_fd)) = try tcp_loopback_pair() else {
+            assert false
+            return
+        }
+        let .Ok((term_srv, term_peer)) = try unix_pair_raw() else {
+            et_sys.posix.close_quiet(c_fd)
+            et_sys.posix.close_quiet(s_fd)
+            assert false
+            return
+        }
+        defer et_sys.posix.close_quiet(term_peer)
+
+        let conn: et_net.connection.Connection = et_net.connection.Connection.new_server_raw(s_fd, key)
+        let .Ok(active) = try et_server.session.ActiveSessionHandle.new(move conn, .None, false) else {
+            et_sys.posix.close_quiet(c_fd)
+            et_sys.posix.close_quiet(term_srv)
+            assert false
+            return
+        }
+        active.set_disconnect_timeout_seconds(1i32)
+
+        let handle_ch: std.sync.Channel<et_server.session.ActiveSessionHandle> =
+            std.sync.Channel.new<et_server.session.ActiveSessionHandle>(1u64)
+        match handle_ch.try_send(active.share()) {
+            .Ok(_) => {}
+            .Err(.Full { item }) => {
+                item.release()
+                assert false
+                return
+            }
+            .Err(.Closed { item }) => {
+                item.release()
+                assert false
+                return
+            }
+        }
+        let started_ns: u64 = std.perf.now_ns()
+
+        scope {
+            let bridge_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                if (try handle_ch.recv()) is .Ok(h) {
+                    provide { std.sys.Unix.Live } {
+                        if (try et_net.forward.ForwardEngine.new()) is .Ok(fwd) {
+                            et_server.session.run_terminal_bridge(
+                                h,
+                                term_srv,
+                                mut fwd,
+                                et_server.session.BridgeMode.Terminal {
+                                    framing: et_net.local_ipc.RouterFraming.Upstream,
+                                    socket_connect: false,
+                                },
+                                et_net.local_ipc.BufferedLocalDecoder.new(),
+                            )
+                        } else {
+                            et_sys.posix.close_quiet(term_srv)
+                        }
+                    }
+                    h.release()
+                }
+            }
+            // Drop client TCP connection so bridge enters disconnected state
+            et_sys.posix.close_quiet(c_fd)
+            let _done: () = std.tasks.Task.join_ok<()>(move bridge_task)
+        }
+
+        let elapsed_ns: u64 = std.perf.now_ns() - started_ns
+        // Must wait ~1s disconnect timeout and exit well under 4s
+        assert elapsed_ns >= 800_000_000u64
+        assert elapsed_ns < 4_000_000_000u64
+
+        std.sync.Channel.close_drain<et_server.session.ActiveSessionHandle>(
+            move handle_ch,
+            { move h => h.release() },
+        )
+        active.release()
+    }
+}
+
+// ── 4. X11 Authority & Cookie Rewriting Tests (#935) ─────────────────────────
+
+test "x11_authority: synthetic 0600 MIT-MAGIC-COOKIE-1 file, display bind, and cookie rewrite" {
+    provide { std.sys.Host, std.os.Libc, et_sys.posix.EtSys } {
+        let .Ok(dir) = try make_temp_dir("x11_auth") else {
+            assert false
+            return
+        }
+        defer cleanup_path_quiet(dir)
+
+        let local_cookie: [u8; 16] = [
+            0x21u8, 0x22u8, 0x23u8, 0x24u8, 0x25u8, 0x26u8, 0x27u8, 0x28u8,
+            0x29u8, 0x2au8, 0x2bu8, 0x2cu8, 0x2du8, 0x2eu8, 0x2fu8, 0x30u8,
+        ]
+        let ep: et_core.proto.SocketEndpoint = et_core.proto.SocketEndpoint {
+            name: .Some("127.0.0.1"),
+            port: .Some(6000i32),
+        }
+        let .Ok(x11_fwd) = try et_net.x11.X11Forward.generate(ep, local_cookie, 2i32, true) else {
+            assert false
+            return
+        }
+
+        // Bind first available X11 display >= 10 in ForwardEngine
+        let .Ok(fwd_eng) = try et_net.forward.ForwardEngine.new() else {
+            assert false
+            return
+        }
+        defer fwd_eng.close()
+
+        let .Ok(disp_num) =
+            try et_server.x11_authority.bind_x11_display(mut fwd_eng, x11_fwd.destination) else {
+            assert false
+            return
+        }
+        assert disp_num >= et_server.x11_authority.X11_DISPLAY_START
+        assert disp_num <= et_server.x11_authority.X11_DISPLAY_MAX
+
+        // Create private 0600 Xauthority file with synthetic proxy cookie
+        let .Ok(xauth) = try et_server.x11_authority.X11Authority.create(
+            TEST_ID_1,
+            disp_num,
+            x11_fwd.screen,
+            x11_fwd.proxy_cookie,
+            .Some(dir.clone()),
+        ) else {
+            assert false
+            return
+        }
+        assert xauth.display_number == disp_num
+        assert xauth.display_env == "127.0.0.1:$disp_num.2"
+
+        // Verify file permissions (0600) and exact FamilyWild MIT-MAGIC-COOKIE-1 contents
+        let .Ok(st) = try std.sys.Fs.lstat(xauth.path) else {
+            et_server.x11_authority.remove_xauthority_quiet(xauth.path)
+            assert false
+            return
+        }
+        assert (st.mode & 0o777u16) == 0o600u16
+
+        let .Ok(file_bytes) = try std.sys.Fs.read(xauth.path) else {
+            et_server.x11_authority.remove_xauthority_quiet(xauth.path)
+            assert false
+            return
+        }
+        let expected_entry: Vec<u8> =
+            et_net.x11.encode_xauthority_entry("$disp_num", x11_fwd.proxy_cookie)
+        assert file_bytes == expected_entry
+
+        // Extract synthetic proxy cookie back from the Xauthority file and verify X11Setup rewrites it
+        let extracted_cookie: [u8; 16] = [0u8; 16]
+        let off: u64 = file_bytes.len() - 16u64
+        let k: u64 = 0u64
+        while k < 16u64 {
+            extracted_cookie[k] = file_bytes[off + k]
+            k += 1u64
+        }
+        let setup: et_net.x11.X11Setup = et_net.x11.X11Setup.new(x11_fwd)
+        let client_pkt: Vec<u8> =
+            build_x11_setup_packet(true, extracted_cookie, std.bytes.of_str("X11OK"))
+        let .Ok(.Some(rewritten)) = try setup.rewrite(client_pkt) else {
+            et_server.x11_authority.remove_xauthority_quiet(xauth.path)
+            assert false
+            return
+        }
+        assert setup.is_complete()
+        assert std.slice.eq<u8>(rewritten.view_range(32u64, 48u64), local_cookie)
+        assert std.slice.eq<u8>(rewritten.view_range(48u64, 53u64), std.bytes.of_str("X11OK"))
+
+        // Tampered cookie must be rejected
+        let bad_cookie: [u8; 16] = [0x99u8; 16]
+        let bad_setup: et_net.x11.X11Setup = et_net.x11.X11Setup.new(x11_fwd)
+        assert (try bad_setup.rewrite(build_x11_setup_packet(true, bad_cookie, ""))).is_err()
+
+        // Teardown removes the Xauthority file cleanly
+        et_server.x11_authority.remove_xauthority_quiet(xauth.path)
+        assert (try std.sys.Fs.lstat(xauth.path)).is_err()
+    }
+}
+
+// ── 5. Live Loopback Runtime Tests (Handshake, Reconnect, #944, #946) ────────
+
+test "runtime: live loopback ET v6 handshake, bidirectional I/O, reconnect, #946 reaping, and shutdown" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, et_sys.posix.EtSys, et_sys.sodium.Sodium } {
+        let .Some(key) = et_core.keys.passkey_to_key(TEST_PASSKEY_1) else {
+            assert false
+            return
+        }
+        let .Some(wrong_key) = et_core.keys.passkey_to_key(TEST_PASSKEY_2) else {
+            assert false
+            return
+        }
+        let .Ok(dir) = try make_temp_dir("runtime_live") else {
+            assert false
+            return
+        }
+        let router_path: str = "$dir/etserver.sock"
+        defer cleanup_path_quiet(et_net.local_ipc.capability_path(router_path))
+        defer cleanup_path_quiet(router_path)
+        defer cleanup_path_quiet(dir)
+
+        let cfg: et_server.runtime.ServerConfig = et_server.runtime.ServerConfig {
+            port: 0u16,
+            bind_ip: .Some("127.0.0.1"),
+            router_path: .Some(router_path.clone()),
+            xauthority_dir: .Some(dir.clone()),
+        }
+        let .Ok((rt, handle)) = try et_server.bind(cfg) else {
+            assert false
+            return
+        }
+        let srv_addr: std.sys.SocketAddr = handle.local_addr()
+        let rt_ch: std.sync.Channel<et_server.runtime.Runtime> =
+            std.sync.Channel.new<et_server.runtime.Runtime>(1u64)
+        match rt_ch.try_send(move rt) {
+            .Ok(_) => {}
+            .Err(.Full { item }) => {
+                item.close()
+                std.sync.Channel.close_drain<et_server.runtime.Runtime>(
+                    move rt_ch,
+                    { move r => r.close() },
+                )
+                handle.release()
+                assert false
+                return
+            }
+            .Err(.Closed { item }) => {
+                item.close()
+                std.sync.Channel.close_drain<et_server.runtime.Runtime>(
+                    move rt_ch,
+                    { move r => r.close() },
+                )
+                handle.release()
+                assert false
+                return
+            }
+        }
+
+        scope {
+            let srv_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                if (try rt_ch.recv()) is .Ok(srv_rt) {
+                    srv_rt.run()
+                }
+            }
+
+            // 1. Register a simulated etterminal on the local Unix router
+            let .Ok(term_obj) = try et_net.local_ipc.connect_unix(router_path) else {
+                handle.shutdown()
+                let _j: () = std.tasks.Task.join_ok<()>(move srv_task)
+                assert false
+                return
+            }
+            let term_fd: i32 = std.os.into_raw(move term_obj)
+            let dl1: u64 = et_net.deadline_after(std.perf.now_ns(), 5_000_000_000u64)
+            let uinfo: et_core.proto.TerminalUserInfo =
+                make_user_info(TEST_ID_1, TEST_PASSKEY_1, true, true)
+            assert (try et_net.local_ipc.write_local_packet_deadline(
+                term_fd,
+                et_core.packet.Packet.new(
+                    et_core.proto.TerminalPacketType.TerminalUserInfo.to_u8(),
+                    uinfo.encode(),
+                ),
+                dl1,
+            )).is_ok()
+            let .Ok(reg_ack) = try et_net.local_ipc.read_local_packet_limited(
+                term_fd,
+                et_net.local_ipc.MAX_REGISTRATION_LEN,
+                .Some(dl1),
+            ) else {
+                et_sys.posix.close_quiet(term_fd)
+                handle.shutdown()
+                let _j: () = std.tasks.Task.join_ok<()>(move srv_task)
+                assert false
+                return
+            }
+            assert (try et_net.local_ipc.parse_registration_status(reg_ack))
+                == .Ok(et_net.local_ipc.RouterFraming.Upstream)
+            assert handle.wait_registered(TEST_ID_1, 3_000_000_000u64)
+
+            // 2. Wrong-key client must be rejected with InvalidKey and handler reaped (#946)
+            let .Ok(bad_obj) = try std.sys.Net.connect(srv_addr, .None) else {
+                et_sys.posix.close_quiet(term_fd)
+                handle.shutdown()
+                let _j: () = std.tasks.Task.join_ok<()>(move srv_task)
+                assert false
+                return
+            }
+            let bad_fd: i32 = std.os.into_raw(move bad_obj)
+            let .Ok(bad_resp) = try et_net.handshake.client_handshake(
+                bad_fd,
+                TEST_ID_1,
+                wrong_key,
+                false,
+                dl1,
+            ) else {
+                et_sys.posix.close_quiet(bad_fd)
+                et_sys.posix.close_quiet(term_fd)
+                handle.shutdown()
+                let _j: () = std.tasks.Task.join_ok<()>(move srv_task)
+                assert false
+                return
+            }
+            assert bad_resp.status == .Some(et_core.proto.ConnectStatus.InvalidKey.to_i32())
+            et_sys.posix.close_quiet(bad_fd)
+            assert handle.wait_handler_count(0u64, 3_000_000_000u64)
+
+            // 3. Valid client handshake -> NewClient + InitialPayload / TermInit / STARTUP_STATUS
+            let .Ok(cli_obj) = try std.sys.Net.connect(srv_addr, .None) else {
+                et_sys.posix.close_quiet(term_fd)
+                handle.shutdown()
+                let _j: () = std.tasks.Task.join_ok<()>(move srv_task)
+                assert false
+                return
+            }
+            let cli_fd: i32 = std.os.into_raw(move cli_obj)
+            let .Ok(new_resp) = try et_net.handshake.client_handshake(
+                cli_fd,
+                TEST_ID_1,
+                key,
+                false,
+                dl1,
+            ) else {
+                et_sys.posix.close_quiet(cli_fd)
+                et_sys.posix.close_quiet(term_fd)
+                handle.shutdown()
+                let _j: () = std.tasks.Task.join_ok<()>(move srv_task)
+                assert false
+                return
+            }
+            assert new_resp.status == .Some(et_core.proto.ConnectStatus.NewClient.to_i32())
+            assert new_resp.server_software.is_some()
+
+            let client_conn: et_net.connection.Connection =
+                et_net.connection.Connection.new_client_raw(cli_fd, key)
+            let env_vars: Vec<(str, str)> = Vec.new<(str, str)>()
+            env_vars.push(("ET_TEST_ENV", "ok"))
+            let init_payload: et_core.proto.InitialPayload = et_core.proto.InitialPayload {
+                jumphost: .Some(false),
+                environmentvariables: move env_vars,
+            }
+            let init_pkt: et_core.packet.Packet =
+                et_net.handshake.encode_initial_payload_packet(init_payload)
+            assert (try client_conn.write_packet_live_until(
+                init_pkt.header(),
+                init_pkt.payload(),
+                dl1,
+            )).is_ok()
+
+            // Simulated terminal receives TerminalInit and replies STARTUP_STATUS OK
+            let .Ok(term_init_pkt) = try et_net.local_ipc.read_local_packet_limited(
+                term_fd,
+                et_net.local_ipc.MAX_LOCAL_PACKET_LEN,
+                .Some(dl1),
+            ) else {
+                client_conn.close()
+                et_sys.posix.close_quiet(term_fd)
+                handle.shutdown()
+                let _j: () = std.tasks.Task.join_ok<()>(move srv_task)
+                assert false
+                return
+            }
+            assert term_init_pkt.header()
+                == et_core.proto.TerminalPacketType.TerminalInit.to_u8()
+            let .Ok(decoded_ti) = try et_core.proto.TermInit.decode(term_init_pkt.payload()) else {
+                client_conn.close()
+                et_sys.posix.close_quiet(term_fd)
+                handle.shutdown()
+                let _j: () = std.tasks.Task.join_ok<()>(move srv_task)
+                assert false
+                return
+            }
+            assert decoded_ti.environmentnames.len() == 1u64
+            assert decoded_ti.environmentnames[0] == "ET_TEST_ENV"
+            assert decoded_ti.environmentvalues[0] == "ok"
+
+            assert (try et_net.local_ipc.write_local_packet_deadline(
+                term_fd,
+                et_net.local_ipc.status_packet(et_net.local_ipc.STARTUP_STATUS, .None),
+                dl1,
+            )).is_ok()
+
+            let .Ok(init_resp_pkt) = try client_conn.read_packet_until(dl1) else {
+                client_conn.close()
+                et_sys.posix.close_quiet(term_fd)
+                handle.shutdown()
+                let _j: () = std.tasks.Task.join_ok<()>(move srv_task)
+                assert false
+                return
+            }
+            let .Ok(init_resp) = try et_net.handshake.decode_initial_response_packet(init_resp_pkt) else {
+                client_conn.close()
+                et_sys.posix.close_quiet(term_fd)
+                handle.shutdown()
+                let _j: () = std.tasks.Task.join_ok<()>(move srv_task)
+                assert false
+                return
+            }
+            assert init_resp.error.is_none()
+            assert handle.wait_for_state(
+                TEST_ID_1,
+                et_server.session.SessionState.Active,
+                3_000_000_000u64,
+            )
+
+            // 4. Bidirectional live TerminalBuffer exchange
+            let _nb: Result<(), std.sys.IoError> = try et_net.set_nonblocking_raw(term_fd, true)
+            let router_dec: et_net.local_ipc.RouterStreamDecoder =
+                et_net.local_ipc.RouterStreamDecoder.new(et_net.local_ipc.RouterFraming.Upstream)
+
+            let ping_tb: et_core.proto.TerminalBuffer = et_core.proto.TerminalBuffer {
+                buffer: .Some(std.bytes.of_str("ping-before-reconnect")),
+                is_stderr: .None,
+            }
+            assert (try client_conn.write_packet_live_until(
+                et_core.proto.TerminalPacketType.TerminalBuffer.to_u8(),
+                ping_tb.encode(),
+                dl1,
+            )).is_ok()
+
+            let .Ok(got_in1) = try read_router_msg_deadline(term_fd, mut router_dec, dl1) else {
+                client_conn.close()
+                et_sys.posix.close_quiet(term_fd)
+                handle.shutdown()
+                let _j: () = std.tasks.Task.join_ok<()>(move srv_task)
+                assert false
+                return
+            }
+            assert got_in1.header() == et_core.proto.TerminalPacketType.TerminalBuffer.to_u8()
+            let .Ok(in1_tb) = try et_core.proto.TerminalBuffer.decode(got_in1.payload()) else {
+                client_conn.close()
+                et_sys.posix.close_quiet(term_fd)
+                handle.shutdown()
+                let _j: () = std.tasks.Task.join_ok<()>(move srv_task)
+                assert false
+                return
+            }
+            assert in1_tb.buffer == .Some(std.bytes.of_str("ping-before-reconnect"))
+
+            let pong1: et_core.proto.TerminalBuffer = et_core.proto.TerminalBuffer {
+                buffer: .Some(std.bytes.of_str("pong-before-reconnect")),
+                is_stderr: .None,
+            }
+            assert (try et_net.local_ipc.write_local_packet_deadline(
+                term_fd,
+                et_core.packet.Packet.new(
+                    et_core.proto.TerminalPacketType.TerminalBuffer.to_u8(),
+                    pong1.encode(),
+                ),
+                dl1,
+            )).is_ok()
+            let .Ok(got_out1) = try read_next_terminal_buffer(mut client_conn, dl1) else {
+                client_conn.close()
+                et_sys.posix.close_quiet(term_fd)
+                handle.shutdown()
+                let _j: () = std.tasks.Task.join_ok<()>(move srv_task)
+                assert false
+                return
+            }
+            assert got_out1 == std.bytes.of_str("pong-before-reconnect")
+
+            // 5. Reconnect: drop client TCP socket, reconnect via ReturningClient + RecoveryExchange
+            client_conn.disconnect()
+            let .Ok(cli_obj2) = try std.sys.Net.connect(srv_addr, .None) else {
+                client_conn.close()
+                et_sys.posix.close_quiet(term_fd)
+                handle.shutdown()
+                let _j: () = std.tasks.Task.join_ok<()>(move srv_task)
+                assert false
+                return
+            }
+            let cli_fd2_raw: i32 = std.os.into_raw(move cli_obj2)
+            let dl2: u64 = et_net.deadline_after(std.perf.now_ns(), 5_000_000_000u64)
+            let .Ok(ret_resp) = try et_net.handshake.client_handshake(
+                cli_fd2_raw,
+                TEST_ID_1,
+                key,
+                false,
+                dl2,
+            ) else {
+                et_sys.posix.close_quiet(cli_fd2_raw)
+                client_conn.close()
+                et_sys.posix.close_quiet(term_fd)
+                handle.shutdown()
+                let _j: () = std.tasks.Task.join_ok<()>(move srv_task)
+                assert false
+                return
+            }
+            assert ret_resp.status == .Some(et_core.proto.ConnectStatus.ReturningClient.to_i32())
+
+            let rec_res = try client_conn.recover_with_exchange(
+                std.os.from_raw(cli_fd2_raw),
+                et_net.connection.DEFAULT_RECOVERY_TIMEOUT_NS,
+                et_net.connection.RecoveryExchange.client(.None),
+            )
+            assert rec_res.is_ok()
+
+            // Wait for recovery handler task to exit & be reaped (#946): only 1 session handler left
+            assert handle.wait_handler_count(1u64, 3_000_000_000u64)
+
+            // Exchange data after reconnect
+            let ping2: et_core.proto.TerminalBuffer = et_core.proto.TerminalBuffer {
+                buffer: .Some(std.bytes.of_str("ping-after-reconnect")),
+                is_stderr: .None,
+            }
+            assert (try client_conn.write_packet_live_until(
+                et_core.proto.TerminalPacketType.TerminalBuffer.to_u8(),
+                ping2.encode(),
+                dl2,
+            )).is_ok()
+            let .Ok(got_in2) = try read_router_msg_deadline(term_fd, mut router_dec, dl2) else {
+                client_conn.close()
+                et_sys.posix.close_quiet(term_fd)
+                handle.shutdown()
+                let _j: () = std.tasks.Task.join_ok<()>(move srv_task)
+                assert false
+                return
+            }
+            let .Ok(in2_tb) = try et_core.proto.TerminalBuffer.decode(got_in2.payload()) else {
+                client_conn.close()
+                et_sys.posix.close_quiet(term_fd)
+                handle.shutdown()
+                let _j: () = std.tasks.Task.join_ok<()>(move srv_task)
+                assert false
+                return
+            }
+            assert in2_tb.buffer == .Some(std.bytes.of_str("ping-after-reconnect"))
+
+            let pong2: et_core.proto.TerminalBuffer = et_core.proto.TerminalBuffer {
+                buffer: .Some(std.bytes.of_str("pong-after-reconnect")),
+                is_stderr: .None,
+            }
+            assert (try et_net.local_ipc.write_local_packet_deadline(
+                term_fd,
+                et_core.packet.Packet.new(
+                    et_core.proto.TerminalPacketType.TerminalBuffer.to_u8(),
+                    pong2.encode(),
+                ),
+                dl2,
+            )).is_ok()
+            let .Ok(got_out2) = try read_next_terminal_buffer(mut client_conn, dl2) else {
+                client_conn.close()
+                et_sys.posix.close_quiet(term_fd)
+                handle.shutdown()
+                let _j: () = std.tasks.Task.join_ok<()>(move srv_task)
+                assert false
+                return
+            }
+            assert got_out2 == std.bytes.of_str("pong-after-reconnect")
+
+            // 6. Clean session teardown & #946 handler reaping to 0
+            et_sys.posix.close_quiet(term_fd)
+            client_conn.close()
+            assert handle.wait_disconnected(TEST_ID_1, 3_000_000_000u64)
+            assert handle.wait_handler_count(0u64, 3_000_000_000u64)
+
+            // 7. Clean server shutdown retires router socket & .cap sidecar
+            handle.shutdown()
+            let _done: () = std.tasks.Task.join_ok<()>(move srv_task)
+        }
+
+        assert (try std.sys.Fs.lstat(router_path)).is_err()
+        assert !et_net.local_ipc.supports_registration_ack(router_path)
+
+        std.sync.Channel.close_drain<et_server.runtime.Runtime>(move rt_ch, { move r => r.close() })
+        handle.release()
+    }
+}
+
+test "runtime: #944 no_pty jumphost handling and TermInit validation" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, et_sys.posix.EtSys, et_sys.sodium.Sodium } {
+        // Unit checks on terminal_init_from_payload validation (#944)
+        let empty_env: Vec<(str, str)> = Vec.new<(str, str)>()
+        let both_flags: et_core.proto.InitialPayload = et_core.proto.InitialPayload {
+            no_pty: .Some(true),
+            no_shell: .Some(true),
+            command: .Some("cat"),
+        }
+        assert (try et_server.runtime.terminal_init_from_payload(empty_env, both_flags)).is_err()
+
+        let missing_cmd: et_core.proto.InitialPayload = et_core.proto.InitialPayload {
+            no_pty: .Some(true),
+            command: .Some(""),
+        }
+        assert (try et_server.runtime.terminal_init_from_payload(empty_env, missing_cmd)).is_err()
+
+        let valid_pipe: et_core.proto.InitialPayload = et_core.proto.InitialPayload {
+            no_pty: .Some(true),
+            command: .Some("cat"),
+        }
+        let .Ok(valid_ti) = try et_server.runtime.terminal_init_from_payload(empty_env, valid_pipe) else {
+            assert false
+            return
+        }
+        assert valid_ti.no_pty == .Some(true)
+        assert valid_ti.command == .Some("cat")
+
+        // Live loopback jumphost with no_pty=true (#944 binary-safe pipe mode)
+        let .Some(key) = et_core.keys.passkey_to_key(TEST_PASSKEY_1) else {
+            assert false
+            return
+        }
+        let .Ok(dir) = try make_temp_dir("runtime_jumphost") else {
+            assert false
+            return
+        }
+        let router_path: str = "$dir/etserver.sock"
+        defer cleanup_path_quiet(et_net.local_ipc.capability_path(router_path))
+        defer cleanup_path_quiet(router_path)
+        defer cleanup_path_quiet(dir)
+
+        let cfg: et_server.runtime.ServerConfig = et_server.runtime.ServerConfig {
+            port: 0u16,
+            bind_ip: .Some("127.0.0.1"),
+            router_path: .Some(router_path.clone()),
+            xauthority_dir: .Some(dir.clone()),
+        }
+        let .Ok((rt, handle)) = try et_server.bind(cfg) else {
+            assert false
+            return
+        }
+        let srv_addr: std.sys.SocketAddr = handle.local_addr()
+        let rt_ch: std.sync.Channel<et_server.runtime.Runtime> =
+            std.sync.Channel.new<et_server.runtime.Runtime>(1u64)
+        match rt_ch.try_send(move rt) {
+            .Ok(_) => {}
+            .Err(.Full { item }) => {
+                item.close()
+                std.sync.Channel.close_drain<et_server.runtime.Runtime>(
+                    move rt_ch,
+                    { move r => r.close() },
+                )
+                handle.release()
+                assert false
+                return
+            }
+            .Err(.Closed { item }) => {
+                item.close()
+                std.sync.Channel.close_drain<et_server.runtime.Runtime>(
+                    move rt_ch,
+                    { move r => r.close() },
+                )
+                handle.release()
+                assert false
+                return
+            }
+        }
+
+        scope {
+            let srv_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                if (try rt_ch.recv()) is .Ok(srv_rt) {
+                    srv_rt.run()
+                }
+            }
+
+            let dl: u64 = et_net.deadline_after(std.perf.now_ns(), 5_000_000_000u64)
+            let .Ok(jump_obj) = try et_net.local_ipc.connect_unix(router_path) else {
+                handle.shutdown()
+                let _j: () = std.tasks.Task.join_ok<()>(move srv_task)
+                assert false
+                return
+            }
+            let jump_fd: i32 = std.os.into_raw(move jump_obj)
+            let uinfo: et_core.proto.TerminalUserInfo =
+                make_user_info(TEST_ID_3, TEST_PASSKEY_1, true, true)
+            assert (try et_net.local_ipc.write_local_packet_deadline(
+                jump_fd,
+                et_core.packet.Packet.new(
+                    et_core.proto.TerminalPacketType.TerminalUserInfo.to_u8(),
+                    uinfo.encode(),
+                ),
+                dl,
+            )).is_ok()
+            let .Ok(rack) = try et_net.local_ipc.read_local_packet_limited(
+                jump_fd,
+                et_net.local_ipc.MAX_REGISTRATION_LEN,
+                .Some(dl),
+            ) else {
+                et_sys.posix.close_quiet(jump_fd)
+                handle.shutdown()
+                let _j: () = std.tasks.Task.join_ok<()>(move srv_task)
+                assert false
+                return
+            }
+            assert (try et_net.local_ipc.parse_registration_status(rack)).is_ok()
+            assert handle.wait_registered(TEST_ID_3, 3_000_000_000u64)
+
+            let .Ok(cli_obj) = try std.sys.Net.connect(srv_addr, .None) else {
+                et_sys.posix.close_quiet(jump_fd)
+                handle.shutdown()
+                let _j: () = std.tasks.Task.join_ok<()>(move srv_task)
+                assert false
+                return
+            }
+            let cli_fd: i32 = std.os.into_raw(move cli_obj)
+            let .Ok(hresp) = try et_net.handshake.client_handshake(
+                cli_fd,
+                TEST_ID_3,
+                key,
+                false,
+                dl,
+            ) else {
+                et_sys.posix.close_quiet(cli_fd)
+                et_sys.posix.close_quiet(jump_fd)
+                handle.shutdown()
+                let _j: () = std.tasks.Task.join_ok<()>(move srv_task)
+                assert false
+                return
+            }
+            assert hresp.status == .Some(et_core.proto.ConnectStatus.NewClient.to_i32())
+
+            let client_conn: et_net.connection.Connection =
+                et_net.connection.Connection.new_client_raw(cli_fd, key)
+            let jump_payload: et_core.proto.InitialPayload = et_core.proto.InitialPayload {
+                jumphost: .Some(true),
+                no_pty: .Some(true),
+                command: .Some("cat"),
+            }
+            let jp_pkt: et_core.packet.Packet =
+                et_net.handshake.encode_initial_payload_packet(jump_payload)
+            assert (try client_conn.write_packet_live_until(
+                jp_pkt.header(),
+                jp_pkt.payload(),
+                dl,
+            )).is_ok()
+
+            // Jumphost peer receives JumphostInit preserving no_pty=true & command="cat"
+            let .Ok(ji_pkt) = try et_net.local_ipc.read_local_packet_limited(
+                jump_fd,
+                et_net.local_ipc.MAX_LOCAL_PACKET_LEN,
+                .Some(dl),
+            ) else {
+                client_conn.close()
+                et_sys.posix.close_quiet(jump_fd)
+                handle.shutdown()
+                let _j: () = std.tasks.Task.join_ok<()>(move srv_task)
+                assert false
+                return
+            }
+            assert ji_pkt.header() == et_core.proto.TerminalPacketType.JumphostInit.to_u8()
+            let .Ok(decoded_ji) = try et_core.proto.InitialPayload.decode_compat(ji_pkt.payload()) else {
+                client_conn.close()
+                et_sys.posix.close_quiet(jump_fd)
+                handle.shutdown()
+                let _j: () = std.tasks.Task.join_ok<()>(move srv_task)
+                assert false
+                return
+            }
+            assert decoded_ji.jumphost == .Some(true)
+            assert decoded_ji.no_pty == .Some(true)
+            assert decoded_ji.command == .Some("cat")
+
+            // Jumphost replies STARTUP_STATUS OK + JumphostInit carrying InitialResponse OK
+            assert (try et_net.local_ipc.write_local_packet_deadline(
+                jump_fd,
+                et_net.local_ipc.status_packet(et_net.local_ipc.STARTUP_STATUS, .None),
+                dl,
+            )).is_ok()
+            let ok_ir: et_core.proto.InitialResponse = et_core.proto.InitialResponse {}
+            assert (try et_net.local_ipc.write_local_packet_deadline(
+                jump_fd,
+                et_core.packet.Packet.new(
+                    et_core.proto.TerminalPacketType.JumphostInit.to_u8(),
+                    ok_ir.encode(),
+                ),
+                dl,
+            )).is_ok()
+
+            let .Ok(ir_pkt) = try client_conn.read_packet_until(dl) else {
+                client_conn.close()
+                et_sys.posix.close_quiet(jump_fd)
+                handle.shutdown()
+                let _j: () = std.tasks.Task.join_ok<()>(move srv_task)
+                assert false
+                return
+            }
+            let .Ok(ir_dec) = try et_net.handshake.decode_initial_response_packet(ir_pkt) else {
+                client_conn.close()
+                et_sys.posix.close_quiet(jump_fd)
+                handle.shutdown()
+                let _j: () = std.tasks.Task.join_ok<()>(move srv_task)
+                assert false
+                return
+            }
+            assert ir_dec.error.is_none()
+            assert handle.wait_for_state(
+                TEST_ID_3,
+                et_server.session.SessionState.Active,
+                3_000_000_000u64,
+            )
+
+            // Send binary data containing Ctrl-C (0x03) and NUL (0x00) in jumphost no_pty mode
+            let bin_in: Vec<u8> = [0x00u8, 0x03u8, 0x1au8, 0x1cu8, 0xffu8, 0x42u8]
+            let bin_tb: et_core.proto.TerminalBuffer = et_core.proto.TerminalBuffer {
+                buffer: .Some(bin_in.clone()),
+                is_stderr: .None,
+            }
+            assert (try client_conn.write_packet_live_until(
+                et_core.proto.TerminalPacketType.TerminalBuffer.to_u8(),
+                bin_tb.encode(),
+                dl,
+            )).is_ok()
+
+            let .Ok(got_jump_pkt) = try et_net.local_ipc.read_local_packet_limited(
+                jump_fd,
+                et_net.local_ipc.MAX_LOCAL_PACKET_LEN,
+                .Some(dl),
+            ) else {
+                client_conn.close()
+                et_sys.posix.close_quiet(jump_fd)
+                handle.shutdown()
+                let _j: () = std.tasks.Task.join_ok<()>(move srv_task)
+                assert false
+                return
+            }
+            assert got_jump_pkt.header()
+                == et_core.proto.TerminalPacketType.TerminalBuffer.to_u8()
+            let .Ok(got_bin_tb) = try et_core.proto.TerminalBuffer.decode(got_jump_pkt.payload()) else {
+                client_conn.close()
+                et_sys.posix.close_quiet(jump_fd)
+                handle.shutdown()
+                let _j: () = std.tasks.Task.join_ok<()>(move srv_task)
+                assert false
+                return
+            }
+            assert got_bin_tb.buffer == .Some(bin_in.clone())
+
+            // Echo binary output back through jumphost bridge intact
+            assert (try et_net.local_ipc.write_local_packet_deadline(
+                jump_fd,
+                et_core.packet.Packet.new(
+                    et_core.proto.TerminalPacketType.TerminalBuffer.to_u8(),
+                    bin_tb.encode(),
+                ),
+                dl,
+            )).is_ok()
+            let .Ok(got_bin_out) = try read_next_terminal_buffer(mut client_conn, dl) else {
+                client_conn.close()
+                et_sys.posix.close_quiet(jump_fd)
+                handle.shutdown()
+                let _j: () = std.tasks.Task.join_ok<()>(move srv_task)
+                assert false
+                return
+            }
+            assert got_bin_out == bin_in
+
+            et_sys.posix.close_quiet(jump_fd)
+            client_conn.close()
+            assert handle.wait_disconnected(TEST_ID_3, 3_000_000_000u64)
+            assert handle.wait_handler_count(0u64, 3_000_000_000u64)
+
+            handle.shutdown()
+            let _done: () = std.tasks.Task.join_ok<()>(move srv_task)
+        }
+
+        std.sync.Channel.close_drain<et_server.runtime.Runtime>(move rt_ch, { move r => r.close() })
+        handle.release()
+    }
+}
+
+test "registry+session: 1802f33 preserves STARTUP_STATUS and defers Starting disconnect for fast-exiting terminal" {
+    provide { std.sys.Host, std.os.Libc, et_sys.posix.EtSys } {
+        let .Ok(registry) = try et_server.registry.Registry.new() else {
+            assert false
+            return
+        }
+        defer registry.close_all()
+
+        let .Ok((a_fd, b_fd)) = try unix_pair_raw() else {
+            assert false
+            return
+        }
+        defer et_sys.posix.close_quiet(b_fd)
+
+        let peer: et_net.local_ipc.PeerCreds = et_net.local_ipc.PeerCreds {
+            uid: 1000u32,
+            gid: 1000u32,
+            pid: .Some(77i32),
+        }
+        let uinfo: et_core.proto.TerminalUserInfo = make_user_info(TEST_ID_1, TEST_PASSKEY_1, true, true)
+        let .Ok(out) = try registry.register(uinfo, peer, a_fd) else {
+            et_sys.posix.close_quiet(a_fd)
+            assert false
+            return
+        }
+        let ident: et_server.registry.RegistrationIdentity = out.registration.identity()
+
+        // Mark Ready, then remove registration (simulating fast-exiting terminal EOF on router)
+        assert registry.set_startup_status(ident.clone(), et_server.registry.StartupStatus.Ready)
+        assert registry.startup_completed(ident)
+        assert registry.remove_identity(ident.clone(), 1_000_000_000u64)
+        assert !registry.contains_identity(ident)
+        // 1802f33: startup_status & startup_completed remain preserved after immediate removal
+        assert registry.startup_status(ident) == .Some(et_server.registry.StartupStatus.Ready)
+        assert registry.startup_completed(ident)
+
+        // SessionTable: disconnect_registration with defer_starting=true keeps Starting alive
+        // and activate() succeeds returning detached=true instead of ObsoleteRegistration.
+        let .Ok(table) = try et_server.session.SessionTable.new() else {
+            assert false
+            return
+        }
+        let .Some(key) = et_core.keys.passkey_to_key(TEST_PASSKEY_1) else {
+            table.close_all()
+            assert false
+            return
+        }
+        if move table.note_registered(ident) is .Some(h) { h.release() }
+        let .Ok(cl) = try table.claim(ident, -1i32, true) else {
+            table.close_all()
+            assert false
+            return
+        }
+        match move cl {
+            .New { identity: _, replaced } => {
+                if move replaced is .Some(h) { h.release() }
+            }
+            .Returning { session } => {
+                session.release()
+                table.close_all()
+                assert false
+                return
+            }
+        }
+        let disc_h: Option<et_server.session.ActiveSessionHandle> =
+            table.disconnect_registration(ident, true)
+        assert disc_h.is_none()
+        if move disc_h is .Some(h) { h.release() }
+        assert table.state(TEST_ID_1) == .Some(et_server.session.SessionState.Starting)
+
+        let .Ok((c_fd, s_fd)) = try tcp_loopback_pair() else {
+            table.close_all()
+            assert false
+            return
+        }
+        defer et_sys.posix.close_quiet(c_fd)
+        let conn: et_net.connection.Connection = et_net.connection.Connection.new_server_raw(s_fd, key)
+        let .Ok(active) = try et_server.session.ActiveSessionHandle.new(move conn, .None, true) else {
+            table.close_all()
+            assert false
+            return
+        }
+        let act_res: Result<bool, et_server.session.SessionError> =
+            try table.activate(ident, active.share())
+        assert act_res == .Ok(true)
+        assert table.state(TEST_ID_1).is_none()
+        active.release()
+        table.close_all()
+    }
+}
+
+test "runtime: reverse SSH_AUTH_SOCK auto-allocated 0700 Unix socket and fast-exiting terminal delivery" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, et_sys.posix.EtSys, et_sys.sodium.Sodium } {
+        let .Some(key) = et_core.keys.passkey_to_key(TEST_PASSKEY_2) else {
+            assert false
+            return
+        }
+        let .Ok(dir) = try make_temp_dir("runtime_agent_fast") else {
+            assert false
+            return
+        }
+        let router_path: str = "$dir/etserver.sock"
+        defer cleanup_path_quiet(et_net.local_ipc.capability_path(router_path))
+        defer cleanup_path_quiet(router_path)
+        defer cleanup_path_quiet(dir)
+
+        let cfg: et_server.runtime.ServerConfig = et_server.runtime.ServerConfig {
+            port: 0u16,
+            bind_ip: .Some("127.0.0.1"),
+            router_path: .Some(router_path.clone()),
+            xauthority_dir: .Some(dir.clone()),
+        }
+        let .Ok((rt, handle)) = try et_server.bind(cfg) else {
+            assert false
+            return
+        }
+        let srv_addr: std.sys.SocketAddr = handle.local_addr()
+        let rt_ch: std.sync.Channel<et_server.runtime.Runtime> =
+            std.sync.Channel.new<et_server.runtime.Runtime>(1u64)
+        match rt_ch.try_send(move rt) {
+            .Ok(_) => {}
+            .Err(.Full { item }) => {
+                item.close()
+                std.sync.Channel.close_drain<et_server.runtime.Runtime>(move rt_ch, { move r => r.close() })
+                handle.release()
+                assert false
+                return
+            }
+            .Err(.Closed { item }) => {
+                item.close()
+                std.sync.Channel.close_drain<et_server.runtime.Runtime>(move rt_ch, { move r => r.close() })
+                handle.release()
+                assert false
+                return
+            }
+        }
+
+        scope {
+            let srv_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                if (try rt_ch.recv()) is .Ok(srv_rt) {
+                    srv_rt.run()
+                }
+            }
+
+            let .Ok(term_obj) = try et_net.local_ipc.connect_unix(router_path) else {
+                handle.shutdown()
+                let _j: () = std.tasks.Task.join_ok<()>(move srv_task)
+                assert false
+                return
+            }
+            let term_fd: i32 = std.os.into_raw(move term_obj)
+            let dl: u64 = et_net.deadline_after(std.perf.now_ns(), 5_000_000_000u64)
+            let uinfo: et_core.proto.TerminalUserInfo = make_user_info(TEST_ID_2, TEST_PASSKEY_2, true, true)
+            assert (try et_net.local_ipc.write_local_packet_deadline(
+                term_fd,
+                et_core.packet.Packet.new(
+                    et_core.proto.TerminalPacketType.TerminalUserInfo.to_u8(),
+                    uinfo.encode(),
+                ),
+                dl,
+            )).is_ok()
+            let .Ok(_reg_ack) = try et_net.local_ipc.read_local_packet_limited(
+                term_fd,
+                et_net.local_ipc.MAX_REGISTRATION_LEN,
+                .Some(dl),
+            ) else {
+                et_sys.posix.close_quiet(term_fd)
+                handle.shutdown()
+                let _j: () = std.tasks.Task.join_ok<()>(move srv_task)
+                assert false
+                return
+            }
+            assert handle.wait_registered(TEST_ID_2, 3_000_000_000u64)
+
+            let .Ok(cli_obj) = try std.sys.Net.connect(srv_addr, .None) else {
+                et_sys.posix.close_quiet(term_fd)
+                handle.shutdown()
+                let _j: () = std.tasks.Task.join_ok<()>(move srv_task)
+                assert false
+                return
+            }
+            let cli_fd: i32 = std.os.into_raw(move cli_obj)
+            let .Ok(hs) = try et_net.handshake.client_handshake(cli_fd, TEST_ID_2, key, false, dl) else {
+                et_sys.posix.close_quiet(cli_fd)
+                et_sys.posix.close_quiet(term_fd)
+                handle.shutdown()
+                let _j: () = std.tasks.Task.join_ok<()>(move srv_task)
+                assert false
+                return
+            }
+            assert hs.status == .Some(et_core.proto.ConnectStatus.NewClient.to_i32())
+
+            let client_conn: et_net.connection.Connection =
+                et_net.connection.Connection.new_client_raw(cli_fd, key)
+            let rev_tunnels: Vec<et_core.proto.PortForwardSourceRequest> =
+                Vec.new<et_core.proto.PortForwardSourceRequest>()
+            rev_tunnels.push(et_core.proto.PortForwardSourceRequest {
+                source: .None,
+                destination: .Some(et_core.proto.SocketEndpoint {
+                    name: .Some("/tmp/fake-local-agent.sock"),
+                    port: .None,
+                }),
+                environmentvariable: .Some("SSH_AUTH_SOCK"),
+            })
+            let init_payload: et_core.proto.InitialPayload = et_core.proto.InitialPayload {
+                jumphost: .Some(false),
+                reversetunnels: move rev_tunnels,
+                no_pty: .Some(true),
+                command: .Some("echo FAST_EXIT_OK"),
+                supports_exit_status: .Some(true),
+            }
+            let init_pkt: et_core.packet.Packet =
+                et_net.handshake.encode_initial_payload_packet(init_payload)
+            assert (try client_conn.write_packet_live_until(init_pkt.header(), init_pkt.payload(), dl)).is_ok()
+
+            // Verify TermInit received auto-allocated SSH_AUTH_SOCK inside private 0700 dir
+            let .Ok(ti_pkt) = try et_net.local_ipc.read_local_packet_limited(
+                term_fd,
+                et_net.local_ipc.MAX_LOCAL_PACKET_LEN,
+                .Some(dl),
+            ) else {
+                client_conn.close()
+                et_sys.posix.close_quiet(term_fd)
+                handle.shutdown()
+                let _j: () = std.tasks.Task.join_ok<()>(move srv_task)
+                assert false
+                return
+            }
+            let .Ok(decoded_ti) = try et_core.proto.TermInit.decode(ti_pkt.payload()) else {
+                client_conn.close()
+                et_sys.posix.close_quiet(term_fd)
+                handle.shutdown()
+                let _j: () = std.tasks.Task.join_ok<()>(move srv_task)
+                assert false
+                return
+            }
+            let found_agent: Option<str> = .None
+            let ei: u64 = 0u64
+            while ei < decoded_ti.environmentnames.len() {
+                if decoded_ti.environmentnames[ei] == "SSH_AUTH_SOCK" {
+                    found_agent = .Some(decoded_ti.environmentvalues[ei].clone())
+                }
+                ei += 1u64
+            }
+            let .Some(agent_path) = found_agent else {
+                client_conn.close()
+                et_sys.posix.close_quiet(term_fd)
+                handle.shutdown()
+                let _j: () = std.tasks.Task.join_ok<()>(move srv_task)
+                assert false
+                return
+            }
+            assert agent_path.contains("et_forward_sock_")
+            assert agent_path.ends_with("/sock")
+
+            // Fast-exiting terminal: immediately write STARTUP_STATUS OK + output + exit 42 + CLOSE!
+            assert (try et_net.local_ipc.write_local_packet_deadline(
+                term_fd,
+                et_net.local_ipc.status_packet(et_net.local_ipc.STARTUP_STATUS, .None),
+                dl,
+            )).is_ok()
+            let fast_tb: et_core.proto.TerminalBuffer = et_core.proto.TerminalBuffer {
+                buffer: .Some(std.bytes.of_str("FAST_EXIT_OK\n")),
+                is_stderr: .None,
+            }
+            assert (try et_net.local_ipc.write_local_packet_deadline(
+                term_fd,
+                et_core.packet.Packet.new(
+                    et_core.proto.TerminalPacketType.TerminalBuffer.to_u8(),
+                    fast_tb.encode(),
+                ),
+                dl,
+            )).is_ok()
+            let fast_es: et_core.proto.TerminalExitStatus = et_core.proto.TerminalExitStatus {
+                exitcode: .Some(42i32),
+            }
+            assert (try et_net.local_ipc.write_local_packet_deadline(
+                term_fd,
+                et_core.packet.Packet.new(
+                    et_core.proto.TerminalPacketType.TerminalExitStatus.to_u8(),
+                    fast_es.encode(),
+                ),
+                dl,
+            )).is_ok()
+            et_sys.posix.close_quiet(term_fd)
+
+            // Client must still receive InitialResponse OK, FAST_EXIT_OK\n, and exit code 42!
+            let .Ok(ir_pkt) = try client_conn.read_packet_until(dl) else {
+                client_conn.close()
+                handle.shutdown()
+                let _j: () = std.tasks.Task.join_ok<()>(move srv_task)
+                assert false
+                return
+            }
+            let .Ok(ir_dec) = try et_net.handshake.decode_initial_response_packet(ir_pkt) else {
+                client_conn.close()
+                handle.shutdown()
+                let _j: () = std.tasks.Task.join_ok<()>(move srv_task)
+                assert false
+                return
+            }
+            assert ir_dec.error.is_none()
+
+            let got_output: Vec<u8> = Vec.new<u8>()
+            let got_exit: Option<i32> = .None
+            let tries: u64 = 0u64
+            while tries < 16u64 {
+                let pr = try client_conn.read_packet_until(dl)
+                match move pr {
+                    .Ok(p) => {
+                        let h: u8 = p.header()
+                        if h == et_core.proto.TerminalPacketType.TerminalBuffer.to_u8() {
+                            if (try et_core.proto.TerminalBuffer.decode(p.payload())) is .Ok(tb) {
+                                if tb.buffer is .Some(b) {
+                                    got_output.push_bytes(b)
+                                }
+                            }
+                        } else if h == et_core.proto.TerminalPacketType.TerminalExitStatus.to_u8() {
+                            if (try et_core.proto.TerminalExitStatus.decode(p.payload())) is .Ok(es) {
+                                got_exit = es.exitcode
+                            }
+                        }
+                        if got_output.len() >= 13u64 && got_exit.is_some() {
+                            break
+                        }
+                    }
+                    .Err(_) => break,
+                }
+                tries += 1u64
+            }
+            assert got_output == std.bytes.of_str("FAST_EXIT_OK\n")
+            assert got_exit == .Some(42i32)
+
+            client_conn.close()
+            assert handle.wait_handler_count(0u64, 3_000_000_000u64)
+
+            handle.shutdown()
+            let _done: () = std.tasks.Task.join_ok<()>(move srv_task)
+        }
+
+        std.sync.Channel.close_drain<et_server.runtime.Runtime>(move rt_ch, { move r => r.close() })
+        handle.release()
+    }
+}
+
+test "runtime: backpressure burst + mid-stream reconnect preserves exact bytes without drop or duplication" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, et_sys.posix.EtSys, et_sys.sodium.Sodium } {
+        let .Some(key) = et_core.keys.passkey_to_key(TEST_PASSKEY_1) else {
+            assert false
+            return
+        }
+        let .Ok(dir) = try make_temp_dir("runtime_bp_reconnect") else {
+            assert false
+            return
+        }
+        let router_path: str = "$dir/etserver.sock"
+        defer cleanup_path_quiet(et_net.local_ipc.capability_path(router_path))
+        defer cleanup_path_quiet(router_path)
+        defer cleanup_path_quiet(dir)
+
+        let cfg: et_server.runtime.ServerConfig = et_server.runtime.ServerConfig {
+            port: 0u16,
+            bind_ip: .Some("127.0.0.1"),
+            router_path: .Some(router_path.clone()),
+            xauthority_dir: .Some(dir.clone()),
+        }
+        let .Ok((rt, handle)) = try et_server.bind(cfg) else {
+            assert false
+            return
+        }
+        let srv_addr: std.sys.SocketAddr = handle.local_addr()
+        let rt_ch: std.sync.Channel<et_server.runtime.Runtime> =
+            std.sync.Channel.new<et_server.runtime.Runtime>(1u64)
+        match rt_ch.try_send(move rt) {
+            .Ok(_) => {}
+            .Err(.Full { item }) => {
+                item.close()
+                std.sync.Channel.close_drain<et_server.runtime.Runtime>(move rt_ch, { move r => r.close() })
+                handle.release()
+                assert false
+                return
+            }
+            .Err(.Closed { item }) => {
+                item.close()
+                std.sync.Channel.close_drain<et_server.runtime.Runtime>(move rt_ch, { move r => r.close() })
+                handle.release()
+                assert false
+                return
+            }
+        }
+
+        let chunk_size: u64 = 16_384u64
+        let chunk_count: u64 = 128u64
+        let expected_total: u64 = chunk_size * chunk_count
+
+        scope {
+            let srv_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                if (try rt_ch.recv()) is .Ok(srv_rt) {
+                    srv_rt.run()
+                }
+            }
+
+            let dl: u64 = et_net.deadline_after(std.perf.now_ns(), 30_000_000_000u64)
+            let .Ok(term_obj) = try et_net.local_ipc.connect_unix(router_path) else {
+                handle.shutdown()
+                let _j: () = std.tasks.Task.join_ok<()>(move srv_task)
+                assert false
+                return
+            }
+            let term_fd: i32 = std.os.into_raw(move term_obj)
+            let uinfo: et_core.proto.TerminalUserInfo =
+                make_user_info(TEST_ID_1, TEST_PASSKEY_1, true, true)
+            assert (try et_net.local_ipc.write_local_packet_deadline(
+                term_fd,
+                et_core.packet.Packet.new(
+                    et_core.proto.TerminalPacketType.TerminalUserInfo.to_u8(),
+                    uinfo.encode(),
+                ),
+                dl,
+            )).is_ok()
+            let .Ok(rack) = try et_net.local_ipc.read_local_packet_limited(
+                term_fd,
+                et_net.local_ipc.MAX_REGISTRATION_LEN,
+                .Some(dl),
+            ) else {
+                et_sys.posix.close_quiet(term_fd)
+                handle.shutdown()
+                let _j: () = std.tasks.Task.join_ok<()>(move srv_task)
+                assert false
+                return
+            }
+            assert (try et_net.local_ipc.parse_registration_status(rack)).is_ok()
+            assert handle.wait_registered(TEST_ID_1, 5_000_000_000u64)
+
+            let .Ok(cli_obj) = try std.sys.Net.connect(srv_addr, .None) else {
+                et_sys.posix.close_quiet(term_fd)
+                handle.shutdown()
+                let _j: () = std.tasks.Task.join_ok<()>(move srv_task)
+                assert false
+                return
+            }
+            let cli_fd: i32 = std.os.into_raw(move cli_obj)
+            let .Ok(hs) = try et_net.handshake.client_handshake(cli_fd, TEST_ID_1, key, false, dl) else {
+                et_sys.posix.close_quiet(cli_fd)
+                et_sys.posix.close_quiet(term_fd)
+                handle.shutdown()
+                let _j: () = std.tasks.Task.join_ok<()>(move srv_task)
+                assert false
+                return
+            }
+            assert hs.status == .Some(et_core.proto.ConnectStatus.NewClient.to_i32())
+
+            let client_conn: et_net.connection.Connection =
+                et_net.connection.Connection.new_client_raw(cli_fd, key)
+            let init_payload: et_core.proto.InitialPayload = et_core.proto.InitialPayload {
+                jumphost: .Some(false),
+                no_pty: .Some(true),
+                command: .Some("cat"),
+                flowcontrol: .Some(et_core.proto.FlowControlMode.Backpressure.to_i32()),
+                supports_exit_status: .Some(true),
+            }
+            let init_pkt: et_core.packet.Packet =
+                et_net.handshake.encode_initial_payload_packet(init_payload)
+            assert (try client_conn.write_packet_live_until(init_pkt.header(), init_pkt.payload(), dl)).is_ok()
+
+            let .Ok(_ti) = try et_net.local_ipc.read_local_packet_limited(
+                term_fd,
+                et_net.local_ipc.MAX_LOCAL_PACKET_LEN,
+                .Some(dl),
+            ) else {
+                client_conn.close()
+                et_sys.posix.close_quiet(term_fd)
+                handle.shutdown()
+                let _j: () = std.tasks.Task.join_ok<()>(move srv_task)
+                assert false
+                return
+            }
+            assert (try et_net.local_ipc.write_local_packet_deadline(
+                term_fd,
+                et_net.local_ipc.status_packet(et_net.local_ipc.STARTUP_STATUS, .None),
+                dl,
+            )).is_ok()
+
+            let .Ok(ir_pkt) = try client_conn.read_packet_until(dl) else {
+                client_conn.close()
+                et_sys.posix.close_quiet(term_fd)
+                handle.shutdown()
+                let _j: () = std.tasks.Task.join_ok<()>(move srv_task)
+                assert false
+                return
+            }
+            let .Ok(ir_dec) = try et_net.handshake.decode_initial_response_packet(ir_pkt) else {
+                client_conn.close()
+                et_sys.posix.close_quiet(term_fd)
+                handle.shutdown()
+                let _j: () = std.tasks.Task.join_ok<()>(move srv_task)
+                assert false
+                return
+            }
+            assert ir_dec.error.is_none()
+
+            // Fork terminal producer writing 128 x 16 KiB chunks (2 MiB) into a 64 KiB
+            // Backpressure OutputQueue, followed by TerminalExitStatus(0) + close.
+            let prod_task: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                let prod_dl: u64 = et_net.deadline_after(std.perf.now_ns(), 30_000_000_000u64)
+                let ok: bool = true
+                let ci: u64 = 0u64
+                while ci < chunk_count {
+                    let payload: Vec<u8> = Vec.filled<u8>(chunk_size, ((ci * 37u64 + 13u64) % 251u64).to_u8())
+                    payload[0u64] = (ci & 0xFFu64).to_u8()
+                    payload[1u64] = ((ci >> 8u64) & 0xFFu64).to_u8()
+                    payload[2u64] = ((ci >> 16u64) & 0xFFu64).to_u8()
+                    payload[3u64] = ((ci >> 24u64) & 0xFFu64).to_u8()
+                    let tb: et_core.proto.TerminalBuffer = et_core.proto.TerminalBuffer {
+                        buffer: .Some(move payload),
+                        is_stderr: .None,
+                    }
+                    let wr = try et_net.local_ipc.write_local_packet_deadline(
+                        term_fd,
+                        et_core.packet.Packet.new(
+                            et_core.proto.TerminalPacketType.TerminalBuffer.to_u8(),
+                            tb.encode(),
+                        ),
+                        prod_dl,
+                    )
+                    if wr.is_err() {
+                        ok = false
+                        break
+                    }
+                    ci += 1u64
+                }
+                if ok {
+                    let es: et_core.proto.TerminalExitStatus = et_core.proto.TerminalExitStatus {
+                        exitcode: .Some(0i32),
+                    }
+                    if (try et_net.local_ipc.write_local_packet_deadline(
+                        term_fd,
+                        et_core.packet.Packet.new(
+                            et_core.proto.TerminalPacketType.TerminalExitStatus.to_u8(),
+                            es.encode(),
+                        ),
+                        prod_dl,
+                    )).is_err() {
+                        ok = false
+                    }
+                }
+                et_sys.posix.close_quiet(term_fd)
+                ok
+            }
+
+            let got: Vec<u8> = Vec.with_capacity<u8>(expected_total)
+            let got_exit: Option<i32> = .None
+            let reconnected: bool = false
+
+            while got_exit.is_none() {
+                if !reconnected && got.len() >= 16u64 * chunk_size {
+                    reconnected = true
+                    // Drop TCP socket mid-burst while server queue & in_flight_client_pkt are hot!
+                    client_conn.close_socket()
+                    let .Ok(cli_obj2) = try std.sys.Net.connect(srv_addr, .None) else {
+                        assert false
+                        break
+                    }
+                    let cli_fd2: i32 = std.os.into_raw(move cli_obj2)
+                    let .Ok(ret_resp) = try et_net.handshake.client_handshake(
+                        cli_fd2,
+                        TEST_ID_1,
+                        key,
+                        false,
+                        dl,
+                    ) else {
+                        et_sys.posix.close_quiet(cli_fd2)
+                        assert false
+                        break
+                    }
+                    assert ret_resp.status == .Some(et_core.proto.ConnectStatus.ReturningClient.to_i32())
+                    let rec_res = try client_conn.recover_with_exchange(
+                        std.os.from_raw(cli_fd2),
+                        et_net.connection.DEFAULT_RECOVERY_TIMEOUT_NS,
+                        et_net.connection.RecoveryExchange.client(.None),
+                    )
+                    assert rec_res.is_ok()
+                }
+                let pr = try client_conn.read_packet_until(dl)
+                match move pr {
+                    .Ok(p) => {
+                        let h: u8 = p.header()
+                        if h == et_core.proto.TerminalPacketType.TerminalBuffer.to_u8() {
+                            if (try et_core.proto.TerminalBuffer.decode(p.payload())) is .Ok(tb) {
+                                if tb.buffer is .Some(b) {
+                                    got.push_bytes(b)
+                                }
+                            }
+                        } else if h == et_core.proto.TerminalPacketType.TerminalExitStatus.to_u8() {
+                            if (try et_core.proto.TerminalExitStatus.decode(p.payload())) is .Ok(es) {
+                                got_exit = es.exitcode
+                            }
+                        } else if h == et_core.proto.TerminalPacketType.KeepAlive.to_u8() {
+                            if et_core.keepalive.decode_ack(p.payload()) is .Some(seq) {
+                                client_conn.acknowledge_delivery(seq)
+                            }
+                        }
+                    }
+                    .Err(_) => break,
+                }
+            }
+
+            let prod_ok: bool = std.tasks.Task.join_ok<bool>(move prod_task)
+            assert prod_ok
+            assert reconnected
+            assert got_exit == .Some(0i32)
+            assert got.len() == expected_total
+
+            let vi: u64 = 0u64
+            while vi < chunk_count {
+                let off: u64 = vi * chunk_size
+                let tag: u64 = got[off].to_u64()
+                    | (got[off + 1u64].to_u64() << 8u64)
+                    | (got[off + 2u64].to_u64() << 16u64)
+                    | (got[off + 3u64].to_u64() << 24u64)
+                assert tag == vi
+                assert got[off + chunk_size - 1u64] == ((vi * 37u64 + 13u64) % 251u64).to_u8()
+                vi += 1u64
+            }
+
+            client_conn.close()
+            assert handle.wait_handler_count(0u64, 5_000_000_000u64)
+            handle.shutdown()
+            let _done: () = std.tasks.Task.join_ok<()>(move srv_task)
+        }
+
+        std.sync.Channel.close_drain<et_server.runtime.Runtime>(move rt_ch, { move r => r.close() })
+        handle.release()
+    }
+}

@@ -1,0 +1,668 @@
+/// SSH bootstrap builder, Windows `cmd.exe` remote-shell support (`--winserver` /
+/// `--remote-shell`), automatic Windows shell probe (`__ET_COMSPEC__%ComSpec%`),
+/// jumphost terminal-path guard, and `IDPASSKEY:<id>/<passkey>` marker scraper.
+namespace et_bin.bootstrap
+
+priv const SSH_BOOTSTRAP_TIMEOUT_NS: u64 = 75_000_000_000u64
+priv const SSH_PROBE_TIMEOUT_NS: u64 = 15_000_000_000u64
+pub const WINDOWS_SHELL_PROBE_SENTINEL: str = "__ET_COMSPEC__"
+
+@derive(Copy, std.Eq, std.Show)
+pub enum RemoteShell {
+    Posix,
+    Cmd,
+}
+
+@derive(std.Eq)
+pub struct BootstrapSpec {
+    pub ssh_target: str,
+    pub username: Option<str>,
+    pub ssh_port: Option<u16>,
+    pub identity_files: Vec<str>,
+    pub ssh_config: Option<str>,
+    pub no_ssh_config: bool,
+    pub ssh_options: Vec<str>,
+    pub cipher: Option<str>,
+    pub terminal_path: Option<str>,
+    pub serverfifo: Option<str>,
+    pub kill_other_sessions: bool,
+    pub verbose: u8,
+    pub jump: bool,
+    pub dsthost: Option<str>,
+    pub dstport: u16,
+    pub macserver: bool,
+    pub term: str,
+    pub remote_shell: RemoteShell = .Posix,
+    pub session_shell: Option<str> = .None,
+    pub jumphost: Option<str> = .None,
+    pub recorder_socket: Option<str> = .None,
+}
+
+@derive(std.Eq)
+pub struct BootstrapResult {
+    pub creds: et_core.keys.IdPasskey,
+    pub detected_shell: RemoteShell,
+    pub recorded_bind: Option<Vec<u8>> = .None,
+}
+
+/// Resolve the local SSH agent socket from an `ssh -G` dump, following OpenSSH
+/// `IdentityAgent` rules (`none`, `SSH_AUTH_SOCK`, `$VAR`, or an explicit path).
+pub fn identity_agent_socket(dump: str) -> Option<str> needs { std.sys.Env } {
+    let configured: Option<str> = .None
+    let n: u64 = dump.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || dump.byte(i) == 10u8 {
+            let line: str = dump[start..i].clone()
+            if line.ends_with("\r") && line.len() > 0u64 {
+                line = line[0u64..line.len() - 1u64].clone()
+            }
+            if line.starts_with("identityagent ") {
+                configured = .Some(line[14u64..line.len()].clone())
+                break
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    match configured {
+        .None => std.sys.Env.var("SSH_AUTH_SOCK"),
+        .Some(v) => {
+            if v == "SSH_AUTH_SOCK" {
+                std.sys.Env.var("SSH_AUTH_SOCK")
+            } else if v.is_empty() || v == "none" {
+                .None
+            } else if v.starts_with("$") {
+                let name: str = v[1u64..v.len()].clone()
+                if name.is_empty() { .None } else { std.sys.Env.var(name) }
+            } else {
+                .Some(v)
+            }
+        }
+    }
+}
+
+/// Return a copy of `spec` configured to route bootstrap `ssh` through the temporary
+/// session-bind recorder socket (first-option-wins `-oIdentityAgent=<sock>` + `-oControlMaster=no`).
+pub fn with_agent_recorder(spec: BootstrapSpec, socket_path: str) -> BootstrapSpec {
+    let out: BootstrapSpec = spec.clone()
+    out.recorder_socket = .Some(socket_path.clone())
+    out
+}
+
+/// POSIX single-quote escaping (`'` -> `'\''`).
+pub fn shell_quote(s: str) -> str {
+    let out: Vec<u8> = Vec.with_capacity<u8>(s.len() + 2u64)
+    out.push(39u8)
+    for i: u64 in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b == 39u8 {
+            out.push_bytes(std.bytes.of_str("'\\''"))
+        } else {
+            out.push(b)
+        }
+    }
+    out.push(39u8)
+    et_bin.sys.bytes_to_str_lossy(out)
+}
+
+/// Quote one argument for Windows `cmd.exe` (`"` -> `""`).
+pub fn cmd_quote(s: str) -> str {
+    let out: Vec<u8> = Vec.with_capacity<u8>(s.len() + 2u64)
+    out.push(34u8)
+    for i: u64 in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b == 34u8 {
+            out.push(34u8)
+            out.push(34u8)
+        } else {
+            out.push(b)
+        }
+    }
+    out.push(34u8)
+    et_bin.sys.bytes_to_str_lossy(out)
+}
+
+/// Validate that `s` is safe for an unquoted `cmd.exe` `echo` credential line.
+pub fn cmd_safe(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i: u64 in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        let ok: bool = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 47u8
+            || b == 95u8
+            || b == 45u8
+            || b == 46u8
+            || b == 43u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn terminal_is_etterminal(path: str) -> bool {
+    let base: str = path.clone()
+    if et_cli.rfind_byte(base, 47u8) is .Some(s) {
+        base = base[s + 1u64..base.len()].clone()
+    }
+    if et_cli.rfind_byte(base, 92u8) is .Some(bs) {
+        base = base[bs + 1u64..base.len()].clone()
+    }
+    let lower: str = std.text.ascii_lower_str(base)
+    lower == "etterminal" || lower == "etterminal.exe"
+}
+
+/// Destination-only Windows paths (`C:\...\et.exe`, `*.exe`) cannot run on a POSIX jumphost;
+/// omit them for the jumphost hop so the jumphost resolves `etterminal` via `PATH`.
+pub fn jump_terminal_path(
+    terminal_path: Option<str>,
+    destination_shell: RemoteShell,
+) -> Option<str> {
+    let .Some(p) = terminal_path else { return .None }
+    if p.is_empty() {
+        return .None
+    }
+    if destination_shell == .Cmd {
+        let lower: str = std.text.ascii_lower_str(p)
+        if et_cli.find_byte(p, 92u8).is_some() || lower.ends_with(".exe") {
+            return .None
+        }
+    }
+    .Some(p.clone())
+}
+
+/// Check whether `option` is a Control* or forced operational SSH option that must not
+/// override our bootstrap guards.
+pub fn is_forced_operational_option(option: str) -> bool {
+    let (key, _): (str, str) = et_cli.client.split_ssh_option(option)
+    let k: str = std.text.ascii_lower_str(key)
+    k == "controlmaster"
+        || k == "controlpath"
+        || k == "controlpersist"
+        || k == "clearallforwardings"
+        || k == "remotecommand"
+        || k == "permitlocalcommand"
+        || k == "sessiontype"
+}
+
+/// Validate host and user strings do not begin with `-` (SSH flag injection guard).
+pub fn validate_ssh_destination(host: str, user: Option<str>) fails { et_bin.sys.MsgError } {
+    if host.is_empty() || host.starts_with("-") {
+        fail et_bin.sys.msg_err("invalid SSH destination host")
+    }
+    if user is .Some(u) {
+        if u.starts_with("-") {
+            fail et_bin.sys.msg_err("invalid SSH destination user")
+        }
+    }
+}
+
+/// Build the remote POSIX command that invokes `etterminal` reading credentials from stdin.
+pub fn build_remote_command(spec: BootstrapSpec) -> str {
+    let bin: str = match spec.terminal_path {
+        .Some(p) => if p.is_empty() {
+            if spec.macserver { "/usr/local/bin/etterminal" } else { "etterminal" }
+        } else {
+            shell_quote(p)
+        },
+        .None => if spec.macserver {
+            "PATH=/opt/homebrew/bin:/usr/local/bin:$$PATH etterminal"
+        } else {
+            "etterminal"
+        },
+    }
+    let cmd: str = ""
+    if spec.kill_other_sessions {
+        cmd.push("pkill -u \"$$(id -un)\" 'etterminal' 2>/dev/null || true; sleep 0.5; ")
+    }
+    cmd.push("exec $bin")
+    cmd.push(" --verbose=${spec.verbose}")
+    if spec.serverfifo is .Some(fifo) {
+        cmd.push(" --serverfifo=${shell_quote(fifo)}")
+    }
+    if spec.jump {
+        cmd.push(" --jump")
+        if spec.dsthost is .Some(dh) {
+            cmd.push(" --dsthost=${shell_quote(dh)}")
+        }
+        cmd.push(" --dstport=${spec.dstport}")
+    }
+    cmd
+}
+
+/// Build the remote Windows `cmd.exe` bootstrap command (`et.exe terminal ...`).
+pub fn build_cmd_remote_command(
+    spec: BootstrapSpec,
+    creds: et_core.keys.IdPasskey,
+) -> str {
+    let terminal: str = match spec.terminal_path {
+        .Some(p) => if p.is_empty() { "et.exe" } else { p.clone() },
+        .None => "et.exe",
+    }
+    let input: str = "${creds.id}/${creds.passkey}_${spec.term}"
+    let cmd: str = ""
+    if spec.session_shell is .Some(sh) {
+        if !sh.is_empty() {
+            cmd.push("set \"ET_SHELL=$sh\" & ")
+        }
+    }
+    if spec.kill_other_sessions {
+        cmd.push("taskkill /F /FI \"USERNAME eq %USERNAME%\" /IM et.exe >nul 2>&1 & ")
+    }
+    cmd.push("echo $input| ${cmd_quote(terminal)}")
+    if !terminal_is_etterminal(terminal) {
+        cmd.push(" terminal")
+    }
+    cmd.push(" ${cmd_quote("--verbose=${spec.verbose}")}")
+    if spec.serverfifo is .Some(fifo) {
+        cmd.push(" ${cmd_quote("--serverfifo=$fifo")}")
+    }
+    cmd
+}
+
+/// Build the `ssh` argv for single-spawn bootstrap (operational guards always first,
+/// Control* and duplicate operational options filtered; never injects `--ssh-socket`).
+pub fn build_ssh_argv(spec: BootstrapSpec, remote_cmd: str) -> Vec<str> {
+    let argv: Vec<str> = Vec.new<str>()
+    argv.push("ssh")
+    // OpenSSH keeps the first value of an option; prepend IdentityAgent + ControlMaster=no
+    // when recording session-bind@openssh.com (#879) so config/--ssh-option cannot override it.
+    if spec.recorder_socket is .Some(rsock) {
+        argv.push("-oIdentityAgent=$rsock")
+        argv.push("-oControlMaster=no")
+    }
+    argv.push("-T")
+    if spec.no_ssh_config {
+        argv.push("-F")
+        argv.push("none")
+    } else if spec.ssh_config is .Some(cfg) {
+        argv.push("-F")
+        argv.push(cfg.clone())
+    }
+    if spec.jumphost is .Some(jh) {
+        argv.push("-J")
+        argv.push(jh.clone())
+    }
+    argv.push("-oClearAllForwardings=yes")
+    argv.push("-oRemoteCommand=none")
+    argv.push("-oPermitLocalCommand=no")
+    argv.push("-oSessionType=default")
+    if spec.ssh_port is .Some(p) {
+        argv.push("-p")
+        argv.push("${p}")
+    }
+    if spec.username is .Some(u) {
+        argv.push("-l")
+        argv.push(u.clone())
+    }
+    if spec.cipher is .Some(c) {
+        argv.push("-c")
+        argv.push(c.clone())
+    }
+    for i: u64 in 0u64..spec.identity_files.len() {
+        argv.push("-i")
+        argv.push(spec.identity_files[i].clone())
+    }
+    for i: u64 in 0u64..spec.ssh_options.len() {
+        let opt: str = spec.ssh_options[i].clone()
+        if !is_forced_operational_option(opt) {
+            argv.push("-o")
+            argv.push(opt)
+        }
+    }
+    argv.push("--")
+    argv.push(spec.ssh_target.clone())
+    argv.push(remote_cmd.clone())
+    argv
+}
+
+/// Build the credential-free SSH probe that distinguishes POSIX sh vs Windows `cmd.exe`.
+pub fn build_shell_probe_argv(spec: BootstrapSpec, batch_mode_guard: bool) -> Vec<str> {
+    let argv: Vec<str> = Vec.new<str>()
+    argv.push("ssh")
+    argv.push("-T")
+    if batch_mode_guard {
+        argv.push("-oBatchMode=yes")
+    }
+    if spec.no_ssh_config {
+        argv.push("-F")
+        argv.push("none")
+    } else if spec.ssh_config is .Some(cfg) {
+        argv.push("-F")
+        argv.push(cfg.clone())
+    }
+    if spec.jumphost is .Some(jh) {
+        argv.push("-J")
+        argv.push(jh.clone())
+    }
+    argv.push("-oClearAllForwardings=yes")
+    argv.push("-oRemoteCommand=none")
+    argv.push("-oPermitLocalCommand=no")
+    argv.push("-oSessionType=default")
+    argv.push("-oLogLevel=ERROR")
+    if spec.ssh_port is .Some(p) {
+        argv.push("-p")
+        argv.push("${p}")
+    }
+    if spec.username is .Some(u) {
+        argv.push("-l")
+        argv.push(u.clone())
+    }
+    if spec.cipher is .Some(c) {
+        argv.push("-c")
+        argv.push(c.clone())
+    }
+    for i: u64 in 0u64..spec.identity_files.len() {
+        argv.push("-i")
+        argv.push(spec.identity_files[i].clone())
+    }
+    for i: u64 in 0u64..spec.ssh_options.len() {
+        let opt: str = spec.ssh_options[i].clone()
+        if !is_forced_operational_option(opt) {
+            argv.push("-o")
+            argv.push(opt)
+        }
+    }
+    argv.push("--")
+    argv.push(spec.ssh_target.clone())
+    argv.push("echo ${WINDOWS_SHELL_PROBE_SENTINEL}%ComSpec%")
+    argv
+}
+
+/// Parse stdout of `echo __ET_COMSPEC__%ComSpec%` into `.Posix` or `.Cmd`.
+pub fn parse_shell_probe(output: str) -> Option<RemoteShell> {
+    let n: u64 = output.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if output.byte(i) == 10u8 {
+            let line: str = et_cli.trim_ascii(output[start..i].clone())
+            if line.starts_with(WINDOWS_SHELL_PROBE_SENTINEL) {
+                let val: str = line[WINDOWS_SHELL_PROBE_SENTINEL.len()..line.len()].clone()
+                if std.text.eq_ignore_ascii_case(val, "%ComSpec%") {
+                    return .Some(.Posix)
+                }
+                if std.text.ascii_lower_str(val).ends_with("cmd.exe") {
+                    return .Some(.Cmd)
+                }
+                return .None
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Extract `IDPASSKEY:<id>/<passkey>` from SSH stdout (ignoring MOTD/profile noise).
+/// Matches both line-anchored and embedded `IDPASSKEY:<16>/<32>` markers.
+pub fn parse_idpasskey_marker(output: str) -> Option<et_core.keys.IdPasskey> {
+    let marker: str = "IDPASSKEY:"
+    let mlen: u64 = marker.len()
+    let clen: u64 = 49u64
+    if output.len() < mlen + clen {
+        return .None
+    }
+    let limit: u64 = output.len() - (mlen + clen)
+    let i: u64 = 0u64
+    while i <= limit {
+        if output[i..i + mlen] == marker {
+            let body: str = output[i + mlen..i + mlen + clen].clone()
+            if et_core.keys.parse_id_passkey(body) is .Some(pair) {
+                return .Some(pair)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn run_once(
+    spec: BootstrapSpec,
+    creds: et_core.keys.IdPasskey,
+) -> Result<et_core.keys.IdPasskey, (i32, str)> needs {
+    et_bin.sys.EtBinSys,
+    et_sys.posix.EtSys,
+} {
+    let remote_cmd: str = ""
+    let stdin_opt: Option<Vec<u8>> = .None
+    if spec.remote_shell == .Cmd {
+        if !cmd_safe(spec.term) || !cmd_safe(creds.id) || !cmd_safe(creds.passkey) {
+            return .Err((-1i32, "Windows bootstrap requires alphanumeric TERM and credentials"))
+        }
+        remote_cmd = build_cmd_remote_command(spec, creds)
+        stdin_opt = .None
+    } else {
+        remote_cmd = build_remote_command(spec)
+        let stdin_line: str = "${creds.id}/${creds.passkey}_${spec.term}\n"
+        stdin_opt = .Some(std.bytes.of_str(stdin_line))
+    }
+
+    let argv: Vec<str> = build_ssh_argv(spec, remote_cmd)
+    let out: et_bin.sys.CaptureOutput = match stdin_opt {
+        .Some(sb) => match try et_bin.sys.run_command_capture(
+            argv,
+            .Some(sb),
+            SSH_BOOTSTRAP_TIMEOUT_NS,
+            65536u64,
+        ) {
+            .Ok(o) => move o,
+            .Err(e) => return .Err((-1i32, "failed to invoke ssh for bootstrap (errno ${e.errno_code})")),
+        },
+        .None => match try et_bin.sys.run_command_capture(
+            argv,
+            .None,
+            SSH_BOOTSTRAP_TIMEOUT_NS,
+            65536u64,
+        ) {
+            .Ok(o) => move o,
+            .Err(e) => return .Err((-1i32, "failed to invoke ssh for bootstrap (errno ${e.errno_code})")),
+        },
+    }
+
+    let stdout_str: str = et_bin.sys.bytes_to_str_lossy(out.stdout)
+    let stderr_str: str = et_bin.sys.bytes_to_str_lossy(out.stderr)
+    if parse_idpasskey_marker(stdout_str) is .Some(parsed) {
+        // C++ etterminal replaces provisional `XXX...` IDs with its own; accept either
+        // matching credentials or valid credentials returned by remote etterminal.
+        return .Ok(parsed)
+    }
+    let detail: str = et_cli.trim_ascii(stderr_str)
+    if !detail.is_empty() {
+        return .Err((out.exit_code, "SSH bootstrap failed (exit ${out.exit_code}): $detail"))
+    }
+    .Err((out.exit_code, "SSH bootstrap failed (exit ${out.exit_code}): missing IDPASSKEY marker"))
+}
+
+/// Execute SSH bootstrap with optional automatic Windows `cmd.exe` detection fallback
+/// when `auto_detect_shell` is true.
+pub fn run_ssh_bootstrap_auto(
+    spec: BootstrapSpec,
+    creds: et_core.keys.IdPasskey,
+    auto_detect_shell: bool,
+) -> BootstrapResult needs {
+    et_bin.sys.EtBinSys,
+    et_sys.posix.EtSys,
+} fails { et_bin.sys.MsgError } {
+    validate_ssh_destination(spec.ssh_target, spec.username)?
+    match run_once(spec, creds) {
+        .Ok(parsed) => BootstrapResult {
+            creds: move parsed,
+            detected_shell: spec.remote_shell,
+        },
+        .Err((exit_code, err_msg)) => {
+            if !auto_detect_shell || spec.jump || exit_code < 0i32 {
+                fail et_bin.sys.msg_err(err_msg)
+            }
+            // Probe remote login shell (add -oBatchMode=yes on exit 255 to avoid re-prompting).
+            let probe_argv: Vec<str> = build_shell_probe_argv(spec, exit_code == 255i32)
+            let probe_out: et_bin.sys.CaptureOutput = match try et_bin.sys.run_command_capture(
+                probe_argv,
+                .None,
+                SSH_PROBE_TIMEOUT_NS,
+                8192u64,
+            ) {
+                .Ok(o) => move o,
+                .Err(_) => fail et_bin.sys.msg_err(err_msg),
+            }
+            let probe_str: str = et_bin.sys.bytes_to_str_lossy(probe_out.stdout)
+            let .Some(probed) = parse_shell_probe(probe_str) else {
+                fail et_bin.sys.msg_err(err_msg)
+            }
+            if probed == spec.remote_shell {
+                fail et_bin.sys.msg_err(err_msg)
+            }
+            let retry_spec: BootstrapSpec = BootstrapSpec {
+                ssh_target: spec.ssh_target.clone(),
+                username: spec.username.clone(),
+                ssh_port: spec.ssh_port,
+                identity_files: spec.identity_files.clone(),
+                ssh_config: spec.ssh_config.clone(),
+                no_ssh_config: spec.no_ssh_config,
+                ssh_options: spec.ssh_options.clone(),
+                cipher: spec.cipher.clone(),
+                terminal_path: match spec.terminal_path {
+                    .Some(p) => .Some(p.clone()),
+                    .None => if probed == .Cmd { .Some("et.exe") } else { .None },
+                },
+                serverfifo: spec.serverfifo.clone(),
+                kill_other_sessions: spec.kill_other_sessions,
+                verbose: spec.verbose,
+                jump: spec.jump,
+                dsthost: spec.dsthost.clone(),
+                dstport: spec.dstport,
+                macserver: spec.macserver,
+                term: spec.term.clone(),
+                remote_shell: probed,
+                session_shell: spec.session_shell.clone(),
+                jumphost: spec.jumphost.clone(),
+                recorder_socket: spec.recorder_socket.clone(),
+            }
+            match run_once(retry_spec, creds) {
+                .Ok(parsed2) => BootstrapResult {
+                    creds: move parsed2,
+                    detected_shell: probed,
+                },
+                .Err((_, retry_err)) => fail et_bin.sys.msg_err(retry_err),
+            }
+        }
+    }
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct BootstrapCaptureOpts {
+    pub auto_detect_shell: bool,
+    pub capture_bind: bool,
+}
+
+/// Execute SSH bootstrap while recording the `session-bind@openssh.com` request from
+/// bootstrap `ssh` (`#879`/`#881`) whenever `opts.capture_bind` is true and `ssh_dump` is non-empty.
+pub fn run_ssh_bootstrap_capturing_auto(
+    spec: BootstrapSpec,
+    creds: et_core.keys.IdPasskey,
+    opts: BootstrapCaptureOpts,
+    ssh_dump: str,
+) -> BootstrapResult needs {
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Env,
+    std.os.Libc,
+    std.tasks.Tasks,
+    et_sys.posix.EtSys,
+    et_bin.sys.EtBinSys,
+} fails { et_bin.sys.MsgError } {
+    if !opts.capture_bind || et_cli.trim_ascii(ssh_dump).is_empty() || std.os.target() is .Windows {
+        return run_ssh_bootstrap_auto(spec, creds, opts.auto_detect_shell)?
+    }
+    let upstream: str = match identity_agent_socket(ssh_dump) {
+        .Some(p) => p,
+        .None => "",
+    }
+    let open_res: Result<(et_net.ssh_agent_recorder.RecorderHandle, et_net.ssh_agent_recorder.RecorderWorker), et_net.ssh_agent_recorder.RecorderError> =
+        try et_net.ssh_agent_recorder.open(upstream)
+    match move open_res {
+        .Err(_) => run_ssh_bootstrap_auto(spec, creds, opts.auto_detect_shell)?,
+        .Ok((handle, worker)) => {
+            let rec_spec: BootstrapSpec = with_agent_recorder(spec, handle.socket_path)
+            let boot_res: Result<BootstrapResult, et_bin.sys.MsgError> =
+                .Err(et_bin.sys.msg_err("bootstrap did not run"))
+            let w_ch: std.sync.Channel<et_net.ssh_agent_recorder.RecorderWorker> =
+                std.sync.Channel.new<et_net.ssh_agent_recorder.RecorderWorker>(1u64)
+            match w_ch.try_send(move worker) {
+                .Ok(_) => {}
+                .Err(.Full { item }) => et_net.ssh_agent_recorder.drop_worker(move item),
+                .Err(.Closed { item }) => et_net.ssh_agent_recorder.drop_worker(move item),
+            }
+            scope {
+                let rec_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    if (try w_ch.recv()) is .Ok(w) {
+                        et_net.ssh_agent_recorder.serve_worker(move w)
+                    }
+                }
+                boot_res = try run_ssh_bootstrap_auto(rec_spec, creds, opts.auto_detect_shell)
+                handle.request_stop()
+                let _j: () = rec_task.join_ok()
+            }
+            std.sync.Channel.close_drain<et_net.ssh_agent_recorder.RecorderWorker>(
+                move w_ch,
+                { move w => et_net.ssh_agent_recorder.drop_worker(move w) },
+            )
+            let bind: Option<Vec<u8>> = handle.finish()
+            match move boot_res {
+                .Ok(br) => BootstrapResult {
+                    creds: br.creds,
+                    detected_shell: br.detected_shell,
+                    recorded_bind: move bind,
+                },
+                .Err(e) => fail e,
+            }
+        }
+    }
+}
+
+/// Execute single-attempt SSH bootstrap while optionally recording `session-bind@openssh.com`
+/// (used for jumphost bootstrap).
+pub fn run_ssh_bootstrap_capturing(
+    spec: BootstrapSpec,
+    creds: et_core.keys.IdPasskey,
+    capture_bind: bool,
+    ssh_dump: str,
+) -> (et_core.keys.IdPasskey, Option<Vec<u8>>) needs {
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Env,
+    std.os.Libc,
+    std.tasks.Tasks,
+    et_sys.posix.EtSys,
+    et_bin.sys.EtBinSys,
+} fails { et_bin.sys.MsgError } {
+    let br: BootstrapResult = run_ssh_bootstrap_capturing_auto(
+        spec,
+        creds,
+        BootstrapCaptureOpts { auto_detect_shell: false, capture_bind },
+        ssh_dump,
+    )?
+    (br.creds, br.recorded_bind)
+}
+
+/// Convenience wrapper preserving the simple signature for unit tests.
+pub fn run_ssh_bootstrap(
+    spec: BootstrapSpec,
+    creds: et_core.keys.IdPasskey,
+) -> et_core.keys.IdPasskey needs {
+    et_bin.sys.EtBinSys,
+    et_sys.posix.EtSys,
+} fails { et_bin.sys.MsgError } {
+    let res: BootstrapResult = run_ssh_bootstrap_auto(spec, creds, false)?
+    res.creds
+}

@@ -1,0 +1,10 @@
+Package {
+    name: "et_core"
+    deps: [
+        Dep {
+            name: "et_sys"
+            source: .Path { path: "../et_sys" }
+            allow_ffi: true
+        }
+    ]
+}

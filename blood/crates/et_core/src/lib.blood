@@ -1,0 +1,9 @@
+/// Protocol constants for EternalTerminal protocol v6.
+namespace et_core
+
+pub const PROTOCOL_VERSION: i32 = 6i32
+/// `--kill` rides in `TERMINAL_INFO` so older peers ignore it.
+pub const SESSION_KILL_COMMAND_VERSION: i32 = 1i32
+pub const SESSION_KILL_ACK: str = "ET_SESSION_KILLED_V1"
+/// Unknown ids get `RETRY_LATER` for 60 seconds after etserver starts.
+pub const RECOVERY_GRACE_NS: u64 = 60_000_000_000u64

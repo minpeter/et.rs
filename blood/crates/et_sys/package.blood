@@ -1,0 +1,24 @@
+Package {
+    name: "et_sys"
+    ffi: Ffi {
+        symbols: [
+            "sodium_init",
+            "crypto_secretbox_easy",
+            "crypto_secretbox_open_easy",
+            "crypto_generichash",
+            "sodium_memcmp",
+            "et_sys_*",
+        ]
+        common: Link {
+            c_sources: ["c/et_sys.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+        }
+        linux: Link {
+            libs: ["sodium"]
+        }
+        macos: Link {
+            libs: ["sodium"]
+            ld_flags: ["-L/opt/homebrew/lib", "-L/usr/local/lib"]
+        }
+    }
+}

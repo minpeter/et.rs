@@ -1,0 +1,559 @@
+/// ET v6 connect handshake (legacy + challenge/ConnectAuth + resetProof + #936 software IDs)
+/// and InitialPayload / InitialResponse helpers.
+namespace et_net.handshake
+
+/// Max length for pre-auth/handshake protos (ConnectRequest, ConnectResponse, SequenceHeader).
+/// Matches EternalTerminal `MAX_HANDSHAKE_PROTO_LENGTH` (#784).
+pub const MAX_HANDSHAKE_PROTO_LEN: i64 = 4i64 * 1024i64
+/// Default handshake deadline (5 seconds).
+pub const HANDSHAKE_TIMEOUT_NS: u64 = 5_000_000_000u64
+/// Software identifier sent in `ConnectRequest.clientSoftware` & `ConnectResponse.serverSoftware` (#936).
+pub const SOFTWARE: str = "et.blood/0.1.0"
+
+priv const MAX_SOFTWARE_LOG_BYTES: u64 = 128u64
+
+@derive(std.Eq, std.Show, Copy)
+pub enum HandshakeError {
+    Framing { err: et_net.framing_io.FramingError },
+    Wire { err: et_core.wire.WireError },
+    Proof { err: et_core.crypto.ProofError },
+    LegacyReattachUnsupported,
+    InvalidChallenge,
+    InvalidResetSalt,
+    InvalidResetProof,
+    InvalidAuthProof,
+    MismatchedProtocol,
+    UnexpectedPacketHeader,
+    Random { err: std.os.Errno },
+}
+
+/// Outcome of a server-side authenticated handshake.
+@derive(std.Eq)
+pub struct ServerAuthOutcome {
+    pub request: et_core.proto.ConnectRequest,
+    pub challenge: Option<Vec<u8>>,
+    pub authenticated: bool,
+    pub reset_intent: bool,
+}
+
+/// Bound a peer-supplied software identifier for a log line (`softwareForLog`, #936):
+/// absent or empty -> `"unknown"`, at most 128 bytes kept, bytes outside `0x20..0x7f`
+/// replaced with `'?'`, and truncation appends `"..."`.
+pub fn software_for_log(software: Option<[u8]>) -> str {
+    let bytes: [u8] = match software {
+        .Some(b) => b,
+        .None => return "unknown",
+    }
+    if bytes.len == 0u64 {
+        return "unknown"
+    }
+    let keep: u64 = std.num.min<u64>(bytes.len, MAX_SOFTWARE_LOG_BYTES)
+    let truncated: bool = bytes.len > MAX_SOFTWARE_LOG_BYTES
+    let cap: u64 = if truncated { keep + 3u64 } else { keep }
+    let out: Vec<u8> = Vec.with_capacity<u8>(cap)
+    let i: u64 = 0u64
+    while i < keep {
+        let b: u8 = bytes[i]
+        if b >= 0x20u8 && b < 0x7fu8 {
+            out.push(b)
+        } else {
+            out.push(63u8) // '?'
+        }
+        i += 1u64
+    }
+    if truncated {
+        out.push(46u8)
+        out.push(46u8)
+        out.push(46u8)
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(out.len())
+    buf.push_bytes(out)
+    buf.into_str_lossy()
+}
+
+/// Convenience overload accepting `Option<Vec<u8>>` directly from `ConnectRequest`/`ConnectResponse`.
+pub fn software_vec_for_log(software: Option<Vec<u8>>) -> str {
+    match software {
+        .Some(v) => software_for_log(.Some(v.view_of())),
+        .None => "unknown",
+    }
+}
+
+/// Legacy protocol-6 `ConnectRequest` (omits `supportsChallenge` and `clientSoftware`).
+pub fn client_request(client_id: str) -> et_core.proto.ConnectRequest {
+    et_core.proto.ConnectRequest {
+        client_id: .Some(client_id.clone()),
+        version: .Some(et_core.PROTOCOL_VERSION),
+        reset_intent: .None,
+        supports_challenge: .None,
+        client_software: .None,
+    }
+}
+
+/// Authenticated protocol-6 `ConnectRequest` with challenge support & `clientSoftware` (#936).
+/// `reset_intent` asks the server to reset sequence history (e.g. reattach from a fresh process).
+pub fn client_request_challenge(
+    client_id: str,
+    reset_intent: bool,
+) -> et_core.proto.ConnectRequest {
+    let ri: Option<bool> = if reset_intent { .Some(true) } else { .None }
+    et_core.proto.ConnectRequest {
+        client_id: .Some(client_id.clone()),
+        version: .Some(et_core.PROTOCOL_VERSION),
+        reset_intent: ri,
+        supports_challenge: .Some(true),
+        client_software: .Some(std.bytes.of_str(SOFTWARE)),
+    }
+}
+
+pub fn supports_challenge(request: et_core.proto.ConnectRequest) -> bool {
+    match request.supports_challenge {
+        .Some(v) => v,
+        .None => false,
+    }
+}
+
+pub fn reset_intent(request: et_core.proto.ConnectRequest) -> bool {
+    let want: bool = match request.reset_intent {
+        .Some(v) => v,
+        .None => false,
+    }
+    supports_challenge(request) && want
+}
+
+pub fn protocol_matches(req: et_core.proto.ConnectRequest) -> bool {
+    match req.version {
+        .Some(v) => v == et_core.PROTOCOL_VERSION,
+        .None => false,
+    }
+}
+
+pub fn response_status(status: et_core.proto.ConnectStatus) -> et_core.proto.ConnectResponse {
+    et_core.proto.ConnectResponse {
+        status: .Some(status.to_i32()),
+        error: .None,
+        auth_challenge: .None,
+        reset_required: .None,
+        reset_proof: .None,
+        reset_salt: .None,
+        server_software: .None,
+    }
+}
+
+pub fn response_status_with_software(
+    status: et_core.proto.ConnectStatus,
+) -> et_core.proto.ConnectResponse {
+    let resp: et_core.proto.ConnectResponse = response_status(status)
+    resp.server_software = .Some(std.bytes.of_str(SOFTWARE))
+    resp
+}
+
+pub fn write_request_deadline(
+    fd: i32,
+    request: et_core.proto.ConnectRequest,
+    deadline_ns: u64,
+) needs { std.os.Libc } fails { HandshakeError } {
+    let encoded: Vec<u8> = request.encode()
+    try {
+        et_net.framing_io.write_frame_limited_deadline(
+            fd,
+            encoded,
+            MAX_HANDSHAKE_PROTO_LEN,
+            deadline_ns,
+        )?
+    } catch {
+        e => fail HandshakeError.Framing { err: e }
+    }
+}
+
+pub fn read_request_deadline(
+    fd: i32,
+    deadline_ns: u64,
+) -> et_core.proto.ConnectRequest needs { std.os.Libc } fails { HandshakeError } {
+    let raw: Vec<u8> = try {
+        et_net.framing_io.read_frame_limited_deadline(fd, MAX_HANDSHAKE_PROTO_LEN, deadline_ns)?
+    } catch {
+        e => fail HandshakeError.Framing { err: e }
+    }
+    try {
+        et_core.proto.ConnectRequest.decode(raw)?
+    } catch {
+        e => fail HandshakeError.Wire { err: e }
+    }
+}
+
+pub fn write_response_deadline(
+    fd: i32,
+    response: et_core.proto.ConnectResponse,
+    deadline_ns: u64,
+) needs { std.os.Libc } fails { HandshakeError } {
+    let encoded: Vec<u8> = response.encode()
+    try {
+        et_net.framing_io.write_frame_limited_deadline(
+            fd,
+            encoded,
+            MAX_HANDSHAKE_PROTO_LEN,
+            deadline_ns,
+        )?
+    } catch {
+        e => fail HandshakeError.Framing { err: e }
+    }
+}
+
+pub fn read_response_deadline(
+    fd: i32,
+    deadline_ns: u64,
+) -> et_core.proto.ConnectResponse needs { std.os.Libc } fails { HandshakeError } {
+    let raw: Vec<u8> = try {
+        et_net.framing_io.read_frame_limited_deadline(fd, MAX_HANDSHAKE_PROTO_LEN, deadline_ns)?
+    } catch {
+        e => fail HandshakeError.Framing { err: e }
+    }
+    try {
+        et_core.proto.ConnectResponse.decode(raw)?
+    } catch {
+        e => fail HandshakeError.Wire { err: e }
+    }
+}
+
+pub fn write_auth_deadline(
+    fd: i32,
+    auth: et_core.proto.ConnectAuth,
+    deadline_ns: u64,
+) needs { std.os.Libc } fails { HandshakeError } {
+    let encoded: Vec<u8> = auth.encode()
+    try {
+        et_net.framing_io.write_frame_limited_deadline(
+            fd,
+            encoded,
+            MAX_HANDSHAKE_PROTO_LEN,
+            deadline_ns,
+        )?
+    } catch {
+        e => fail HandshakeError.Framing { err: e }
+    }
+}
+
+pub fn read_auth_deadline(
+    fd: i32,
+    deadline_ns: u64,
+) -> et_core.proto.ConnectAuth needs { std.os.Libc } fails { HandshakeError } {
+    let raw: Vec<u8> = try {
+        et_net.framing_io.read_frame_limited_deadline(fd, MAX_HANDSHAKE_PROTO_LEN, deadline_ns)?
+    } catch {
+        e => fail HandshakeError.Framing { err: e }
+    }
+    try {
+        et_core.proto.ConnectAuth.decode(raw)?
+    } catch {
+        e => fail HandshakeError.Wire { err: e }
+    }
+}
+
+priv fn bytes_from_arr32(arr: [u8; 32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(32u64)
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out.push(arr[i])
+        i += 1u64
+    }
+    out
+}
+
+/// Complete the client side of the ET v6 handshake (legacy or challenge/`ConnectAuth`).
+/// Enforces `#898` (refuses unchallenged reattach), `#936` (preserves `serverSoftware`
+/// from the challenge), and `resetProof` verification on `NewClient`/`ReturningClient`.
+pub fn client_handshake(
+    fd: i32,
+    client_id: str,
+    key: [u8; 32],
+    want_reset_intent: bool,
+    deadline_ns: u64,
+) -> et_core.proto.ConnectResponse needs { std.os.Libc, et_sys.sodium.Sodium } fails { HandshakeError } {
+    let req: et_core.proto.ConnectRequest = client_request_challenge(client_id, want_reset_intent)
+    write_request_deadline(fd, req, deadline_ns)?
+    let first: et_core.proto.ConnectResponse = read_response_deadline(fd, deadline_ns)?
+
+    let challenge: Vec<u8> = match first.auth_challenge {
+        .Some(c) => c.clone(),
+        .None => {
+            if want_reset_intent {
+                let status: i32 = match first.status {
+                    .Some(s) => s,
+                    .None => 0i32,
+                }
+                if status == et_core.proto.ConnectStatus.NewClient.to_i32()
+                    || status == et_core.proto.ConnectStatus.ReturningClient.to_i32()
+                {
+                    fail HandshakeError.LegacyReattachUnsupported
+                }
+            }
+            let legacy: et_core.proto.ConnectResponse = move first
+            legacy.reset_required = .None
+            legacy.reset_salt = .None
+            legacy.reset_proof = .None
+            return move legacy
+        }
+    }
+
+    if challenge.len() != et_core.crypto.AUTH_CHALLENGE_BYTES {
+        fail HandshakeError.InvalidChallenge
+    }
+    let proof: [u8; 32] = try {
+        et_core.crypto.connection_proof(
+            key,
+            client_id,
+            et_core.PROTOCOL_VERSION,
+            challenge,
+            want_reset_intent,
+        )?
+    } catch {
+        e => fail HandshakeError.Proof { err: e }
+    }
+    let auth: et_core.proto.ConnectAuth = et_core.proto.ConnectAuth {
+        proof: .Some(bytes_from_arr32(proof)),
+    }
+    write_auth_deadline(fd, auth, deadline_ns)?
+
+    let response: et_core.proto.ConnectResponse = read_response_deadline(fd, deadline_ns)?
+    if response.server_software.is_none() {
+        response.server_software = first.server_software
+    }
+    let status: i32 = match response.status {
+        .Some(s) => s,
+        .None => 0i32,
+    }
+    let accepted: bool = status == et_core.proto.ConnectStatus.NewClient.to_i32()
+        || status == et_core.proto.ConnectStatus.ReturningClient.to_i32()
+    if accepted {
+        let reset_required: bool = match response.reset_required {
+            .Some(v) => v,
+            .None => false,
+        }
+        let salt: Vec<u8> = match response.reset_salt {
+            .Some(s) => s.clone(),
+            .None => Vec.new<u8>(),
+        }
+        if reset_required && salt.len() != et_core.crypto.EPOCH_SALT_BYTES {
+            fail HandshakeError.InvalidResetSalt
+        }
+        if !reset_required && salt.len() != 0u64 {
+            fail HandshakeError.InvalidResetSalt
+        }
+        let proof_ok: bool = match response.reset_proof {
+            .Some(rp) => et_core.crypto.verify_reset_decision_proof(
+                rp,
+                key,
+                client_id,
+                et_core.PROTOCOL_VERSION,
+                challenge,
+                status,
+                reset_required,
+                salt,
+            ),
+            .None => false,
+        }
+        if !proof_ok {
+            fail HandshakeError.InvalidResetProof
+        }
+    }
+    move response
+}
+
+/// Server-side helper: issue a 32-byte random challenge with `serverSoftware` (#936),
+/// read `ConnectAuth`, and verify `connection_proof` against `key`.
+/// Returns `(challenge, proof_valid)`.
+pub fn server_run_challenge(
+    fd: i32,
+    client_id: str,
+    key: [u8; 32],
+    want_reset_intent: bool,
+    deadline_ns: u64,
+) -> (Vec<u8>, bool) needs { std.os.Libc, std.sys.Random, et_sys.sodium.Sodium } fails { HandshakeError } {
+    let challenge: Vec<u8> = try {
+        et_core.crypto.random_bytes(et_core.crypto.AUTH_CHALLENGE_BYTES)?
+    } catch {
+        e => fail HandshakeError.Random { err: e }
+    }
+    let challenge_resp: et_core.proto.ConnectResponse = et_core.proto.ConnectResponse {
+        status: .None,
+        error: .None,
+        auth_challenge: .Some(challenge.clone()),
+        reset_required: .None,
+        reset_proof: .None,
+        reset_salt: .None,
+        server_software: .Some(std.bytes.of_str(SOFTWARE)),
+    }
+    write_response_deadline(fd, challenge_resp, deadline_ns)?
+    let auth: et_core.proto.ConnectAuth = read_auth_deadline(fd, deadline_ns)?
+    let valid: bool = match auth.proof {
+        .Some(proof) => et_core.crypto.verify_connection_proof(
+            proof,
+            key,
+            client_id,
+            et_core.PROTOCOL_VERSION,
+            challenge,
+            want_reset_intent,
+        ),
+        .None => false,
+    }
+    (move challenge, valid)
+}
+
+/// Build an authenticated `ConnectResponse` (`NewClient` or `ReturningClient`) carrying
+/// `reset_required`, optional 32-byte `reset_salt`, `reset_proof`, and `server_software`.
+pub fn server_build_accepted_response(
+    client_id: str,
+    key: [u8; 32],
+    challenge: [u8],
+    status: et_core.proto.ConnectStatus,
+    reset_required: bool,
+    reset_salt: Option<Vec<u8>>,
+) -> et_core.proto.ConnectResponse needs { et_sys.sodium.Sodium } fails { HandshakeError } {
+    let salt_vec: Vec<u8> = match reset_salt {
+        .Some(s) => s.clone(),
+        .None => Vec.new<u8>(),
+    }
+    if reset_required && salt_vec.len() != et_core.crypto.EPOCH_SALT_BYTES {
+        fail HandshakeError.InvalidResetSalt
+    }
+    if !reset_required && salt_vec.len() != 0u64 {
+        fail HandshakeError.InvalidResetSalt
+    }
+    let proof: [u8; 32] = try {
+        et_core.crypto.reset_decision_proof(
+            key,
+            client_id,
+            et_core.PROTOCOL_VERSION,
+            challenge,
+            status.to_i32(),
+            reset_required,
+            salt_vec,
+        )?
+    } catch {
+        e => fail HandshakeError.Proof { err: e }
+    }
+    let salt_field: Option<Vec<u8>> = if reset_required {
+        .Some(move salt_vec)
+    } else {
+        .None
+    }
+    et_core.proto.ConnectResponse {
+        status: .Some(status.to_i32()),
+        error: .None,
+        auth_challenge: .None,
+        reset_required: .Some(reset_required),
+        reset_proof: .Some(bytes_from_arr32(proof)),
+        reset_salt: move salt_field,
+        server_software: .Some(std.bytes.of_str(SOFTWARE)),
+    }
+}
+
+/// Complete a full server-side ET v6 handshake when the server already knows the session key
+/// and intended `ConnectStatus` (`NewClient` / `ReturningClient`).
+/// Rejects protocol mismatches with `MismatchedProtocol` and bad proofs with `InvalidKey`.
+pub fn server_handshake(
+    fd: i32,
+    key: [u8; 32],
+    accept_status: et_core.proto.ConnectStatus,
+    reset_required: bool,
+    reset_salt: Option<Vec<u8>>,
+    deadline_ns: u64,
+) -> ServerAuthOutcome needs { std.os.Libc, std.sys.Random, et_sys.sodium.Sodium } fails { HandshakeError } {
+    let req: et_core.proto.ConnectRequest = read_request_deadline(fd, deadline_ns)?
+    if !protocol_matches(req) {
+        let resp: et_core.proto.ConnectResponse =
+            response_status_with_software(et_core.proto.ConnectStatus.MismatchedProtocol)
+        resp.error = .Some("Protocol version mismatch")
+        write_response_deadline(fd, resp, deadline_ns)?
+        fail HandshakeError.MismatchedProtocol
+    }
+    let client_id: str = match req.client_id {
+        .Some(id) => id.clone(),
+        .None => "",
+    }
+    let wants_challenge: bool = supports_challenge(req)
+    let wants_reset: bool = reset_intent(req)
+    if !wants_challenge {
+        let resp: et_core.proto.ConnectResponse = response_status_with_software(accept_status)
+        write_response_deadline(fd, resp, deadline_ns)?
+        return ServerAuthOutcome {
+            request: move req,
+            challenge: .None,
+            authenticated: false,
+            reset_intent: false,
+        }
+    }
+    let (challenge, valid) = server_run_challenge(fd, client_id, key, wants_reset, deadline_ns)?
+    if !valid {
+        let resp: et_core.proto.ConnectResponse =
+            response_status_with_software(et_core.proto.ConnectStatus.InvalidKey)
+        resp.error = .Some("Invalid passkey proof")
+        write_response_deadline(fd, resp, deadline_ns)?
+        fail HandshakeError.InvalidAuthProof
+    }
+    let accepted: et_core.proto.ConnectResponse = server_build_accepted_response(
+        client_id,
+        key,
+        challenge,
+        accept_status,
+        reset_required,
+        reset_salt,
+    )?
+    write_response_deadline(fd, accepted, deadline_ns)?
+    ServerAuthOutcome {
+        request: move req,
+        challenge: .Some(move challenge),
+        authenticated: true,
+        reset_intent: wants_reset,
+    }
+}
+
+/// Wrap an `InitialPayload` (including `flowcontrol` at tag 1000) into an ET packet.
+pub fn encode_initial_payload_packet(
+    payload: et_core.proto.InitialPayload,
+) -> et_core.packet.Packet {
+    et_core.packet.Packet.new(
+        et_core.proto.EtPacketType.InitialPayload.to_u8(),
+        payload.encode(),
+    )
+}
+
+/// Decode an `InitialPayload` from an ET packet, using `InitialPayload.decode_compat`
+/// so pre-#935 clients sending legacy tag-9 varint `flowcontrol` still decode cleanly.
+pub fn decode_initial_payload_packet(
+    packet: et_core.packet.Packet,
+) -> et_core.proto.InitialPayload fails { HandshakeError } {
+    if packet.header() != et_core.proto.EtPacketType.InitialPayload.to_u8() {
+        fail HandshakeError.UnexpectedPacketHeader
+    }
+    try {
+        et_core.proto.InitialPayload.decode_compat(packet.payload())?
+    } catch {
+        e => fail HandshakeError.Wire { err: e }
+    }
+}
+
+/// Wrap an `InitialResponse` into an ET packet.
+pub fn encode_initial_response_packet(
+    response: et_core.proto.InitialResponse,
+) -> et_core.packet.Packet {
+    et_core.packet.Packet.new(
+        et_core.proto.EtPacketType.InitialResponse.to_u8(),
+        response.encode(),
+    )
+}
+
+/// Decode an `InitialResponse` from an ET packet.
+pub fn decode_initial_response_packet(
+    packet: et_core.packet.Packet,
+) -> et_core.proto.InitialResponse fails { HandshakeError } {
+    if packet.header() != et_core.proto.EtPacketType.InitialResponse.to_u8() {
+        fail HandshakeError.UnexpectedPacketHeader
+    }
+    try {
+        et_core.proto.InitialResponse.decode(packet.payload())?
+    } catch {
+        e => fail HandshakeError.Wire { err: e }
+    }
+}

@@ -1,0 +1,247 @@
+/// Interactive login MOTD and Linux `lastlog` ("Last login: ...") greeting loader,
+/// matching `et.rs/crates/et-bin/src/{terminal_motd.rs, terminal_last_login.rs}`.
+namespace et_bin.terminal_motd
+
+priv const MAX_FILE_BYTES: u64 = 65_536u64
+priv const MAX_TOTAL_BYTES: u64 = 262_144u64
+priv const DEFAULT_LASTLOG_PATH: str = "/var/log/lastlog"
+
+priv fn normalize_crlf(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(data.len + 16u64)
+    let prev: u8 = 0u8
+    for i: u64 in 0u64..data.len {
+        let b: u8 = data[i]
+        if b == 10u8 && prev != 13u8 {
+            out.push(13u8)
+        }
+        out.push(b)
+        prev = b
+    }
+    out
+}
+
+priv fn append_bounded(mut out: Vec<u8>, chunk: [u8]) {
+    if out.len() >= MAX_TOTAL_BYTES {
+        return
+    }
+    let norm: Vec<u8> = normalize_crlf(chunk)
+    let rem: u64 = MAX_TOTAL_BYTES - out.len()
+    let take: u64 = std.num.min<u64>(norm.len(), rem)
+    if take > 0u64 {
+        let v: [u8] = norm.view_of()
+        out.push_bytes(v[0u64..take])
+    }
+}
+
+priv fn has_hushlogin(home: str) -> bool needs { et_bin.sys.EtBinSys } {
+    if home.is_empty() {
+        return false
+    }
+    let path: str = "$home/.hushlogin"
+    (try et_bin.sys.lstat_info(path)).is_ok()
+}
+
+priv fn sort_strings_asc(mut items: Vec<str>) {
+    let n: u64 = items.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j: u64 = i
+        while j > 0u64 && items[j] < items[j - 1u64] {
+            let tmp: str = items[j - 1u64].clone()
+            items[j - 1u64] = items[j].clone()
+            items[j] = tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn load_motd_from_dirs(mut out: Vec<u8>) needs { et_bin.sys.EtBinSys } {
+    let dirs: Vec<str> = ["/etc/motd.d", "/run/motd.d", "/usr/lib/motd.d"]
+    let seen: Vec<str> = Vec.new<str>()
+    let pairs: Vec<(str, str)> = Vec.new<(str, str)>()
+
+    for di: u64 in 0u64..dirs.len() {
+        let dir: str = dirs[di]
+        let names: Vec<str> = et_bin.sys.list_dir_names(dir)
+        sort_strings_asc(mut names)
+        for ni: u64 in 0u64..names.len() {
+            let name: str = names[ni]
+            if name.is_empty() || name.starts_with(".") {
+                continue
+            }
+            if !seen.contains(name) {
+                seen.push(name.clone())
+                pairs.push((name.clone(), "$dir/$name"))
+            }
+        }
+    }
+
+    // Sort merged entries by basename ascending (matching pam_motd precedence).
+    let n: u64 = pairs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j: u64 = i
+        while j > 0u64 && pairs[j].0 < pairs[j - 1u64].0 {
+            let a: (str, str) = pairs[j - 1u64].clone()
+            let b: (str, str) = pairs[j].clone()
+            pairs[j - 1u64] = b
+            pairs[j] = a
+            j -= 1u64
+        }
+        i += 1u64
+    }
+
+    for pi: u64 in 0u64..pairs.len() {
+        if out.len() >= MAX_TOTAL_BYTES {
+            break
+        }
+        let path: str = pairs[pi].1
+        if et_bin.sys.read_regular_nonblock(path, MAX_FILE_BYTES) is .Some(data) {
+            if !data.is_empty() {
+                append_bounded(mut out, data)
+            }
+        }
+    }
+}
+
+/// Load interactive login startup greeting: `Last login: ...` (from `ET_LASTLOG_PATH`
+/// or `/var/log/lastlog`) followed by system MOTD (from `ET_MOTD_PATH` or standard
+/// `pam_motd` paths), suppressed if `$HOME/.hushlogin` exists.
+pub fn load_startup_greeting(home: str, uid: u32) -> Vec<u8> needs { et_bin.sys.EtBinSys } {
+    if has_hushlogin(home) {
+        return Vec.new<u8>()
+    }
+    let out: Vec<u8> = Vec.new<u8>()
+
+    // 1. Last login line (respecting ET_LASTLOG_PATH override).
+    let lastlog_path: str = match et_bin.sys.getenv_copy("ET_LASTLOG_PATH") {
+        .Some(p) => p,
+        .None => DEFAULT_LASTLOG_PATH,
+    }
+    if !lastlog_path.is_empty() {
+        if et_bin.sys.read_lastlog_line(lastlog_path, uid) is .Some(line) {
+            append_bounded(mut out, std.bytes.of_str(line))
+        }
+    }
+
+    // 2. MOTD override (`ET_MOTD_PATH`) or standard pam_motd search order.
+    if et_bin.sys.getenv_copy("ET_MOTD_PATH") is .Some(override_path) {
+        if !override_path.is_empty() {
+            if et_bin.sys.read_regular_nonblock(override_path, MAX_FILE_BYTES) is .Some(data) {
+                if !data.is_empty() {
+                    append_bounded(mut out, data)
+                }
+            }
+        }
+        return out
+    }
+
+    if et_bin.sys.read_regular_nonblock("/run/motd.dynamic", MAX_FILE_BYTES) is .Some(dyn_data) {
+        if !dyn_data.is_empty() {
+            append_bounded(mut out, dyn_data)
+        }
+    }
+
+    let static_paths: Vec<str> = ["/etc/motd", "/run/motd", "/usr/lib/motd"]
+    for si: u64 in 0u64..static_paths.len() {
+        if et_bin.sys.read_regular_nonblock(static_paths[si], MAX_FILE_BYTES) is .Some(sdata) {
+            if !sdata.is_empty() {
+                append_bounded(mut out, sdata)
+            }
+            break
+        }
+    }
+
+    load_motd_from_dirs(mut out)
+    out
+}
+
+/// PTY output shaper mirroring `et.rs/crates/et-bin/src/terminal_pty.rs`:
+/// after emitting a startup MOTD / last-login greeting, elides the shell's first leading
+/// newline (`\n`, `\r\n`, or `\r\r\n`) regardless of how PTY reads split those bytes.
+pub struct OutputShaper {
+    pub active: bool,
+    pub pending: Vec<u8>,
+}
+
+pub fn OutputShaper.new(after_prefix: bool) -> OutputShaper {
+    OutputShaper {
+        active: after_prefix,
+        pending: Vec.with_capacity<u8>(3u64),
+    }
+}
+
+priv fn is_newline_prefix(bytes: [u8]) -> bool {
+    if bytes.len == 1u64 {
+        return bytes[0u64] == 13u8
+    }
+    if bytes.len == 2u64 {
+        return bytes[0u64] == 13u8 && bytes[1u64] == 13u8
+    }
+    false
+}
+
+priv fn is_elided_newline(bytes: [u8]) -> bool {
+    if bytes.len == 1u64 {
+        return bytes[0u64] == 10u8
+    }
+    if bytes.len == 2u64 {
+        return bytes[0u64] == 13u8 && bytes[1u64] == 10u8
+    }
+    if bytes.len == 3u64 {
+        return bytes[0u64] == 13u8 && bytes[1u64] == 13u8 && bytes[2u64] == 10u8
+    }
+    false
+}
+
+/// Shape one PTY read chunk, returning the bytes to emit now.
+pub fn OutputShaper.shape(mut shaper: OutputShaper, input: [u8]) -> Vec<u8> {
+    if !shaper.active {
+        let out: Vec<u8> = Vec.with_capacity<u8>(input.len)
+        out.push_bytes(input)
+        return out
+    }
+    let consumed: u64 = 0u64
+    while consumed < input.len && shaper.pending.len() < 3u64 {
+        shaper.pending.push(input[consumed])
+        consumed += 1u64
+        let pv: [u8] = shaper.pending.view_of()
+        if is_elided_newline(pv) {
+            shaper.pending.clear()
+            shaper.active = false
+            break
+        }
+        if !is_newline_prefix(pv) {
+            shaper.active = false
+            break
+        }
+    }
+    if shaper.active {
+        // Entire chunk is still a possible prefix (`\r` or `\r\r`).
+        return Vec.new<u8>()
+    }
+    let rem_len: u64 = input.len - consumed
+    let out: Vec<u8> = Vec.with_capacity<u8>(shaper.pending.len() + rem_len)
+    if shaper.pending.len() > 0u64 {
+        let pv: [u8] = shaper.pending.view_of()
+        out.push_bytes(pv)
+        shaper.pending.clear()
+    }
+    if rem_len > 0u64 {
+        out.push_bytes(input[consumed..input.len])
+    }
+    out
+}
+
+/// Release any held bytes on PTY EOF.
+pub fn OutputShaper.finish(mut shaper: OutputShaper) -> Vec<u8> {
+    shaper.active = false
+    let out: Vec<u8> = Vec.with_capacity<u8>(shaper.pending.len())
+    if shaper.pending.len() > 0u64 {
+        let pv: [u8] = shaper.pending.view_of()
+        out.push_bytes(pv)
+        shaper.pending.clear()
+    }
+    out
+}

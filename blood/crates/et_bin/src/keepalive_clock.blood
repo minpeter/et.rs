@@ -1,0 +1,86 @@
+/// Two-step dead-link detection clock for ET client session loops.
+///
+/// Mirrors `et.rs/crates/et-bin/src/keepalive_clock.rs`:
+/// - Probes at `probe_after = max(interval, min(interval + 1s, 2*interval - 1s))` after
+///   the last packet received (any inbound packet resets the clock).
+/// - Declares the link dead when an outstanding probe stays unanswered for
+///   `reply_window = 2*interval - probe_after` while the loop is actively reading.
+/// - Outbound writes never reset the deadline (a write proves nothing about the return path).
+namespace et_bin.keepalive_clock
+
+priv const ONE_SEC_NS: u64 = 1_000_000_000u64
+
+@derive(std.Eq, std.Show, Copy)
+pub struct KeepaliveClock {
+    pub probe_after_ns: u64,
+    pub reply_window_ns: u64,
+    pub deadline_ns: u64,
+    pub probe_outstanding: bool,
+}
+
+pub fn KeepaliveClock.new(interval_secs: u32, now_ns: u64) -> KeepaliveClock {
+    let eff_secs: u64 = if interval_secs == 0u32 { 5u64 } else { interval_secs.to_u64() }
+    let interval_ns: u64 = eff_secs * ONE_SEC_NS
+    let verdict_ns: u64 = interval_ns * 2u64
+    let max_probe_ns: u64 = if verdict_ns > ONE_SEC_NS {
+        verdict_ns - ONE_SEC_NS
+    } else {
+        0u64
+    }
+    let lagged_ns: u64 = interval_ns + ONE_SEC_NS
+    let capped_ns: u64 = if lagged_ns < max_probe_ns { lagged_ns } else { max_probe_ns }
+    let probe_after_ns: u64 = if capped_ns > interval_ns { capped_ns } else { interval_ns }
+    let reply_window_ns: u64 = verdict_ns - probe_after_ns
+    KeepaliveClock {
+        probe_after_ns,
+        reply_window_ns,
+        deadline_ns: et_net.deadline_after(now_ns, probe_after_ns),
+        probe_outstanding: false,
+    }
+}
+
+/// Record an inbound packet or a freshly recovered transport.
+pub fn KeepaliveClock.alive(mut clock: KeepaliveClock, now_ns: u64) {
+    clock.deadline_ns = et_net.deadline_after(now_ns, clock.probe_after_ns)
+    clock.probe_outstanding = false
+}
+
+/// Record that a keep-alive probe was sent at `now_ns`.
+pub fn KeepaliveClock.probe_sent(mut clock: KeepaliveClock, now_ns: u64) {
+    clock.deadline_ns = et_net.deadline_after(now_ns, clock.reply_window_ns)
+    clock.probe_outstanding = true
+}
+
+/// Whether a keep-alive probe is due to be transmitted.
+pub fn KeepaliveClock.probe_due(clock: KeepaliveClock, now_ns: u64) -> bool {
+    !clock.probe_outstanding && now_ns >= clock.deadline_ns
+}
+
+/// Whether the link has gone dead (outstanding probe expired while `reading`).
+pub fn KeepaliveClock.dead(clock: KeepaliveClock, now_ns: u64, reading: bool) -> bool {
+    reading && clock.probe_outstanding && now_ns >= clock.deadline_ns
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct PollMode {
+    pub reading: bool,
+    pub can_probe: bool,
+}
+
+/// Milliseconds until the next clock event, capped to `max_ms`.
+pub fn KeepaliveClock.poll_timeout_ms(
+    clock: KeepaliveClock,
+    now_ns: u64,
+    mode: PollMode,
+    max_ms: i32,
+) -> i32 {
+    let armed: bool = if clock.probe_outstanding { mode.reading } else { mode.can_probe }
+    if !armed {
+        return max_ms
+    }
+    if now_ns >= clock.deadline_ns {
+        return 0i32
+    }
+    let rem_ms: i32 = et_net.remaining_ns_to_poll_ms(clock.deadline_ns - now_ns)
+    if rem_ms < max_ms { rem_ms } else { max_ms }
+}

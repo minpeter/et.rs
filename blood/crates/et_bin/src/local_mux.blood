@@ -1,0 +1,495 @@
+/// OpenSSH `PROTOCOL.mux` v4 client, request/reply codecs, and passenger ExitMarker (`#853`).
+namespace et_bin.local_mux
+
+pub const HELLO: u32 = 1u32
+pub const NEW_SESSION: u32 = 0x10000002u32
+pub const ALIVE: u32 = 0x10000004u32
+pub const TERMINATE: u32 = 0x10000005u32
+pub const OPEN_FWD: u32 = 0x10000006u32
+pub const CLOSE_FWD: u32 = 0x10000007u32
+pub const STOP: u32 = 0x10000009u32
+pub const OK: u32 = 0x80000001u32
+pub const FAILURE: u32 = 0x80000003u32
+pub const EXIT: u32 = 0x80000004u32
+pub const ALIVE_REPLY: u32 = 0x80000005u32
+pub const OPENED: u32 = 0x80000006u32
+
+pub const MUX_UNIX_PORT_SENTINEL: u32 = 0xFFFFFFFEu32
+
+pub fn socket_exists(path: str) -> bool needs { et_bin.sys.EtBinSys } {
+    match try et_bin.sys.lstat_info(path) {
+        .Ok(st) => st.file_type == et_bin.sys.STAT_SOCKET,
+        .Err(_) => false,
+    }
+}
+
+pub fn is_passenger(args: et_cli.client.ClientArgs) -> bool needs { et_bin.sys.EtBinSys } {
+    if args.control_command.is_some() {
+        return true
+    }
+    if args.control_master == .Some(.Yes) {
+        return false
+    }
+    match args.control_path {
+        .Some(p) => socket_exists(p),
+        .None => false,
+    }
+}
+
+pub fn is_master(args: et_cli.client.ClientArgs) -> bool {
+    let want: bool = match args.control_master {
+        .Some(.Yes) => true,
+        .Some(.Auto) => true,
+        _ => false,
+    }
+    want && args.control_path.is_some()
+}
+
+pub fn words_frame(values: [u32]) -> Vec<u8> {
+    let body: Vec<u8> = Vec.with_capacity<u8>(values.len * 4u64)
+    for i: u64 in 0u64..values.len {
+        et_bin.local_ipc.push_u32_be(mut body, values[i])
+    }
+    et_bin.local_ipc.mux_frame(body)
+}
+
+pub fn failure_frame(req_id: u32, message: str) -> Vec<u8> {
+    let body: Vec<u8> = Vec.new<u8>()
+    et_bin.local_ipc.push_u32_be(mut body, FAILURE)
+    et_bin.local_ipc.push_u32_be(mut body, req_id)
+    et_bin.local_ipc.push_mux_str(mut body, message)
+    et_bin.local_ipc.mux_frame(body)
+}
+
+/// Decode `OPEN_FWD` / `CLOSE_FWD` body after `(kind, req_id)`.
+pub fn decode_forward(
+    mut dec: et_bin.local_ipc.MuxDecoder,
+) -> et_core.proto.PortForwardSourceRequest fails { et_bin.sys.MsgError } {
+    let fwd_type: u32 = dec.next_u32()?
+    if fwd_type != 1u32 {
+        fail et_bin.sys.msg_err("only local mux forwards are supported")
+    }
+    let src_name: str = dec.next_str()?
+    let src_port_raw: u32 = dec.next_u32()?
+    let src_port: Option<i32> = if src_port_raw == MUX_UNIX_PORT_SENTINEL {
+        .None
+    } else if src_port_raw <= 65535u32 {
+        .Some(src_port_raw.to_i32())
+    } else {
+        fail et_bin.sys.msg_err("invalid mux forward port")
+    }
+    let dst_name: str = dec.next_str()?
+    let dst_port_raw: u32 = dec.next_u32()?
+    let dst_port: Option<i32> = if dst_port_raw == MUX_UNIX_PORT_SENTINEL {
+        .None
+    } else if dst_port_raw <= 65535u32 {
+        .Some(dst_port_raw.to_i32())
+    } else {
+        fail et_bin.sys.msg_err("invalid mux forward port")
+    }
+    if dec.remaining() != 0u64 {
+        fail et_bin.sys.msg_err("trailing forward data")
+    }
+    let source: et_core.proto.SocketEndpoint = et_core.proto.SocketEndpoint {
+        name: .Some(src_name),
+        port: src_port,
+    }
+    let destination: et_core.proto.SocketEndpoint = et_core.proto.SocketEndpoint {
+        name: if dst_name.is_empty() { .None } else { .Some(dst_name) },
+        port: dst_port,
+    }
+    et_core.proto.PortForwardSourceRequest {
+        source: .Some(move source),
+        destination: .Some(move destination),
+        environmentvariable: .None,
+    }
+}
+
+priv fn encode_forward_body(
+    kind: u32,
+    req_id: u32,
+    req: et_cli.tunnel.PortForwardSourceRequest,
+) -> Vec<u8> fails { et_bin.sys.MsgError } {
+    let .Some(src) = req.source else {
+        fail et_bin.sys.msg_err("missing forward source endpoint")
+    }
+    let .Some(dst) = req.destination else {
+        fail et_bin.sys.msg_err("missing forward destination endpoint")
+    }
+    let body: Vec<u8> = Vec.new<u8>()
+    et_bin.local_ipc.push_u32_be(mut body, kind)
+    et_bin.local_ipc.push_u32_be(mut body, req_id)
+    et_bin.local_ipc.push_u32_be(mut body, 1u32)
+    let src_name: str = match src.name {
+        .Some(n) => n.clone(),
+        .None => "",
+    }
+    et_bin.local_ipc.push_mux_str(mut body, src_name)
+    let src_p: u32 = match src.port {
+        .Some(p) => p.to_u32(),
+        .None => MUX_UNIX_PORT_SENTINEL,
+    }
+    et_bin.local_ipc.push_u32_be(mut body, src_p)
+    let dst_name: str = match dst.name {
+        .Some(n) => n.clone(),
+        .None => "",
+    }
+    et_bin.local_ipc.push_mux_str(mut body, dst_name)
+    let dst_p: u32 = match dst.port {
+        .Some(p) => p.to_u32(),
+        .None => MUX_UNIX_PORT_SENTINEL,
+    }
+    et_bin.local_ipc.push_u32_be(mut body, dst_p)
+    body
+}
+
+/// Try running as a ControlMaster `-O` controller or `ControlMaster=auto` passenger.
+/// Returns `.Ok(.Some(exit_code))` if handled, `.Ok(.None)` if no live master exists and
+/// `control_command` was not explicitly requested.
+pub fn try_run(
+    args: et_cli.client.ClientArgs,
+) -> Option<i32> needs {
+    std.sys.Env,
+    et_bin.sys.EtBinSys,
+    et_sys.posix.EtSys,
+} fails { et_bin.sys.MsgError } {
+    let .Some(path) = args.control_path else {
+        fail et_bin.sys.msg_err("-O requires ControlPath/-S")
+    }
+    let fd: i32 = match et_bin.local_ipc.connect_raw(path) {
+        .Ok(f) => f,
+        .Err((errno_code, msg)) => {
+            if args.control_command.is_none()
+                && (errno_code == 2i32 || errno_code == 111i32 || errno_code == 61i32)
+            {
+                return .None
+            }
+            fail et_bin.sys.msg_err(msg)
+        }
+    }
+    defer et_sys.posix.close_quiet(fd)
+    let code: i32 = run_on_fd(args, fd)?
+    .Some(code)
+}
+
+priv fn run_on_fd(
+    args: et_cli.client.ClientArgs,
+    fd: i32,
+) -> i32 needs {
+    std.sys.Env,
+    et_bin.sys.EtBinSys,
+    et_sys.posix.EtSys,
+} fails { et_bin.sys.MsgError } {
+    if args.reverse_tunnel.len() > 0u64 || args.dynamic.len() > 0u64 || args.stdio_forward.is_some() {
+        fail et_bin.sys.msg_err("mux remote/dynamic/stdio forwarding is unsupported")
+    }
+
+    // 1. Exchange PROTOCOL.mux v4 HELLO.
+    let hello_out: Vec<u8> = words_frame([HELLO, 4u32])
+    if (try et_bin.sys.write_all_fd(fd, hello_out)).is_err() {
+        fail et_bin.sys.msg_err("failed sending mux HELLO")
+    }
+    let hello_in: Vec<u8> = et_bin.local_ipc.read_mux_frame(fd, .Some(et_bin.local_ipc.TIMEOUT_NS))?
+    let hdec: et_bin.local_ipc.MuxDecoder = et_bin.local_ipc.MuxDecoder.new(move hello_in)
+    let hkind: u32 = hdec.next_u32()?
+    let hver: u32 = hdec.next_u32()?
+    if hkind != HELLO || hver != 4u32 {
+        fail et_bin.sys.msg_err("unsupported mux version")
+    }
+    while hdec.remaining() > 0u64 {
+        let _ek: Vec<u8> = hdec.next_bytes()?
+        let _ev: Vec<u8> = hdec.next_bytes()?
+    }
+
+    // 2. Handle explicit `-O <cmd>` or `-L` forward requests on a passenger.
+    let eff_cmd: Option<str> = match args.control_command {
+        .Some(c) => .Some(c.clone()),
+        .None => if args.tunnel.len() > 0u64 { .Some("forward") } else { .None },
+    }
+    if eff_cmd is .Some(command) {
+        let kind: u32 = if command == "check" {
+            ALIVE
+        } else if command == "exit" {
+            TERMINATE
+        } else if command == "stop" {
+            STOP
+        } else if command == "forward" {
+            OPEN_FWD
+        } else if command == "cancel" {
+            CLOSE_FWD
+        } else {
+            fail et_bin.sys.msg_err("unknown mux control command: $command")
+        }
+
+        let requests: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+        if kind == OPEN_FWD || kind == CLOSE_FWD {
+            let forwards: Vec<et_cli.tunnel.PortForwardSourceRequest> =
+                match try et_cli.tunnel.parse_tunnels(args.tunnel) {
+                    .Ok(v) => move v,
+                    .Err(e) => fail et_bin.sys.msg_err(e.message()),
+                }
+            if forwards.len() == 0u64 {
+                fail et_bin.sys.msg_err("forward/cancel requires -L or --tunnel")
+            }
+            for i: u64 in 0u64..forwards.len() {
+                requests.push(encode_forward_body(kind, i.to_u32(), forwards[i])?)
+            }
+        } else {
+            let single: Vec<u8> = Vec.new<u8>()
+            et_bin.local_ipc.push_u32_be(mut single, kind)
+            et_bin.local_ipc.push_u32_be(mut single, 0u32)
+            requests.push(move single)
+        }
+
+        for i: u64 in 0u64..requests.len() {
+            let frame: Vec<u8> = et_bin.local_ipc.mux_frame(requests[i])
+            if (try et_bin.sys.write_all_fd(fd, frame)).is_err() {
+                fail et_bin.sys.msg_err("failed sending mux control request")
+            }
+            let reply_bytes: Vec<u8> =
+                et_bin.local_ipc.read_mux_frame(fd, .Some(et_bin.local_ipc.TIMEOUT_NS))?
+            let rdec: et_bin.local_ipc.MuxDecoder = et_bin.local_ipc.MuxDecoder.new(move reply_bytes)
+            let resp_kind: u32 = rdec.next_u32()?
+            let resp_id: u32 = rdec.next_u32()?
+            if resp_id != i.to_u32() {
+                fail et_bin.sys.msg_err("mux request id mismatch")
+            }
+            if resp_kind == OK {
+                // success
+            } else if resp_kind == ALIVE_REPLY && kind == ALIVE {
+                let master_pid: u32 = rdec.next_u32()?
+                et_bin.sys.write_stdout_str("Master running (pid=$master_pid)\n")
+            } else if resp_kind == FAILURE {
+                let reason: str = rdec.next_str()?
+                fail et_bin.sys.msg_err(reason)
+            } else {
+                fail et_bin.sys.msg_err("unexpected mux reply")
+            }
+        }
+        if args.control_command.is_some() {
+            et_bin.local_daemon.ready()?
+            return 0i32
+        }
+    }
+
+    if args.no_remote_command {
+        et_bin.local_daemon.ready()?
+        return 0i32
+    }
+    if args.no_pty {
+        fail et_bin.sys.msg_err("raw -T mux passengers are unsupported")
+    }
+    if args.forward_x11 {
+        fail et_bin.sys.msg_err("X11 forwarding requires a new ET session")
+    }
+
+    et_bin.local_daemon.detach()
+    let is_tty: bool = et_sys.posix.isatty(0i32)
+
+    let req: Vec<u8> = Vec.new<u8>()
+    et_bin.local_ipc.push_u32_be(mut req, NEW_SESSION)
+    et_bin.local_ipc.push_u32_be(mut req, 0u32)
+    et_bin.local_ipc.push_mux_str(mut req, "")
+    et_bin.local_ipc.push_u32_be(mut req, 1u32) // tty
+    et_bin.local_ipc.push_u32_be(mut req, 0u32) // x11
+    et_bin.local_ipc.push_u32_be(mut req, 0u32) // agent
+    et_bin.local_ipc.push_u32_be(mut req, 0u32) // subsystem
+    et_bin.local_ipc.push_u32_be(mut req, 0xFFFFFFFFu32) // escape
+    let term: str = match std.sys.Env.var("TERM") {
+        .Some(t) => if t.is_empty() { "xterm" } else { t },
+        .None => "xterm",
+    }
+    et_bin.local_ipc.push_mux_str(mut req, term)
+    let cmd_str: str = match args.command {
+        .Some(c) => c.clone(),
+        .None => "",
+    }
+    et_bin.local_ipc.push_mux_str(mut req, cmd_str)
+
+    let req_frame: Vec<u8> = et_bin.local_ipc.mux_frame(req)
+    if (try et_bin.sys.write_all_fd(fd, req_frame)).is_err() {
+        fail et_bin.sys.msg_err("failed sending mux NEW_SESSION")
+    }
+    if (try et_bin.sys.send_fd_mux(fd, 0i32)).is_err()
+        || (try et_bin.sys.send_fd_mux(fd, 1i32)).is_err()
+        || (try et_bin.sys.send_fd_mux(fd, 2i32)).is_err()
+    {
+        fail et_bin.sys.msg_err("failed passing stdio descriptors to mux master")
+    }
+
+    let open_bytes: Vec<u8> =
+        et_bin.local_ipc.read_mux_frame(fd, .Some(et_bin.local_ipc.TIMEOUT_NS))?
+    let odec: et_bin.local_ipc.MuxDecoder = et_bin.local_ipc.MuxDecoder.new(move open_bytes)
+    let okind: u32 = odec.next_u32()?
+    let oreq: u32 = odec.next_u32()?
+    if oreq != 0u32 {
+        fail et_bin.sys.msg_err("mux request id mismatch")
+    }
+    if okind == FAILURE {
+        let reason: str = odec.next_str()?
+        fail et_bin.sys.msg_err(reason)
+    }
+    if okind != OPENED {
+        fail et_bin.sys.msg_err("expected session opened")
+    }
+    let sid: u32 = odec.next_u32()?
+    et_bin.local_daemon.ready()?
+
+    let raw_state: et_bin.sys.RawTermState = if is_tty {
+        et_bin.sys.tty_enter_raw(0i32)
+    } else {
+        et_bin.sys.RawTermState { fd: 0i32, active: false, saved: Vec.new<u8>() }
+    }
+    let exit_res: Result<Vec<u8>, et_bin.sys.MsgError> =
+        try et_bin.local_ipc.read_mux_frame(fd, .None)
+    raw_state.restore()
+    let exit_bytes: Vec<u8> = match move exit_res {
+        .Ok(b) => move b,
+        .Err(e) => fail e,
+    }
+    let edec: et_bin.local_ipc.MuxDecoder = et_bin.local_ipc.MuxDecoder.new(move exit_bytes)
+    let ekind: u32 = edec.next_u32()?
+    let esid: u32 = edec.next_u32()?
+    if ekind != EXIT || esid != sid {
+        fail et_bin.sys.msg_err("expected session exit")
+    }
+    let code: u32 = edec.next_u32()?
+    if code > 255u32 { 255i32 } else { code.to_i32() }
+}
+
+// ── Passenger Command ExitMarker ─────────────────────────────────────────────
+
+pub struct ExitMarker {
+    pub carry: Vec<u8>,
+    pub marker: Vec<u8>,
+    pub marker_str: str,
+}
+
+pub fn ExitMarker.new() -> ExitMarker needs { std.sys.Random, et_bin.sys.EtBinSys } {
+    let tok: str = match try et_core.keys.gen_id_passkey() {
+        .Ok(pair) => pair.passkey,
+        .Err(_) => "p${et_bin.sys.getpid()}",
+    }
+    let ms: str = "__ET_PASSENGER_EXIT_${tok}__:"
+    ExitMarker {
+        carry: Vec.new<u8>(),
+        marker: std.bytes.of_str(ms),
+        marker_str: ms,
+    }
+}
+
+pub fn ExitMarker.empty() -> ExitMarker {
+    ExitMarker {
+        carry: Vec.new<u8>(),
+        marker: Vec.new<u8>(),
+        marker_str: "",
+    }
+}
+
+pub fn ExitMarker.command(em: ExitMarker, command: str) -> str {
+    let quoted: str = et_bin.bootstrap.shell_quote(command)
+    "(eval $quoted); printf '\\n${em.marker_str}%d\\n' $$?\n"
+}
+
+priv fn find_subslice(hay: [u8], needle: [u8], from: u64) -> Option<u64> {
+    if needle.len == 0u64 || hay.len < needle.len || from > hay.len - needle.len {
+        return .None
+    }
+    let limit: u64 = hay.len - needle.len
+    let i: u64 = from
+    while i <= limit {
+        let ok: bool = true
+        let j: u64 = 0u64
+        while j < needle.len {
+            if hay[i + j] != needle[j] {
+                ok = false
+                break
+            }
+            j += 1u64
+        }
+        if ok {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Strip the exit marker across arbitrary chunk boundaries, returning `(visible_output, Option<exit_code>)`.
+pub fn ExitMarker.consume(mut em: ExitMarker, bytes: [u8]) -> (Vec<u8>, Option<u32>) {
+    em.carry.push_bytes(bytes)
+    let mlen: u64 = em.marker.len()
+    let scan: u64 = 0u64
+    while scan + mlen <= em.carry.len() {
+        let hv: [u8] = em.carry.view_of()
+        let mv: [u8] = em.marker.view_of()
+        let .Some(start) = find_subslice(hv, mv, scan) else { break }
+        let digits_start: u64 = start + mlen
+        let nl_opt: Option<u64> = .None
+        for k: u64 in digits_start..hv.len {
+            if hv[k] == 10u8 {
+                nl_opt = .Some(k)
+                break
+            }
+        }
+        if nl_opt is .Some(nl) {
+            let num_end: u64 = if nl > digits_start && hv[nl - 1u64] == 13u8 {
+                nl - 1u64
+            } else {
+                nl
+            }
+            let num_len: u64 = num_end - digits_start
+            if num_len >= 1u64 && num_len <= 3u64 {
+                let num_str: str = et_bin.sys.bytes_to_str_lossy(hv[digits_start..num_end])
+                if et_cli.parse_u32_exact(num_str) is .Some(code) {
+                    if code <= 255u32 {
+                        let out: Vec<u8> = Vec.with_capacity<u8>(start)
+                        out.push_bytes(hv[0u64..start])
+                        em.carry.clear()
+                        return (move out, .Some(code))
+                    }
+                }
+            }
+            scan = digits_start
+        } else {
+            if hv.len - digits_start <= 4u64 {
+                let out: Vec<u8> = Vec.with_capacity<u8>(start)
+                out.push_bytes(hv[0u64..start])
+                let keep: Vec<u8> = Vec.with_capacity<u8>(hv.len - start)
+                keep.push_bytes(hv[start..hv.len])
+                em.carry = move keep
+                return (move out, .None)
+            }
+            scan = digits_start
+        }
+    }
+
+    // Retain the longest suffix of `carry` that matches a prefix of `marker`.
+    let hv2: [u8] = em.carry.view_of()
+    let mv2: [u8] = em.marker.view_of()
+    let retain: u64 = 0u64
+    let max_ret: u64 = std.num.min<u64>(hv2.len, if mlen > 0u64 { mlen - 1u64 } else { 0u64 })
+    let cand: u64 = max_ret
+    while cand >= 1u64 {
+        let eq: bool = true
+        let off: u64 = hv2.len - cand
+        for j: u64 in 0u64..cand {
+            if hv2[off + j] != mv2[j] {
+                eq = false
+                break
+            }
+        }
+        if eq {
+            retain = cand
+            break
+        }
+        cand -= 1u64
+    }
+    let emit_len: u64 = hv2.len - retain
+    let out: Vec<u8> = Vec.with_capacity<u8>(emit_len)
+    out.push_bytes(hv2[0u64..emit_len])
+    let keep: Vec<u8> = Vec.with_capacity<u8>(retain)
+    keep.push_bytes(hv2[emit_len..hv2.len])
+    em.carry = move keep
+    (move out, .None)
+}

@@ -1,0 +1,301 @@
+/// Canonical `#819` local control socket (`--ctl` / `--ctl-socket`):
+/// byte-cursor output history, transcript record history, opcodes 1..=7, and `.gone` tombstones.
+namespace et_bin.local_control
+
+priv const OUTPUT_CAPACITY: u64 = 2_097_152u64
+priv const TRANSCRIPT_CAPACITY: u64 = 524_288u64
+
+pub struct HistoryEntry {
+    pub direction: u8,
+    pub data: Vec<u8>,
+}
+
+pub struct History {
+    pub chunks: Vec<HistoryEntry>,
+    pub base: i64,
+    pub head: i64,
+    pub retained: u64,
+    pub capacity: u64,
+    pub records: bool,
+}
+
+pub fn History.new(capacity: u64, records: bool) -> History {
+    History {
+        chunks: Vec.new<HistoryEntry>(),
+        base: 0i64,
+        head: 0i64,
+        retained: 0u64,
+        capacity,
+        records,
+    }
+}
+
+pub fn History.append(mut hist: History, direction: u8, data: [u8]) {
+    if data.len == 0u64 {
+        return
+    }
+    if hist.records {
+        hist.head += 1i64
+    } else {
+        hist.head += data.len.to_i64()
+    }
+    hist.retained += data.len
+    let copy: Vec<u8> = Vec.with_capacity<u8>(data.len)
+    copy.push_bytes(data)
+    hist.chunks.push(HistoryEntry { direction, data: move copy })
+    let drop_count: u64 = 0u64
+    while hist.retained > hist.capacity && drop_count < hist.chunks.len() {
+        let len: u64 = hist.chunks[drop_count].data.len()
+        hist.retained -= len
+        if hist.records {
+            hist.base += 1i64
+        } else {
+            hist.base += len.to_i64()
+        }
+        drop_count += 1u64
+    }
+    if drop_count > 0u64 {
+        let kept: Vec<HistoryEntry> = Vec.with_capacity<HistoryEntry>(hist.chunks.len() - drop_count)
+        for i: u64 in drop_count..hist.chunks.len() {
+            let dir: u8 = hist.chunks[i].direction
+            let dcopy: Vec<u8> = Vec.with_capacity<u8>(hist.chunks[i].data.len())
+            let dv: [u8] = hist.chunks[i].data.view_of()
+            dcopy.push_bytes(dv)
+            kept.push(HistoryEntry { direction: dir, data: move dcopy })
+        }
+        hist.chunks = move kept
+    }
+}
+
+pub fn History.read(hist: History, raw_cursor: i64) -> Vec<u8> {
+    let cursor: i64 = if raw_cursor < 0i64 { hist.base } else { raw_cursor }
+    let out: Vec<u8> = Vec.new<u8>()
+    et_bin.local_ipc.push_i64_be(mut out, hist.head)
+    out.push(if cursor < hist.base { 1u8 } else { 0u8 })
+    let eff_cursor: i64 = if cursor < hist.base { hist.base } else { cursor }
+    let start: i64 = hist.base
+    for i: u64 in 0u64..hist.chunks.len() {
+        let dlen: u64 = hist.chunks[i].data.len()
+        let end: i64 = start + if hist.records { 1i64 } else { dlen.to_i64() }
+        if eff_cursor < end {
+            let dv: [u8] = hist.chunks[i].data.view_of()
+            if hist.records {
+                out.push(hist.chunks[i].direction)
+                et_bin.local_ipc.push_u32_be(mut out, dlen.to_u32())
+                out.push_bytes(dv)
+            } else {
+                let off_i64: i64 = if eff_cursor > start { eff_cursor - start } else { 0i64 }
+                let off: u64 = off_i64.to_u64()
+                if off < dlen {
+                    out.push_bytes(dv[off..dlen])
+                }
+            }
+        }
+        start = end
+    }
+    out
+}
+
+pub enum ControlAction {
+    None,
+    Input { pub bytes: Vec<u8> },
+    Resize { pub encoded_info: Vec<u8> },
+    Kill,
+}
+
+pub struct Control {
+    pub output: History,
+    pub transcript: History,
+    pub size: et_core.proto.TerminalInfo,
+    pub created: i64,
+    pub activity: i64,
+    pub host: str,
+}
+
+priv fn strip_newlines(s: str) -> str {
+    let out: Vec<u8> = Vec.with_capacity<u8>(s.len())
+    for i: u64 in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b != 10u8 && b != 13u8 {
+            out.push(b)
+        }
+    }
+    et_bin.sys.bytes_to_str_lossy(out)
+}
+
+pub fn Control.new(host: str) -> Control needs { et_bin.sys.EtBinSys } {
+    let now_s: i64 = et_bin.sys.unix_secs()
+    Control {
+        output: History.new(OUTPUT_CAPACITY, false),
+        transcript: History.new(TRANSCRIPT_CAPACITY, true),
+        size: et_core.proto.TerminalInfo {
+            id: .None,
+            row: .Some(24i32),
+            column: .Some(132i32),
+            width: .None,
+            height: .None,
+            command: .None,
+            commandversion: .None,
+        },
+        created: now_s,
+        activity: now_s,
+        host: strip_newlines(host),
+    }
+}
+
+pub fn Control.observe_output(mut ctl: Control, bytes: [u8]) needs { et_bin.sys.EtBinSys } {
+    ctl.output.append(60u8, bytes)
+    ctl.transcript.append(60u8, bytes)
+    ctl.activity = et_bin.sys.unix_secs()
+}
+
+pub fn Control.handle_request(
+    mut ctl: Control,
+    opcode: u8,
+    payload: [u8],
+    connected: bool,
+) -> (Vec<u8>, ControlAction) needs { et_bin.sys.EtBinSys } fails { et_bin.sys.MsgError } {
+    if opcode == 1u8 || opcode == 7u8 {
+        if opcode == 7u8 {
+            let secret: Vec<u8> = std.bytes.of_str("<secret>")
+            ctl.transcript.append(62u8, secret)
+        } else {
+            ctl.transcript.append(62u8, payload)
+        }
+        ctl.activity = et_bin.sys.unix_secs()
+        let copy: Vec<u8> = Vec.with_capacity<u8>(payload.len)
+        copy.push_bytes(payload)
+        let reply: Vec<u8> = et_bin.local_ipc.control_frame(64u8, Vec.new<u8>())
+        return (move reply, .Input { bytes: move copy })
+    }
+    if opcode == 2u8 {
+        let parsed: et_core.proto.TerminalInfo = match try et_core.proto.TerminalInfo.decode(payload) {
+            .Ok(ti) => move ti,
+            .Err(_) => fail et_bin.sys.msg_err("bad TerminalInfo"),
+        }
+        // Strip command/id fields so a resize cannot smuggle KillSession.
+        ctl.size = et_core.proto.TerminalInfo {
+            id: .None,
+            row: parsed.row,
+            column: parsed.column,
+            width: parsed.width,
+            height: parsed.height,
+            command: .None,
+            commandversion: .None,
+        }
+        let enc: Vec<u8> = ctl.size.encode()
+        let reply: Vec<u8> = et_bin.local_ipc.control_frame(64u8, Vec.new<u8>())
+        return (move reply, .Resize { encoded_info: move enc })
+    }
+    if opcode == 3u8 || opcode == 6u8 {
+        if payload.len != 8u64 {
+            fail et_bin.sys.msg_err("cursor must contain eight bytes")
+        }
+        let cursor: i64 = et_bin.local_ipc.read_i64_be(payload, 0u64)
+        let body: Vec<u8> = if opcode == 3u8 {
+            ctl.output.read(cursor)
+        } else {
+            ctl.transcript.read(cursor)
+        }
+        let code: u8 = if opcode == 3u8 { 66u8 } else { 68u8 }
+        return (et_bin.local_ipc.control_frame(code, body), .None)
+    }
+    if opcode == 4u8 && payload.len == 0u64 {
+        let rows: i32 = match ctl.size.row {
+            .Some(r) => r,
+            .None => 24i32,
+        }
+        let cols: i32 = match ctl.size.column {
+            .Some(c) => c,
+            .None => 132i32,
+        }
+        let conn_i: i32 = if connected { 1i32 } else { 0i32 }
+        let pid: i32 = et_bin.sys.getpid()
+        let text: str = "alive=1\nconnected=$conn_i\nhost=${ctl.host}\npid=$pid\nrows=$rows\ncols=$cols\nheadCursor=${ctl.output.head}\ncreated=${ctl.created}\nlastActivity=${ctl.activity}\n"
+        let body: Vec<u8> = std.bytes.of_str(text)
+        return (et_bin.local_ipc.control_frame(67u8, body), .None)
+    }
+    if opcode == 5u8 && payload.len == 0u64 {
+        let reply: Vec<u8> = et_bin.local_ipc.control_frame(64u8, Vec.new<u8>())
+        return (move reply, .Kill)
+    }
+    fail et_bin.sys.msg_err("unknown opcode or invalid payload")
+}
+
+pub fn control_dir() -> str needs { std.sys.Env, et_bin.sys.EtBinSys } fails { et_bin.sys.MsgError } {
+    let .Some(home) = std.sys.Env.var("HOME") else {
+        fail et_bin.sys.msg_err("HOME is not set")
+    }
+    if home.is_empty() {
+        fail et_bin.sys.msg_err("HOME is not set")
+    }
+    let root: str = "$home/.et"
+    et_bin.local_ipc.private_dir(root)?
+    let dir: str = "$root/control"
+    et_bin.local_ipc.private_dir(dir)?
+    dir
+}
+
+pub fn valid_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 63u64 {
+        return false
+    }
+    let first: u8 = name.byte(0u64)
+    let first_ok: bool = (first >= 48u8 && first <= 57u8)
+        || (first >= 65u8 && first <= 90u8)
+        || (first >= 97u8 && first <= 122u8)
+    if !first_ok {
+        return false
+    }
+    for i: u64 in 0u64..name.len() {
+        let b: u8 = name.byte(i)
+        let ok: bool = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 46u8
+            || b == 95u8
+            || b == 45u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn sanitize_reason(reason: str) -> str {
+    let out: Vec<u8> = Vec.with_capacity<u8>(reason.len())
+    for i: u64 in 0u64..reason.len() {
+        let b: u8 = reason.byte(i)
+        if b == 10u8 || b == 13u8 {
+            out.push(32u8)
+        } else {
+            out.push(b)
+        }
+    }
+    et_bin.sys.bytes_to_str_lossy(out)
+}
+
+pub fn write_tombstone(
+    path: str,
+    reason: Option<str>,
+) needs { et_bin.sys.EtBinSys } fails { et_bin.sys.MsgError } {
+    et_bin.sys.unlink_path(path)
+    if reason is .Some(r) {
+        let line: str = "${et_bin.sys.unix_secs()} ${sanitize_reason(r)}\n"
+        let raw: Vec<u8> = std.bytes.of_str(line)
+        if (try et_bin.sys.write_file_mode(path, raw, 0o600u32)).is_err() {
+            fail et_bin.sys.msg_err("failed writing control tombstone")
+        }
+    }
+}
+
+pub fn tombstone(
+    name: str,
+    reason: Option<str>,
+) needs { std.sys.Env, et_bin.sys.EtBinSys } fails { et_bin.sys.MsgError } {
+    if !valid_name(name) {
+        fail et_bin.sys.msg_err("invalid control session name")
+    }
+    let dir: str = control_dir()?
+    write_tombstone("$dir/$name.gone", reason)?
+}

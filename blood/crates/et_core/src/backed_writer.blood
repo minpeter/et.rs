@@ -1,0 +1,342 @@
+/// Pure state machine mirroring upstream `BackedWriter` + et.rs connected/ack trimming
+/// + EternalTerminal #946 per-packet memory overhead accounting.
+namespace et_core.backed_writer
+
+pub const MAX_BACKUP_BYTES: i64 = 64i64 * 1024i64 * 1024i64
+pub const DISCONNECT_BUFFER_BYTES: i64 = 64i64 * 1024i64 * 1024i64
+pub const MAX_RECOVERY_BACKUP_BYTES: i64 = 76i64 * 1024i64 * 1024i64
+pub const MAX_BACKUP_PACKETS: u64 = 262_144u64
+pub const MAX_DISCONNECT_PACKETS: u64 = 262_144u64
+pub const CONNECTED_BACKUP_BYTES: i64 = 8i64 * 1024i64 * 1024i64
+pub const CONNECTED_BACKUP_PACKETS: u64 = 32_768u64
+pub const MAX_UNACKNOWLEDGED_BYTES: i64 = 4i64 * 1024i64 * 1024i64
+pub const ACK_RETAIN_SLACK_PACKETS: u64 = 1024u64
+pub const ACK_RETAIN_SLACK_BYTES: u64 = 256u64 * 1024u64
+pub const ACK_RETAIN_FLOOR_PACKETS: u64 = 16u64
+/// EternalTerminal #946: estimated per-entry container & heap allocator overhead so
+/// streams of small packets (keepalives / keystroke echoes) cannot push RSS past caps.
+pub const PACKET_OVERHEAD_BYTES: i64 = 64i64
+
+/// Estimated memory footprint (bytes) of one queued packet with wire length `wire_len`.
+pub fn packet_memory_bytes(wire_len: i64) -> i64 {
+    wire_len + PACKET_OVERHEAD_BYTES
+}
+
+@derive(std.Eq)
+pub enum WriterOutcome {
+    Skipped,
+    BufferedOnly,
+    Send { frame: Vec<u8> },
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum RecoverError {
+    AheadOfServer,
+    TooFarBehind,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct DeliveryBacklog {
+    pub acknowledged: i64,
+    pub unacknowledged_bytes: i64,
+}
+
+pub struct ReservedWrite {
+    priv prefix: [u8; 6],
+    priv nonce: [u8; 24],
+    priv key: [u8; 32],
+    priv packet_wire_len: u64,
+}
+
+pub fn ReservedWrite.encrypt(
+    r: ReservedWrite,
+    payload: [u8],
+) -> Vec<u8> needs { et_sys.sodium.Sodium } fails { et_core.crypto.EncryptError } {
+    et_core.crypto.CryptoHandler.encrypt_detached(r.prefix, payload, r.nonce, r.key)?
+}
+
+pub fn ReservedWrite.header(r: ReservedWrite) -> u8 {
+    r.prefix[5]
+}
+
+pub fn ReservedWrite.payload_len(r: ReservedWrite) -> u64 {
+    r.packet_wire_len - 2u64 - et_core.crypto.MAC_LEN
+}
+
+pub struct BackedWriter {
+    priv crypto: et_core.crypto.CryptoHandler,
+    priv backup: std.VecDeque<Vec<u8>>,
+    priv backup_size: i64,
+    priv disconnected_bytes: i64,
+    priv disconnected_packets: u64,
+    priv sequence: i64,
+    priv connected: bool,
+    priv acknowledged: Option<i64>,
+    priv unacknowledged_bytes: i64,
+}
+
+pub fn BackedWriter.new(move crypto: et_core.crypto.CryptoHandler, connected: bool) -> BackedWriter {
+    BackedWriter {
+        crypto: move crypto,
+        backup: std.VecDeque.new<Vec<u8>>(),
+        backup_size: 0i64,
+        disconnected_bytes: 0i64,
+        disconnected_packets: 0u64,
+        sequence: 0i64,
+        connected,
+        acknowledged: .None,
+        unacknowledged_bytes: 0i64,
+    }
+}
+
+priv fn checked_add_le(a: i64, b: i64, cap: i64) -> bool {
+    if b < 0i64 { return false }
+    a <= cap - b
+}
+
+priv fn frame_wire_len(frame: [u8]) -> i64 {
+    (frame.len - 4u64).to_i64()
+}
+
+pub fn BackedWriter.reserve_write(
+    mut w: BackedWriter,
+    header: u8,
+    payload_len: u64,
+) -> Option<ReservedWrite> {
+    if payload_len > (et_core.framing.MAX_PROTO_LEN.to_u64() - 2u64 - et_core.crypto.MAC_LEN) {
+        return .None
+    }
+    let packet_wire_len: u64 = 2u64 + payload_len + et_core.crypto.MAC_LEN
+    let projected_mem: i64 = packet_memory_bytes(packet_wire_len.to_i64())
+    if !w.connected {
+        let disconnected_fits: bool =
+            checked_add_le(w.disconnected_bytes, projected_mem, DISCONNECT_BUFFER_BYTES)
+        let recovery_fits: bool =
+            checked_add_le(w.backup_size, projected_mem, MAX_RECOVERY_BACKUP_BYTES)
+        if !disconnected_fits
+            || w.disconnected_packets >= MAX_DISCONNECT_PACKETS
+            || !recovery_fits
+        {
+            return .None
+        }
+    }
+    let len_u32: u32 = packet_wire_len.to_u32()
+    let prefix: [u8; 6] = [
+        ((len_u32 >> 24u32) & 0xffu32).to_u8(),
+        ((len_u32 >> 16u32) & 0xffu32).to_u8(),
+        ((len_u32 >> 8u32) & 0xffu32).to_u8(),
+        (len_u32 & 0xffu32).to_u8(),
+        1u8,
+        header,
+    ]
+    let nk: et_core.crypto.NonceAndKey = w.crypto.next_nonce_and_key()
+    .Some(ReservedWrite {
+        prefix,
+        nonce: nk.nonce,
+        key: nk.key,
+        packet_wire_len,
+    })
+}
+
+priv fn BackedWriter.release_slack_capacity(mut w: BackedWriter) {
+    let cap: u64 = w.backup.capacity()
+    let cur_len: u64 = w.backup.len()
+    if cap > 4096u64 && cap / 4u64 > cur_len {
+        let target: u64 = if cur_len == 0u64 { 0u64 } else { cur_len * 2u64 }
+        let fresh: std.VecDeque<Vec<u8>> = std.VecDeque.with_capacity<Vec<u8>>(target)
+        while w.backup.pop_front() is .Some(item) {
+            fresh.push_back(move item)
+        }
+        w.backup = move fresh
+    }
+}
+
+pub fn BackedWriter.commit_write(
+    mut w: BackedWriter,
+    move reserved: ReservedWrite,
+    move frame: Vec<u8>,
+) -> WriterOutcome {
+    let wire_len: i64 = reserved.packet_wire_len.to_i64()
+    let entry_mem: i64 = packet_memory_bytes(wire_len)
+    w.unacknowledged_bytes += wire_len
+    if !w.connected {
+        w.backup.push_front(move frame)
+        w.backup_size += entry_mem
+        w.sequence += 1i64
+        w.disconnected_bytes += entry_mem
+        w.disconnected_packets += 1u64
+        return WriterOutcome.BufferedOnly
+    }
+    let out_frame: Vec<u8> = frame.clone()
+    w.backup.push_front(move frame)
+    w.backup_size += entry_mem
+    w.sequence += 1i64
+
+    let unacknowledged: u64 = match w.acknowledged {
+        .Some(acked) => {
+            let diff: i64 = w.sequence - acked
+            if diff < 0i64 { std.u64.MAX } else { diff.to_u64() }
+        }
+        .None => std.u64.MAX,
+    }
+    while (w.backup_size > CONNECTED_BACKUP_BYTES
+        || w.backup.len() > CONNECTED_BACKUP_PACKETS)
+        && w.backup.len() > unacknowledged
+    {
+        let .Some(old) = w.backup.pop_back() else { break }
+        w.backup_size -= packet_memory_bytes(frame_wire_len(old))
+    }
+    while w.backup_size > MAX_BACKUP_BYTES || w.backup.len() > MAX_BACKUP_PACKETS {
+        let .Some(old) = w.backup.pop_back() else { break }
+        w.backup_size -= packet_memory_bytes(frame_wire_len(old))
+    }
+    w.release_slack_capacity()
+    WriterOutcome.Send { frame: move out_frame }
+}
+
+pub fn BackedWriter.write_packet(
+    mut w: BackedWriter,
+    header: u8,
+    payload: [u8],
+) -> WriterOutcome needs { et_sys.sodium.Sodium } fails { et_core.crypto.EncryptError } {
+    let .Some(reserved) = w.reserve_write(header, payload.len) else {
+        return WriterOutcome.Skipped
+    }
+    let frame: Vec<u8> = reserved.encrypt(payload)?
+    w.commit_write(move reserved, move frame)
+}
+
+pub fn BackedWriter.recover(
+    w: BackedWriter,
+    last_valid_sequence: i64,
+) -> Vec<Vec<u8>> fails { RecoverError } {
+    let messages_to_recover: i64 = w.sequence - last_valid_sequence
+    if messages_to_recover < 0i64 {
+        fail RecoverError.AheadOfServer
+    }
+    if messages_to_recover == 0i64 {
+        return Vec.new<Vec<u8>>()
+    }
+    let count: u64 = messages_to_recover.to_u64()
+    if count > w.backup.len() {
+        fail RecoverError.TooFarBehind
+    }
+    let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(count)
+    // `backup` stores newest-first; emit oldest-first.
+    let i: u64 = count
+    while i > 0u64 {
+        i -= 1u64
+        if w.backup.get(i) is .Some(frame) {
+            let fview: [u8] = frame.view_of()
+            let serialized: Vec<u8> = Vec.with_capacity<u8>(fview.len - 4u64)
+            serialized.push_bytes(fview[4u64..fview.len])
+            out.push(move serialized)
+        }
+    }
+    out
+}
+
+pub fn BackedWriter.acknowledge(mut w: BackedWriter, acknowledged: i64) {
+    if !w.connected || acknowledged < 0i64 || acknowledged > w.sequence {
+        return
+    }
+    let unacknowledged: u64 = (w.sequence - acknowledged).to_u64()
+    w.acknowledged = .Some(acknowledged)
+
+    let unacked_bytes: i64 = 0i64
+    let scan_limit: u64 = std.num.min<u64>(unacknowledged, w.backup.len())
+    let idx: u64 = 0u64
+    while idx < scan_limit {
+        if w.backup.get(idx) is .Some(frame) {
+            unacked_bytes += frame_wire_len(frame.view_of())
+        }
+        idx += 1u64
+    }
+    w.unacknowledged_bytes = unacked_bytes
+
+    let keep: u64 = scan_limit
+    let slack_packets: u64 = 0u64
+    let slack_bytes: u64 = 0u64
+    while slack_packets < ACK_RETAIN_SLACK_PACKETS {
+        let .Some(frame) = w.backup.get(keep) else { break }
+        let wire_len: u64 = frame.len() - 4u64
+        if slack_packets >= ACK_RETAIN_FLOOR_PACKETS
+            && slack_bytes + wire_len > ACK_RETAIN_SLACK_BYTES
+        {
+            break
+        }
+        slack_packets += 1u64
+        slack_bytes += wire_len
+        keep += 1u64
+    }
+    while w.backup.len() > keep {
+        let .Some(old) = w.backup.pop_back() else { break }
+        w.backup_size -= packet_memory_bytes(frame_wire_len(old))
+    }
+    w.release_slack_capacity()
+}
+
+pub fn BackedWriter.delivery_backlog(w: BackedWriter) -> Option<DeliveryBacklog> {
+    match w.acknowledged {
+        .Some(acked) => .Some(DeliveryBacklog {
+            acknowledged: acked,
+            unacknowledged_bytes: w.unacknowledged_bytes,
+        }),
+        .None => .None,
+    }
+}
+
+pub fn BackedWriter.revive(mut w: BackedWriter) {
+    w.connected = true
+    w.disconnected_bytes = 0i64
+    w.disconnected_packets = 0u64
+    while w.backup_size > MAX_BACKUP_BYTES || w.backup.len() > MAX_BACKUP_PACKETS {
+        let .Some(old) = w.backup.pop_back() else { break }
+        w.backup_size -= packet_memory_bytes(frame_wire_len(old))
+    }
+    w.release_slack_capacity()
+}
+
+pub fn BackedWriter.reset(
+    mut w: BackedWriter,
+    salt: [u8],
+) needs { et_sys.sodium.Sodium } fails { et_core.crypto.ProofError } {
+    w.crypto.rekey(salt)?
+    w.backup = std.VecDeque.new<Vec<u8>>()
+    w.backup_size = 0i64
+    w.disconnected_bytes = 0i64
+    w.disconnected_packets = 0u64
+    w.sequence = 0i64
+    w.connected = false
+    w.acknowledged = .None
+    w.unacknowledged_bytes = 0i64
+}
+
+pub fn BackedWriter.invalidate(mut w: BackedWriter) {
+    w.connected = false
+}
+
+pub fn BackedWriter.has_capacity(w: BackedWriter, bytes: i64) -> bool {
+    if w.connected {
+        return true
+    }
+    if bytes < 0i64 || bytes > et_core.framing.MAX_PROTO_LEN {
+        return false
+    }
+    let projected: i64 = packet_memory_bytes(bytes + 2i64 + et_core.crypto.MAC_LEN.to_i64())
+    checked_add_le(w.disconnected_bytes, projected, DISCONNECT_BUFFER_BYTES)
+        && w.disconnected_packets < MAX_DISCONNECT_PACKETS
+        && checked_add_le(w.backup_size, projected, MAX_RECOVERY_BACKUP_BYTES)
+}
+
+pub fn BackedWriter.sequence(w: BackedWriter) -> i64 {
+    w.sequence
+}
+
+pub fn BackedWriter.backup_size(w: BackedWriter) -> i64 {
+    w.backup_size
+}
+
+pub fn BackedWriter.connected(w: BackedWriter) -> bool {
+    w.connected
+}

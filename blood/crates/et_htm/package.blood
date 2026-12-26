@@ -1,0 +1,10 @@
+Package {
+    name: "et_htm"
+    ffi: Ffi {
+        symbols: ["et_htm_*"]
+        common: Link {
+            c_sources: ["c/et_htm_sys.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+        }
+    }
+}

@@ -1,0 +1,934 @@
+/// Canonical tmux control-mode command dispatcher (`et-htm/src/control.rs` parity).
+namespace et_htm.control
+
+@derive(std.Eq, Copy)
+pub struct ClientFlags {
+    pub no_output: bool = false,
+    pub pause: Option<u32> = .None,
+    pub wait_exit: bool = false,
+}
+
+pub fn ClientFlags.default() -> ClientFlags {
+    ClientFlags { no_output: false, pause: .None, wait_exit: false }
+}
+
+priv struct FlagEntry {
+    priv key: u8,
+    priv values: Vec<str>,
+}
+
+priv struct ParsedArgs {
+    priv flags: Vec<FlagEntry>,
+    priv words: Vec<str>,
+}
+
+priv fn str_contains_byte(s: str, b: u8) -> bool {
+    for i: u64 in 0u64..s.len() {
+        if s.byte(i) == b {
+            return true
+        }
+    }
+    false
+}
+
+priv fn add_flag(mut args: ParsedArgs, key: u8, value: Option<str>) {
+    for i: u64 in 0u64..args.flags.len() {
+        if args.flags[i].key == key {
+            if value is .Some(v) {
+                args.flags[i].values.push(v.clone())
+            }
+            return ()
+        }
+    }
+    let vals: Vec<str> = Vec.new<str>()
+    if value is .Some(v) {
+        vals.push(v.clone())
+    }
+    args.flags.push(FlagEntry { key, values: move vals })
+}
+
+priv fn parse_args(tokens: [str], start_idx: u64, value_flags: str) -> ParsedArgs {
+    let args: ParsedArgs = ParsedArgs { flags: Vec.new<FlagEntry>(), words: Vec.new<str>() }
+    let i: u64 = start_idx
+    let n: u64 = tokens.len
+    while i < n {
+        let tok: str = tokens[i].clone()
+        if tok == "--" {
+            i += 1u64
+            while i < n {
+                args.words.push(tokens[i].clone())
+                i += 1u64
+            }
+            break
+        }
+        let tlen: u64 = tok.len()
+        if tlen > 1u64 && tok.byte(0u64) == 45u8 && tok.byte(1u64) != 45u8 {
+            let pos: u64 = 1u64
+            while pos < tlen {
+                let flag: u8 = tok.byte(pos)
+                pos += 1u64
+                if str_contains_byte(value_flags, flag) {
+                    if pos < tlen {
+                        add_flag(mut args, flag, .Some(tok[pos..tlen].clone()))
+                        break
+                    }
+                    if i + 1u64 < n {
+                        let next_tok: str = tokens[i + 1u64].clone()
+                        if next_tok.len() <= 1u64 || next_tok.byte(0u64) != 45u8 {
+                            i += 1u64
+                            add_flag(mut args, flag, .Some(next_tok))
+                            break
+                        }
+                    }
+                    add_flag(mut args, flag, .None)
+                } else {
+                    add_flag(mut args, flag, .None)
+                }
+            }
+        } else {
+            args.words.push(tok)
+        }
+        i += 1u64
+    }
+    args
+}
+
+priv fn ParsedArgs.has(this: ParsedArgs, key: u8) -> bool {
+    for i: u64 in 0u64..this.flags.len() {
+        if this.flags[i].key == key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ParsedArgs.get(this: ParsedArgs, key: u8) -> Option<str> {
+    for i: u64 in 0u64..this.flags.len() {
+        if this.flags[i].key == key {
+            let vn: u64 = this.flags[i].values.len()
+            if vn > 0u64 {
+                return .Some(this.flags[i].values[vn - 1u64].clone())
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn ParsedArgs.get_all(this: ParsedArgs, key: u8) -> Vec<str> {
+    for i: u64 in 0u64..this.flags.len() {
+        if this.flags[i].key == key {
+            let out: Vec<str> = Vec.with_capacity<str>(this.flags[i].values.len())
+            for j: u64 in 0u64..this.flags[i].values.len() {
+                out.push(this.flags[i].values[j].clone())
+            }
+            return out
+        }
+    }
+    Vec.new<str>()
+}
+
+priv fn ParsedArgs.word(this: ParsedArgs) -> str {
+    if this.words.len() > 0u64 { this.words[0u64].clone() } else { "" }
+}
+
+pub fn format_window_pane(
+    state: et_htm.state.MultiplexerState,
+    template: str,
+    window: u32,
+    pane: u32,
+) -> str needs { et_htm.sys.HtmSys } fails { et_htm.state.HtmError } {
+    let sess: u32 = match state.window_index(window) {
+        .Some(wi) => state.windows[wi].session,
+        .None => state.active,
+    }
+    et_htm.formats.expand(state, template, sess, .Some(window), .Some(pane))?
+}
+
+priv fn value_flags_for(name: str) -> str {
+    if name == "refresh-client" || name == "refresh" { return "CABfFrt" }
+    if name == "capture-pane" || name == "capturep" { return "tSEb" }
+    if name == "send-keys" || name == "send" || name == "display-message" || name == "display" || name == "copy-mode" {
+        return "t"
+    }
+    if name == "list-windows" || name == "lsw" || name == "list-panes" || name == "lsp"
+        || name == "list-sessions" || name == "list-session" || name == "ls"
+    {
+        return "Ftf"
+    }
+    if name == "new-window" || name == "neww" || name == "split-window" || name == "splitw" {
+        return "tcFnl"
+    }
+    if name == "kill-pane" || name == "killp" || name == "kill-window" || name == "killw"
+        || name == "select-pane" || name == "selectp" || name == "select-window" || name == "selectw"
+        || name == "resize-pane" || name == "resizep" || name == "resize-window" || name == "resizew"
+        || name == "rename-window" || name == "renamew" || name == "select-layout" || name == "selectl"
+    {
+        return "tTxy"
+    }
+    if name == "attach-session" || name == "attach" || name == "new-session" || name == "new"
+        || name == "kill-session" || name == "rename-session" || name == "rename"
+    {
+        return "tsnc"
+    }
+    if name == "show-buffer" || name == "showb" || name == "set-buffer" || name == "setb" {
+        return "b"
+    }
+    if name == "swap-pane" || name == "swapp" || name == "move-pane" || name == "movep"
+        || name == "break-pane" || name == "breakp" || name == "join-pane" || name == "joinp"
+    {
+        return "stF"
+    }
+    if name == "show-options" || name == "show" || name == "show-option"
+        || name == "set-option" || name == "set" || name == "show-window-options"
+        || name == "showw" || name == "set-window-option" || name == "setw"
+    {
+        return "to"
+    }
+    if name == "unlink-window" || name == "unlinkw" || name == "link-window"
+        || name == "linkw" || name == "move-window" || name == "movew"
+    {
+        return "st"
+    }
+    "tFcsnb"
+}
+
+priv fn parse_int_prefix(raw: str, fallback: i32) -> i32 {
+    let n: u64 = raw.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let b: u8 = raw.byte(pos)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8 {
+            pos += 1u64
+        } else {
+            break
+        }
+    }
+    if pos >= n {
+        return fallback
+    }
+    let neg: bool = false
+    if raw.byte(pos) == 45u8 {
+        neg = true
+        pos += 1u64
+    } else if raw.byte(pos) == 43u8 {
+        pos += 1u64
+    }
+    let start: u64 = pos
+    while pos < n && raw.byte(pos) >= 48u8 && raw.byte(pos) <= 57u8 {
+        pos += 1u64
+    }
+    if pos == start {
+        return fallback
+    }
+    let acc: i64 = 0i64
+    for i: u64 in start..pos {
+        let d: i64 = (raw.byte(i) - 48u8).to_i64()
+        let next: Option<i64> = try {
+            let m: i64 = acc.checked_mul(10i64)?
+            .Some(m.checked_add(d)?)
+        } catch {
+            std.Overflow { .. } => .None,
+        }
+        let .Some(v) = next else { return fallback }
+        acc = v
+    }
+    let signed: i64 = if neg { -acc } else { acc }
+    if signed < -2147483648i64 || signed > 2147483647i64 {
+        return fallback
+    }
+    signed.to_i32()
+}
+
+priv fn parse_dimension(raw: Option<str>, fallback: u16, max: u16) -> u16 fails { et_htm.state.HtmError } {
+    let s: str = match raw { .Some(v) => v.clone(), .None => "" }
+    let v: i32 = parse_int_prefix(s, fallback.to_i32())
+    let clamped: i32 = if v < 1i32 { 1i32 } else { v }
+    if clamped > max.to_i32() {
+        fail et_htm.state.htm_err("size exceeds $max")
+    }
+    clamped.to_u16()
+}
+
+priv fn list_row(mut output: str, row: str) fails { et_htm.state.HtmError } {
+    if output.len() > 0u64 {
+        et_htm.formats.append(mut output, "\n")?
+    }
+    et_htm.formats.append(mut output, row)?
+}
+
+priv fn split_once_byte(s: str, sep: u8) -> Option<(str, str)> {
+    for i: u64 in 0u64..s.len() {
+        if s.byte(i) == sep {
+            return .Some((s[0u64..i].clone(), s[i + 1u64..s.len()].clone()))
+        }
+    }
+    .None
+}
+
+priv fn non_empty_opt(o: Option<str>, default_val: str) -> str {
+    match o {
+        .Some(s) => if s.len() > 0u64 { s.clone() } else { default_val.clone() },
+        .None => default_val.clone(),
+    }
+}
+
+pub fn session_changed(mut state: et_htm.state.MultiplexerState) {
+    state.emit_session_changed()
+}
+
+/// Execute one parsed tmux control-mode command word list against `state`.
+pub fn execute(
+    mut state: et_htm.state.MultiplexerState,
+    mut flags: ClientFlags,
+    words: [str],
+) -> Vec<u8> needs { et_htm.sys.HtmSys } fails { et_htm.state.HtmError } {
+    if words.len == 0u64 {
+        fail et_htm.state.htm_err("missing command")
+    }
+    let name: str = words[0u64].clone()
+    let args: ParsedArgs = parse_args(words, 1u64, value_flags_for(name))
+    let target: Option<str> = args.get(116u8) // 't'
+    let session_target: Option<str> = match target {
+        .Some(t) => .Some(t.clone()),
+        .None => args.get(115u8), // 's'
+    }
+    let output: str = ""
+
+    if name == "display-message" || name == "display" {
+        let s: u32 = state.active
+        let w: u32 = state.active_window()
+        let p: u32 = state.active_pane()
+        if target is .Some(t) {
+            if t.len() > 0u64 {
+                let b0: u8 = t.byte(0u64)
+                if b0 == 37u8 {
+                    let id: u32 = state.parse_pane_target(.Some(t.clone()))?
+                    if state.has_pane(id) {
+                        p = id
+                        w = state.window_of(p)?
+                    }
+                } else if b0 == 64u8 {
+                    let id: u32 = state.parse_window_target(.Some(t.clone()))?
+                    if state.window_index(id) is .Some(wi) {
+                        w = id
+                        p = state.windows[wi].active
+                    }
+                } else if b0 == 36u8 {
+                    let id: u32 = state.parse_session_target(.Some(t.clone()))?
+                    if state.session_index(id) is .Some(si) {
+                        s = id
+                        w = state.sessions[si].active
+                        if state.window_index(w) is .Some(wi) {
+                            p = state.windows[wi].active
+                        }
+                    }
+                }
+            }
+        }
+        if args.has(112u8) { // 'p'
+            let fmt: str = if args.words.len() > 0u64 { args.words[0u64].clone() } else { "#{pane_id}" }
+            output = et_htm.formats.expand(state, fmt, s, .Some(w), .Some(p))?
+        }
+    } else if name == "list-sessions" || name == "list-session" || name == "ls" {
+        let fmt: str = non_empty_opt(args.get(70u8), "#{session_id} #{session_name}")
+        for i: u64 in 0u64..state.sessions.len() {
+            let sid: u32 = state.sessions[i].id
+            let row: str = et_htm.formats.expand(state, fmt, sid, .None, .None)?
+            list_row(mut output, row)?
+        }
+    } else if name == "list-windows" || name == "lsw" {
+        let parsed_s: u32 = state.parse_session_target(session_target)?
+        let s: u32 = if parsed_s == 0u32 { state.active } else { state.session_target(session_target)? }
+        let fmt: str = non_empty_opt(
+            args.get(70u8),
+            "#{window_id} #{window_layout} #{window_flags} #{window_visible_layout}",
+        )
+        if state.session_index(s) is .Some(si) {
+            let wins: Vec<u32> = Vec.with_capacity<u32>(state.sessions[si].windows.len())
+            for i: u64 in 0u64..state.sessions[si].windows.len() {
+                wins.push(state.sessions[si].windows[i])
+            }
+            for i: u64 in 0u64..wins.len() {
+                let wid: u32 = wins[i]
+                if state.window_index(wid) is .Some(wi) {
+                    let ap: u32 = state.windows[wi].active
+                    let row: str = format_window_pane(state, fmt, wid, ap)?
+                    list_row(mut output, row)?
+                }
+            }
+        }
+    } else if name == "list-panes" || name == "lsp" {
+        let is_pane_target: bool = match target {
+            .Some(t) => t.len() > 0u64 && t.byte(0u64) == 37u8,
+            .None => false,
+        }
+        let id: u32 = if is_pane_target {
+            state.parse_pane_target(target)?
+        } else {
+            state.parse_window_target(target)?
+        }
+        let windows: Vec<u32> = Vec.new<u32>()
+        if args.has(97u8) { // 'a'
+            if state.session_index(state.active) is .Some(si) {
+                for i: u64 in 0u64..state.sessions[si].windows.len() {
+                    windows.push(state.sessions[si].windows[i])
+                }
+            }
+        } else {
+            let chosen: u32 = if state.has_window(id) {
+                id
+            } else {
+                try {
+                    state.window_of(id)?
+                } catch {
+                    et_htm.state.HtmError { .. } => state.active_window(),
+                }
+            }
+            windows.push(chosen)
+        }
+        let fmt: str = non_empty_opt(args.get(70u8), "#{pane_id} #{pane_width} #{pane_height}")
+        for wi_pos: u64 in 0u64..windows.len() {
+            let wid: u32 = windows[wi_pos]
+            if state.window_index(wid) is .Some(wi) {
+                let chunk: str = ""
+                let ps: Vec<u32> = state.windows[wi].layout.panes()
+                for pi_pos: u64 in 0u64..ps.len() {
+                    let row: str = format_window_pane(state, fmt, wid, ps[pi_pos])?
+                    list_row(mut chunk, row)?
+                }
+                if chunk.len() > 0u64 {
+                    list_row(mut output, chunk)?
+                }
+            }
+        }
+    } else if name == "new-window" || name == "neww" {
+        let w: u32 = state.new_window(args.get(110u8), args.get(99u8))?
+        if args.has(80u8) { // 'P'
+            let fmt: str = match args.get(70u8) { .Some(f) => f, .None => "#{window_id}" }
+            let ap: u32 = match state.window_index(w) { .Some(wi) => state.windows[wi].active, .None => 0u32 }
+            output = format_window_pane(state, fmt, w, ap)?
+        }
+    } else if name == "split-window" || name == "splitw" {
+        let src: u32 = state.pane_target(target)?
+        let axis: et_htm.layout.Axis = if args.has(104u8) && !args.has(118u8) { .Horizontal } else { .Vertical }
+        let p: u32 = state.split(src, axis, args.get(99u8))?
+        if args.has(80u8) { // 'P'
+            let fmt: str = match args.get(70u8) { .Some(f) => f, .None => "#{pane_id}" }
+            let wid: u32 = state.window_of(p)?
+            output = et_htm.formats.expand(state, fmt, state.active, .Some(wid), .Some(p))?
+        }
+    } else if name == "send-keys" || name == "send" {
+        let p: u32 = state.pane_target(target)?
+        let encoded: Vec<u8> = encode_keys(args.words, args.has(72u8), args.has(108u8))
+        if state.pane_index(p) is .Some(pi) {
+            try {
+                state.panes[pi].terminal.append_data(encoded)?
+            } catch {
+                e => fail et_htm.state.htm_err(e.message()),
+            }
+        }
+    } else if name == "select-pane" || name == "selectp" {
+        let p: u32 = state.pane_target(target)?
+        let w: u32 = state.window_of(p)?
+        if args.has(84u8) { // 'T'
+            let new_title: str = match args.get(84u8) { .Some(v) => v, .None => "" }
+            if state.pane_index(p) is .Some(pi) {
+                state.panes[pi].title = new_title
+            }
+        } else {
+            if state.window_index(w) is .Some(wi) {
+                state.windows[wi].active = p
+                let sid: u32 = state.windows[wi].session
+                if state.session_index(sid) is .Some(si) {
+                    state.sessions[si].active = w
+                }
+            }
+            state.notify("%window-pane-changed @$w %$p\n")
+        }
+    } else if name == "select-window" || name == "selectw" {
+        let w: u32 = state.window_target(target)?
+        if state.window_index(w) is .Some(wi) {
+            let s: u32 = state.windows[wi].session
+            if state.session_index(s) is .Some(si) {
+                state.sessions[si].active = w
+            }
+            state.notify("%session-window-changed $$$s @$w\n")
+        }
+    } else if name == "resize-pane" || name == "resizep" {
+        let _: u32 = state.parse_pane_target(target)?
+        let any_flag: bool = args.has(90u8) || args.has(120u8) || args.has(121u8)
+            || args.has(76u8) || args.has(82u8) || args.has(85u8) || args.has(68u8)
+        if !any_flag {
+            return Vec.new<u8>()
+        }
+        let p: u32 = state.pane_target(target)?
+        let w: u32 = state.window_of(p)?
+        if args.has(90u8) { // 'Z'
+            if state.window_index(w) is .Some(wi) {
+                if state.windows[wi].zoom is .Some(_) {
+                    state.windows[wi].zoom = .None
+                } else if p != 0u32 {
+                    state.windows[wi].zoom = .Some(p)
+                }
+            }
+            state.resize(w)?
+            state.layout_changed(w)
+        } else if args.has(120u8) || args.has(121u8) {
+            let cols: Option<u16> = match args.get(120u8) {
+                .Some(xs) => if parse_int_prefix(xs, 0i32) > 0i32 {
+                    .Some(parse_dimension(.Some(xs), 1u16, 512u16)?)
+                } else { .None },
+                .None => .None,
+            }
+            let rows: Option<u16> = match args.get(121u8) {
+                .Some(ys) => if parse_int_prefix(ys, 0i32) > 0i32 {
+                    .Some(parse_dimension(.Some(ys), 1u16, 256u16)?)
+                } else { .None },
+                .None => .None,
+            }
+            state.resize_pane(p, cols, rows)?
+        } else {
+            let amount: i32 = parse_int_prefix(args.word(), 1i32)
+            if args.has(76u8) {
+                state.resize_direction(p, .Left, amount)?
+            } else if args.has(82u8) {
+                state.resize_direction(p, .Right, amount)?
+            } else if args.has(85u8) {
+                state.resize_direction(p, .Up, amount)?
+            } else if args.has(68u8) {
+                state.resize_direction(p, .Down, amount)?
+            }
+        }
+    } else if name == "resize-window" || name == "resizew" {
+        let w: u32 = state.window_target(target)?
+        let cols: u16 = parse_dimension(args.get(120u8), state.client_cols, 512u16)?
+        let rows: u16 = parse_dimension(args.get(121u8), state.client_rows, 256u16)?
+        if state.window_index(w) is .Some(wi) {
+            state.windows[wi].rect = et_htm.layout.Rect { cols, rows, x: 0u16, y: 0u16 }
+        }
+        state.resize(w)?
+        state.layout_changed(w)
+    } else if name == "kill-pane" || name == "killp" {
+        let p: u32 = state.parse_pane_target(target)?
+        state.close(p)?
+    } else if name == "kill-window" || name == "killw" || name == "unlink-window" || name == "unlinkw" {
+        let w: u32 = state.parse_window_target(target)?
+        state.close_window(w)
+    } else if name == "select-layout" || name == "selectl" {
+        let w: u32 = state.window_target(target)?
+        if state.window_index(w) is .Some(wi) {
+            if state.windows[wi].layout.panes().len() > 1u64 {
+                let lname: str = args.word()
+                let chosen: str = if lname.len() == 0u64 { "tiled" } else { lname }
+                state.windows[wi].layout.select(chosen)
+                state.resize(w)?
+                state.layout_changed(w)
+            }
+        }
+    } else if name == "swap-pane" || name == "swapp" {
+        let a: u32 = state.parse_pane_target(args.get(115u8))?
+        let b: u32 = state.parse_pane_target(target)?
+        state.swap(a, b)?
+    } else if name == "move-pane" || name == "movep" || name == "join-pane" || name == "joinp" {
+        let src: u32 = state.parse_pane_target(args.get(115u8))?
+        let dst: u32 = state.parse_pane_target(target)?
+        let axis: et_htm.layout.Axis = if args.has(104u8) && !args.has(118u8) { .Horizontal } else { .Vertical }
+        state.move_pane(src, dst, axis, args.has(98u8))?
+    } else if name == "break-pane" || name == "breakp" {
+        let spec: Option<str> = match args.get(115u8) {
+            .Some(s) => if s.len() > 0u64 { .Some(s) } else { .None },
+            .None => .None,
+        }
+        if spec is .None {
+            if target is .Some(t) {
+                if t.len() > 0u64 {
+                    spec = .Some(t.clone())
+                }
+            }
+        }
+        if spec is .None && args.words.len() > 0u64 {
+            spec = .Some(args.words[0u64].clone())
+        }
+        let p: u32 = state.parse_pane_target(spec)?
+        let w_raw: u32 = state.break_pane(p)?
+        if args.has(80u8) {
+            let w: u32 = if state.has_window(w_raw) { w_raw } else { state.active_window() }
+            let ap: u32 = match state.window_index(w) { .Some(wi) => state.windows[wi].active, .None => 0u32 }
+            let fmt: str = match args.get(70u8) { .Some(f) => f, .None => "#{window_id}" }
+            output = et_htm.formats.expand(state, fmt, state.active, .Some(w), .Some(ap))?
+        }
+    } else if name == "move-window" || name == "movew" {
+        let wid: u32 = state.parse_window_target(args.get(115u8))?
+        let sid: u32 = state.parse_session_target(target)?
+        state.move_window(wid, sid)
+    } else if name == "new-session" || name == "new" {
+        let sname: str = match args.get(115u8) { .Some(v) => v, .None => "" }
+        let id: u32 = state.new_session(sname)?
+        if !args.has(100u8) { // 'd'
+            state.active = id
+            session_changed(mut state)
+        }
+    } else if name == "attach-session" || name == "attach" {
+        state.active = state.session_target(session_target)?
+        session_changed(mut state)
+    } else if name == "rename-session" || name == "rename" {
+        let s: u32 = state.session_target(session_target)?
+        let new_name: str = args.word()
+        if state.session_index(s) is .Some(si) {
+            state.sessions[si].name = new_name.clone()
+        }
+        state.notify("%session-renamed $$$s ")
+        state.notify_bytes(et_htm.framing.escape(std.bytes.of_str(new_name)))
+        state.notify("\n")
+    } else if name == "kill-session" {
+        let s: u32 = state.parse_session_target(session_target)?
+        if state.session_index(s) is .Some(si) {
+            let wins: Vec<u32> = Vec.with_capacity<u32>(state.sessions[si].windows.len())
+            for i: u64 in 0u64..state.sessions[si].windows.len() {
+                wins.push(state.sessions[si].windows[i])
+            }
+            for i: u64 in 0u64..wins.len() {
+                state.close_window(wins[i])
+            }
+            state.notify("%sessions-changed\n")
+        }
+    } else if name == "rename-window" || name == "renamew" {
+        let w: u32 = state.window_target(target)?
+        let new_name: str = args.word()
+        if state.window_index(w) is .Some(wi) {
+            state.windows[wi].name = new_name.clone()
+            state.windows[wi].automatic_rename = false
+        }
+        state.notify("%window-renamed @$w ")
+        state.notify_bytes(et_htm.framing.escape(std.bytes.of_str(new_name)))
+        state.notify("\n")
+    } else if name == "set-buffer" || name == "setb" {
+        let bname: str = match args.get(98u8) { .Some(v) => v, .None => "buffer0" }
+        state.set_buffer(bname, args.word())?
+        state.notify("%paste-buffer-changed ")
+        state.notify_bytes(et_htm.framing.escape(std.bytes.of_str(bname)))
+        state.notify("\n")
+    } else if name == "show-buffer" || name == "showb" {
+        let bname: str = match args.get(98u8) { .Some(v) => v, .None => "buffer0" }
+        output = match state.get_buffer(bname) { .Some(v) => v, .None => "" }
+    } else if name == "set-option" || name == "set" || name == "set-window-option" || name == "setw"
+        || name == "show-options" || name == "show" || name == "show-option"
+        || name == "show-window-options" || name == "showw"
+    {
+        let scope: u8 = 32u8
+        let id: u32 = 0u32
+        if args.has(112u8) {
+            scope = 112u8 // 'p'
+            id = state.parse_pane_target(target)?
+        } else if args.has(119u8) || std.text.contains(name, "window") || name == "setw" || name == "showw" {
+            scope = 119u8 // 'w'
+            id = state.parse_window_target(target)?
+        } else if args.has(103u8) {
+            scope = 103u8 // 'g'
+            id = 0u32
+        } else if args.has(115u8) {
+            scope = 115u8 // 's'
+            id = 0u32
+        } else {
+            scope = 32u8 // ' '
+            id = state.parse_session_target(target)?
+        }
+
+        let missing: bool = (scope == 112u8 && !state.has_pane(id))
+            || (scope == 119u8 && !state.has_window(id))
+            || (scope == 32u8 && !state.has_session(id))
+        if missing {
+            return Vec.new<u8>()
+        }
+
+        let o_opt: Option<str> = args.get(111u8)
+        let has_o: bool = match o_opt {
+            .Some(s) => s.len() > 0u64,
+            .None => false,
+        }
+        let key: str = if has_o {
+            match o_opt { .Some(s) => s.clone(), .None => "" }
+        } else {
+            args.word()
+        }
+        if key.len() == 0u64 || key.byte(0u64) != 64u8 {
+            return Vec.new<u8>()
+        }
+
+        let is_show: bool = name.len() >= 4u64 && name[0u64..4u64] == "show"
+        if is_show {
+            if state.get_option(scope, id, key) is .Some(val) {
+                if val.len() > 0u64 {
+                    output = if args.has(118u8) { val } else { "$key $val" }
+                }
+            }
+        } else if args.has(117u8) { // 'u' unset
+            state.remove_option(scope, id, key)
+        } else {
+            let val_idx: u64 = if has_o { 0u64 } else { 1u64 }
+            let raw_val: str = if val_idx < args.words.len() { args.words[val_idx].clone() } else { "" }
+            let final_val: str = if args.has(97u8) {
+                let prev: str = match state.get_option(scope, id, key) { .Some(v) => v, .None => "" }
+                "$prev$raw_val"
+            } else {
+                raw_val
+            }
+            state.set_option(scope, id, key, final_val)?
+        }
+    } else if name == "refresh-client" || name == "refresh" {
+        if args.has(67u8) { // 'C'
+            let spec: str = match args.get(67u8) { .Some(v) => v, .None => "" }
+            let c_target: Option<str> = .None
+            let size_str: str = spec.clone()
+            if spec.len() > 0u64 && spec.byte(0u64) == 64u8 {
+                if split_once_byte(spec, 58u8) is .Some((t, sz)) {
+                    c_target = .Some(t)
+                    size_str = sz
+                }
+            }
+            let cols: u16 = state.client_cols
+            let rows: u16 = state.client_rows
+            let sep_pair: Option<(str, str)> = match split_once_byte(size_str, 120u8) {
+                .Some(p) => .Some(p),
+                .None => split_once_byte(size_str, 44u8),
+            }
+            if sep_pair is .Some((xs, ys)) {
+                cols = parse_dimension(.Some(xs), state.client_cols, 512u16)?
+                rows = parse_dimension(.Some(ys), state.client_rows, 256u16)?
+            }
+            let wid_opt: Option<u32> = match c_target {
+                .Some(t) => .Some(et_htm.state.numeric_id(t[1u64..t.len()].clone())?),
+                .None => .None,
+            }
+            let resize_wins: Vec<u32> = Vec.new<u32>()
+            if wid_opt is .Some(w) && w != 0u32 {
+                if !state.has_window(w) {
+                    fail et_htm.state.htm_err("can't find window")
+                }
+                resize_wins.push(w)
+            } else {
+                state.client_cols = cols
+                state.client_rows = rows
+                if state.session_index(state.active) is .Some(si) {
+                    for i: u64 in 0u64..state.sessions[si].windows.len() {
+                        resize_wins.push(state.sessions[si].windows[i])
+                    }
+                }
+            }
+            for i: u64 in 0u64..resize_wins.len() {
+                let wid: u32 = resize_wins[i]
+                if state.window_index(wid) is .Some(wi) {
+                    state.windows[wi].rect = et_htm.layout.Rect { cols, rows, x: 0u16, y: 0u16 }
+                }
+                state.resize(wid)?
+                state.layout_changed(wid)
+            }
+        }
+        let flag_spec: Option<str> = match args.get(102u8) {
+            .Some(v) => .Some(v),
+            .None => args.get(70u8),
+        }
+        if flag_spec is .Some(fval) {
+            let start: u64 = 0u64
+            let flen: u64 = fval.len()
+            let i: u64 = 0u64
+            while i <= flen {
+                if i == flen || fval.byte(i) == 44u8 {
+                    let part: str = fval[start..i].clone()
+                    let off: bool = part.len() > 0u64 && part.byte(0u64) == 33u8
+                    let clean: str = if off { part[1u64..part.len()].clone() } else { part }
+                    let (k, v): (str, str) = match split_once_byte(clean, 61u8) {
+                        .Some((a, b)) => (a, b),
+                        .None => (clean, ""),
+                    }
+                    if k == "no-output" {
+                        flags.no_output = !off
+                    } else if k == "wait-exit" {
+                        flags.wait_exit = !off
+                    } else if k == "pause-after" {
+                        let pv: i32 = parse_int_prefix(v, 0i32)
+                        flags.pause = if !off && pv >= 0i32 { .Some(pv.to_u32()) } else { .None }
+                    }
+                    start = i + 1u64
+                }
+                i += 1u64
+            }
+        }
+        let a_vals: Vec<str> = args.get_all(65u8) // 'A'
+        for i: u64 in 0u64..a_vals.len() {
+            if split_once_byte(a_vals[i], 58u8) is .Some((pt, action)) {
+                let p: u32 = state.parse_pane_target(.Some(pt))?
+                if action == "pause" || action == "off" {
+                    state.set_pane_gate(p, true)?
+                } else {
+                    state.clear_pane_gate(p)
+                }
+                if action == "continue" {
+                    state.notify("%continue %$p\n")
+                }
+            }
+        }
+    } else if name == "capture-pane" || name == "capturep" {
+        let p: u32 = state.parse_pane_target(target)?
+        let .Some(pi) = state.pane_index(p) else { return Vec.new<u8>() }
+        if !args.has(112u8) || (args.has(80u8) && args.has(67u8)) {
+            return Vec.new<u8>()
+        }
+        let s_arg: str = match args.get(83u8) { .Some(v) => v, .None => "" }
+        let e_arg: str = match args.get(69u8) { .Some(v) => v, .None => "" }
+        let req: et_htm.screen.Capture = et_htm.screen.Capture {
+            styled: args.has(101u8),
+            alternate: args.has(97u8),
+            start: parse_int_prefix(s_arg, 0i32),
+            end: parse_int_prefix(e_arg, 0i32),
+            join: args.has(74u8),
+            trailing: args.has(78u8),
+        }
+        let bytes: Vec<u8> = try {
+            state.panes[pi].screen.capture(req)?
+        } catch {
+            e => fail et_htm.state.htm_err(e.message()),
+        }
+        if args.has(67u8) {
+            return et_htm.framing.escape(bytes)
+        }
+        return bytes
+    } else if name == "list-commands" || name == "lscm" {
+        output = "kill-pane [-a] [-t target-pane]\nnew-window [-adkP] [-c start-directory] [-n window-name] [-t target-window]\nrefresh-client [-C XxY] [-t target-client]\nresize-pane [-DLRTUZ] [-x width] [-y height] [-t target-pane]\nresize-window [-aADLTUx] [-x width] [-y height] [-t target-window]\nsend-keys [-Hl] [-t target-pane] key ...\nsplit-window [-bdfhvP] [-c start-directory] [-t target-pane]"
+    } else if name == "link-window" || name == "linkw" || name == "copy-mode"
+        || name == "list-keys" || name == "lsk" || name == "list-clients"
+        || name == "lsc" || name == "phony-command" || name == "clear-history" || name == "clearhist"
+    {
+        // Intentional no-ops matching upstream/et.rs.
+    } else {
+        fail et_htm.state.htm_err("parse error: unknown command: $name")
+    }
+
+    let is_list: bool = name == "list-sessions" || name == "list-session" || name == "ls"
+        || name == "list-windows" || name == "lsw" || name == "list-panes" || name == "lsp"
+    if is_list && output.len() > 0u64 && output.byte(output.len() - 1u64) != 10u8 {
+        et_htm.formats.append(mut output, "\n")?
+    }
+    std.bytes.of_str(output)
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 55u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 87u8) }
+    .None
+}
+
+priv fn parse_hex_byte(raw: str) -> Option<u8> {
+    let n: u64 = raw.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let b: u8 = raw.byte(pos)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8 {
+            pos += 1u64
+        } else {
+            break
+        }
+    }
+    let neg: bool = false
+    if pos < n {
+        if raw.byte(pos) == 45u8 {
+            neg = true
+            pos += 1u64
+        } else if raw.byte(pos) == 43u8 {
+            pos += 1u64
+        }
+    }
+    let after_sign: u64 = pos
+    if pos + 2u64 <= n && raw.byte(pos) == 48u8 && (raw.byte(pos + 1u64) == 120u8 || raw.byte(pos + 1u64) == 88u8) {
+        pos += 2u64
+    }
+    let dstart: u64 = pos
+    while pos < n && hex_val(raw.byte(pos)) is .Some(_) {
+        pos += 1u64
+    }
+    if pos == dstart {
+        if after_sign < n && raw.byte(after_sign) == 48u8 {
+            return .Some(0u8)
+        }
+        return .None
+    }
+    let acc: u64 = 0u64
+    let overflowed: bool = for i: u64 in dstart..pos {
+        let hv: u64 = match hex_val(raw.byte(i)) { .Some(v) => v.to_u64(), .None => 0u64 }
+        let next: Option<u64> = try {
+            let m: u64 = acc.checked_mul(16u64)?
+            .Some(m.checked_add(hv)?)
+        } catch {
+            std.Overflow { .. } => .None,
+        }
+        match next {
+            .Some(v) => { acc = v },
+            .None => break true,
+        }
+    } else {
+        false
+    }
+    if overflowed {
+        return .Some(255u8)
+    }
+    let wrapped: u64 = if neg { 0u64.wrapping_sub(acc) } else { acc }
+    .Some((wrapped & 255u64).to_u8())
+}
+
+@derive(std.Eq, Copy)
+pub enum KeyMode {
+    Named,
+    Hex,
+    Literal,
+}
+
+/// Encode tmux `send-keys` tokens into raw PTY bytes (`-H` hex, `-l` literal, or named keys).
+pub fn encode_keys_mode(words: [str], mode: KeyMode) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    for i: u64 in 0u64..words.len {
+        let w: str = words[i].clone()
+        match mode {
+            .Hex => {
+                let b: u8 = match parse_hex_byte(w) { .Some(v) => v, .None => 0u8 }
+                out.push(b)
+            },
+            .Literal => {
+                out.push_bytes(std.bytes.of_str(w))
+            },
+            .Named => {
+                if w == "Enter" || w == "C-m" || w == "KPEnter" {
+                    out.push(13u8)
+                } else if w == "Escape" || w == "C-[" || w == "Esc" {
+                    out.push(27u8)
+                } else if w == "Space" {
+                    out.push(32u8)
+                } else if w == "Tab" || w == "C-i" {
+                    out.push(9u8)
+                } else if w == "BSpace" || w == "Bspace" {
+                    out.push(127u8)
+                } else if w.len() == 3u64 && w.byte(0u64) == 67u8 && w.byte(1u64) == 45u8
+                    && std.text.is_ascii_alpha(w.byte(2u64))
+                {
+                    out.push(w.byte(2u64) & 31u8)
+                } else if w.len() >= 3u64 && w.byte(0u64) == 48u8
+                    && (w.byte(1u64) == 120u8 || w.byte(1u64) == 88u8)
+                {
+                    match parse_hex_byte(w) {
+                        .Some(b) => out.push(b),
+                        .None => out.push_bytes(std.bytes.of_str(w)),
+                    }
+                } else {
+                    out.push_bytes(std.bytes.of_str(w))
+                }
+            },
+        }
+    }
+    out
+}
+
+priv fn encode_keys(words: [str], hex: bool, literal: bool) -> Vec<u8> {
+    let mode: KeyMode = if hex { .Hex } else if literal { .Literal } else { .Named }
+    encode_keys_mode(words, mode)
+}

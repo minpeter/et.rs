@@ -1,0 +1,751 @@
+/// Local Unix-domain router for `etterminal` registrations:
+/// - Secure `0600` (non-root) / `0666` (root) socket binding with stale-socket detection
+/// - `.cap` registration-ack capability sidecar write & inode-guarded retirement
+/// - Non-blocking `std.sys.Poll` intake loop capped at `MAX_PENDING_REGISTRATIONS = 64`
+/// - 5s registration deadline (`REGISTRATION_TIMEOUT_NS`) and 4 KiB frame cap
+/// - `REGISTRATION_STATUS` acknowledgement for `fd == -6` terminals; silent for legacy peers
+/// - Instantaneous `#942` superseded retirement and idle terminal disconnect watching
+namespace et_server.router
+
+priv const LISTENER_TOKEN: u64 = 1u64
+priv const WAKE_TOKEN: u64 = 2u64
+priv const FIRST_DYNAMIC_TOKEN: u64 = 10u64
+priv const POSIX_S_IFMT: u16 = 0o170000u16
+priv const POSIX_S_IFSOCK: u16 = 0o140000u16
+priv const SWEEP_INTERVAL_NS: u64 = 100_000_000u64
+priv const ROUTER_BACKLOG: i32 = 128i32
+
+@derive(std.Eq, std.Show)
+pub enum RouterError {
+    AlreadyRunning { path: str },
+    NotASocket { path: str },
+    Io { kind: std.sys.IoKind, path: str },
+    Sys { err: et_sys.posix.SysError },
+}
+
+/// Events emitted by the router loop to the server runtime coordinator.
+@derive(std.Eq, std.Show)
+pub enum RouterEvent {
+    Registered {
+        identity: et_server.registry.RegistrationIdentity,
+        pty_active: bool,
+    },
+    Superseded {
+        old_identity: et_server.registry.RegistrationIdentity,
+        new_identity: et_server.registry.RegistrationIdentity,
+    },
+    Disconnected {
+        identity: et_server.registry.RegistrationIdentity,
+    },
+}
+
+/// Commands sent from the server runtime to the router loop.
+@derive(std.Eq, std.Show)
+pub enum RouterCommand {
+    DetachWatcher { identity: et_server.registry.RegistrationIdentity },
+    Shutdown,
+}
+
+/// Bound Unix-domain router listener and its inode ownership metadata.
+pub struct BoundRouter {
+    pub path: str,
+    pub listener_fd: i32,
+    pub device: u64,
+    pub inode: u64,
+    pub mode: u32,
+    pub server_euid: u32,
+    priv retired: bool,
+}
+
+/// Default Unix socket path for `etserver`'s local router, matching `et.rs`:
+/// - root (`euid == 0`): `/tmp/etserver.idpasskey.fifo`
+/// - non-root with `XDG_RUNTIME_DIR`: `$XDG_RUNTIME_DIR/etserver.idpasskey.fifo`
+/// - non-root fallback: `/tmp/etserver-<uid>.idpasskey.fifo`
+pub fn default_router_path() -> str needs { std.sys.Env } {
+    let euid: Option<u32> = std.os.current_euid()
+    if euid == .Some(0u32) {
+        return "/tmp/etserver.idpasskey.fifo"
+    }
+    if std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") is .Some(xdg) {
+        return "$xdg/etserver.idpasskey.fifo"
+    }
+    match euid {
+        .Some(uid) => "/tmp/etserver-$uid.idpasskey.fifo",
+        .None => "/tmp/etserver.idpasskey.fifo",
+    }
+}
+
+/// Socket permissions for the router listener: `0666` when running as root (so logged-in
+/// users' `etterminal` processes can connect), `0600` when running unprivileged.
+pub fn socket_mode_for_euid(euid: u32) -> u32 {
+    if euid == 0u32 { 0o666u32 } else { 0o600u32 }
+}
+
+/// Bind `path` as the local `etserver` router socket, rejecting an already-running server,
+/// cleaning up a stale socket file if dead, and writing the `.cap` capability sidecar.
+pub fn BoundRouter.bind(
+    path: str,
+) -> BoundRouter needs { std.sys.Fs, std.sys.Unix, std.sys.Net, et_sys.posix.EtSys } fails { RouterError } {
+    let stat_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(path)
+    if stat_res is .Ok(st) {
+        if (st.mode & POSIX_S_IFMT) != POSIX_S_IFSOCK {
+            fail RouterError.NotASocket { path: path.clone() }
+        }
+        // Probe whether another etserver is actively listening on this socket.
+        let probe_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Unix.connect(path)
+        match move probe_res {
+            .Ok(probe_fd) => {
+                std.sys.Net.close_quiet(move probe_fd)
+                fail RouterError.AlreadyRunning { path: path.clone() }
+            }
+            .Err(_) => {}
+        }
+        let _cap_rm: Result<(), std.sys.IoError> =
+            try et_net.local_ipc.retire_registration_ack_capability(path, st.dev, st.inode)
+        let rm_res: Result<(), std.sys.IoError> = try std.sys.Fs.remove(path)
+        if rm_res is .Err(e) {
+            if e.kind != std.sys.IoKind.NotFound {
+                fail RouterError.Io { kind: e.kind, path: path.clone() }
+            }
+        }
+    }
+
+    let server_euid: u32 = match std.os.current_euid() {
+        .Some(u) => u,
+        .None => 1000u32,
+    }
+    let mode: u32 = socket_mode_for_euid(server_euid)
+    let fd_obj: std.os.Fd = try {
+        et_net.local_ipc.bind_secure_unix_listener(path, ROUTER_BACKLOG, mode)?
+    } catch {
+        e => fail RouterError.Io { kind: e.kind, path: path.clone() }
+    }
+    let listener_fd: i32 = std.os.into_raw(move fd_obj)
+
+    let nb_res: Result<(), std.sys.IoError> = try et_net.set_nonblocking_raw(listener_fd, true)
+    if nb_res is .Err(e) {
+        et_sys.posix.close_quiet(listener_fd)
+        let _rm: Result<(), std.sys.IoError> = try std.sys.Fs.remove(path)
+        fail RouterError.Io { kind: e.kind, path: path.clone() }
+    }
+
+    let bound_stat: std.sys.Stat = try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        e => {
+            et_sys.posix.close_quiet(listener_fd)
+            let _rm: Result<(), std.sys.IoError> = try std.sys.Fs.remove(path)
+            fail RouterError.Io { kind: e.kind, path: path.clone() }
+        }
+    }
+
+    let cap_res: Result<(), std.sys.IoError> =
+        try et_net.local_ipc.write_registration_ack_capability(path)
+    if cap_res is .Err(e) {
+        et_sys.posix.close_quiet(listener_fd)
+        let _rm: Result<(), std.sys.IoError> = try std.sys.Fs.remove(path)
+        fail RouterError.Io { kind: e.kind, path: path.clone() }
+    }
+
+    BoundRouter {
+        path: path.clone(),
+        listener_fd,
+        device: bound_stat.dev,
+        inode: bound_stat.inode,
+        mode,
+        server_euid,
+        retired: false,
+    }
+}
+
+/// Close the listener descriptor and unlink the router socket & `.cap` sidecar ONLY if
+/// the path still points to this `BoundRouter`'s `(device, inode)`. Idempotent.
+pub fn BoundRouter.retire(
+    mut r: BoundRouter,
+) needs { std.sys.Fs, et_sys.posix.EtSys } {
+    if r.retired {
+        return
+    }
+    r.retired = true
+    if r.listener_fd >= 0i32 {
+        et_sys.posix.close_quiet(r.listener_fd)
+        r.listener_fd = -1i32
+    }
+    let _cap: Result<(), std.sys.IoError> =
+        try et_net.local_ipc.retire_registration_ack_capability(r.path, r.device, r.inode)
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(r.path)
+    if st_res is .Ok(st) {
+        if st.dev == r.device && st.inode == r.inode {
+            let _rm: Result<(), std.sys.IoError> = try std.sys.Fs.remove(r.path)
+        }
+    }
+}
+
+// ── Non-Blocking Router Poll Loop ────────────────────────────────────────────
+
+@derive(std.Eq, Copy)
+priv enum RouterToken {
+    Pending { entry_id: u64 },
+    Watched { watch_id: u64 },
+}
+
+priv struct PendingRegistration {
+    entry_id: u64,
+    raw_fd: i32,
+    token: u64,
+    peer: et_net.local_ipc.PeerCreds,
+    decoder: et_net.local_ipc.BufferedLocalDecoder,
+    deadline_ns: u64,
+}
+
+priv struct WatchedRegistration {
+    watch_id: u64,
+    identity: et_server.registry.RegistrationIdentity,
+    raw_fd: i32,
+    token: u64,
+    in_poller: bool,
+}
+
+priv struct RouterState {
+    poller: std.sys.Poller,
+    next_id: u64,
+    next_token: u64,
+    tokens: Map<u64, RouterToken>,
+    pending: Map<u64, PendingRegistration>,
+    watched: Map<u64, WatchedRegistration>,
+    events: Vec<std.sys.PollEvent>,
+}
+
+priv fn drain_wake_pipe(wake_r: i32) needs { std.os.Libc } {
+    let scratch: [u8; 64] = [0u8; 64]
+    while true {
+        let res: Result<u64, std.os.Errno> = try et_net.recv_raw(wake_r, mut scratch)
+        match res {
+            .Ok(0u64) => break,
+            .Ok(_) => continue,
+            .Err(_) => break,
+        }
+    }
+}
+
+priv fn accept_unix_nonblock(listener_fd: i32) -> Option<i32> needs { std.sys.Net } {
+    let tmp: std.os.Fd = std.os.from_raw(listener_fd)
+    let res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept_nonblocking(tmp)
+    let _raw: i32 = std.os.into_raw(move tmp)
+    match move res {
+        .Ok(accepted) => .Some(std.os.into_raw(move accepted)),
+        .Err(_) => .None,
+    }
+}
+
+priv fn registration_error_message(err: et_server.registry.RegistrationError) -> str {
+    match err {
+        .Invalid => "invalid terminal registration",
+        .Duplicate => "client id already registered",
+        .CapacityExceeded => "server session limit reached",
+        .PeerRejected => "unauthorized peer credentials",
+        _ => "terminal registration rejected",
+    }
+}
+
+priv fn remove_watcher_by_identity(
+    mut state: RouterState,
+    identity: et_server.registry.RegistrationIdentity,
+) needs { std.sys.Poll } {
+    let ids: Vec<u64> = state.watched.keys()
+    let i: u64 = 0u64
+    while i < ids.len() {
+        let wid: u64 = ids[i]
+        let matched: bool = match state.watched.get_view(wid) {
+            .Some(w) => w.identity == identity,
+            .None => false,
+        }
+        if matched {
+            if state.watched.remove(wid) is .Some(w) {
+                let _t: Option<RouterToken> = state.tokens.remove(w.token)
+                if w.in_poller && w.raw_fd >= 0i32 {
+                    let _d: Result<(), std.sys.IoError> =
+                        try std.sys.Poll.deregister(mut state.poller, w.raw_fd)
+                }
+            }
+            return
+        }
+        i += 1u64
+    }
+}
+
+priv fn handle_listener_accepts(
+    mut state: RouterState,
+    listener_fd: i32,
+    server_euid: u32,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, et_sys.posix.EtSys } {
+    let accepted: u64 = 0u64
+    while accepted < 32u64 && state.pending.len() < et_server.registry.MAX_PENDING_REGISTRATIONS {
+        let .Some(fd) = accept_unix_nonblock(listener_fd) else { break }
+        accepted += 1u64
+        let peer_res: Result<et_net.local_ipc.PeerCreds, std.sys.IoError> =
+            try et_net.local_ipc.peer_credentials(fd)
+        let peer: et_net.local_ipc.PeerCreds = match peer_res {
+            .Ok(p) => p,
+            .Err(_) => {
+                et_sys.posix.close_quiet(fd)
+                continue
+            }
+        }
+        if server_euid != 0u32 && peer.uid != server_euid {
+            et_sys.posix.close_quiet(fd)
+            continue
+        }
+        if (try et_net.set_nonblocking_raw(fd, true)).is_err() {
+            et_sys.posix.close_quiet(fd)
+            continue
+        }
+        let entry_id: u64 = state.next_id
+        state.next_id += 1u64
+        let token: u64 = state.next_token
+        state.next_token += 1u64
+        let reg_res: Result<(), std.sys.IoError> = try std.sys.Poll.register(
+            mut state.poller,
+            fd,
+            std.sys.Token { raw: token },
+            std.sys.Interest.of(.Readable),
+        )
+        if reg_res is .Err(_) {
+            et_sys.posix.close_quiet(fd)
+            continue
+        }
+        state.tokens.insert(token, RouterToken.Pending { entry_id })
+        state.pending.insert(
+            entry_id,
+            PendingRegistration {
+                entry_id,
+                raw_fd: fd,
+                token,
+                peer,
+                decoder: et_net.local_ipc.BufferedLocalDecoder.with_limit(
+                    et_net.local_ipc.MAX_REGISTRATION_LEN,
+                ),
+                deadline_ns: et_net.deadline_after(
+                    std.perf.now_ns(),
+                    et_server.registry.REGISTRATION_TIMEOUT_NS,
+                ),
+            },
+        )
+    }
+}
+
+priv fn drop_pending_entry(
+    mut state: RouterState,
+    move entry: PendingRegistration,
+) needs { std.sys.Poll, et_sys.posix.EtSys } {
+    let _t: Option<RouterToken> = state.tokens.remove(entry.token)
+    let _d: Result<(), std.sys.IoError> =
+        try std.sys.Poll.deregister(mut state.poller, entry.raw_fd)
+    et_sys.posix.close_quiet(entry.raw_fd)
+}
+
+priv fn bump_state_seq(state_seq: view std.sync.Shared<std.sync.Atomic<u64>>) {
+    let _prev: u64 = std.sync.Shared.with(state_seq, { a =>
+        a.fetch_add(1u64, std.sync.Ordering.Release)
+    })
+}
+
+priv fn handle_pending_event(
+    mut state: RouterState,
+    entry_id: u64,
+    registry: view std.sync.Shared<std.sync.Mutex<et_server.registry.Registry>>,
+    event_sink: view std.sync.Sink<RouterEvent>,
+    state_seq: view std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { std.sys.Poll, std.os.Libc, et_sys.posix.EtSys } {
+    let .Some(entry) = state.pending.remove(entry_id) else { return }
+    let pkt_res: Result<Option<et_core.packet.Packet>, et_net.local_ipc.LocalPacketError> =
+        try entry.decoder.read_from_fd(entry.raw_fd)
+    let pkt: et_core.packet.Packet = match move pkt_res {
+        .Ok(.Some(p)) => move p,
+        .Ok(.None) => {
+            state.pending.insert(entry_id, move entry)
+            return
+        }
+        .Err(_) => {
+            drop_pending_entry(mut state, move entry)
+            return
+        }
+    }
+
+    // Deregister pending poller entry before ownership transfers to Registry or closes.
+    let _t: Option<RouterToken> = state.tokens.remove(entry.token)
+    let _d: Result<(), std.sys.IoError> =
+        try std.sys.Poll.deregister(mut state.poller, entry.raw_fd)
+
+    if pkt.is_encrypted()
+        || pkt.header() != et_core.proto.TerminalPacketType.TerminalUserInfo.to_u8()
+    {
+        et_sys.posix.close_quiet(entry.raw_fd)
+        return
+    }
+    let dec_res: Result<et_core.proto.TerminalUserInfo, et_core.wire.WireError> =
+        try et_core.proto.TerminalUserInfo.decode(pkt.payload())
+    let user_info: et_core.proto.TerminalUserInfo = match move dec_res {
+        .Ok(u) => move u,
+        .Err(_) => {
+            et_sys.posix.close_quiet(entry.raw_fd)
+            return
+        }
+    }
+    let wants_ack: bool = user_info.fd == .Some(-6i64)
+    let reg_res: Result<et_server.registry.RegisterOutcome, et_server.registry.RegistrationError> =
+        std.sync.Shared.with_mutex(registry, { mut r =>
+            try r.register(user_info, entry.peer, entry.raw_fd)
+        })
+    match move reg_res {
+        .Ok(outcome) => {
+            let ident: et_server.registry.RegistrationIdentity = outcome.registration.identity()
+            if outcome.superseded is .Some(old_id) {
+                remove_watcher_by_identity(mut state, old_id.clone())
+                let _s: Result<(), std.sync.SendError<RouterEvent>> = event_sink.try_send(
+                    RouterEvent.Superseded {
+                        old_identity: old_id,
+                        new_identity: ident.clone(),
+                    },
+                )
+            }
+            if outcome.registration.startup_ack {
+                let ack_pkt: et_core.packet.Packet = et_net.local_ipc.registration_status_packet(
+                    outcome.registration.router_framing,
+                    .None,
+                )
+                let ack_res: Result<(), et_net.local_ipc.LocalPacketError> =
+                    try et_net.local_ipc.write_local_packet_deadline(
+                        entry.raw_fd,
+                        ack_pkt,
+                        entry.deadline_ns,
+                    )
+                if ack_res is .Err(_) {
+                    let removed: bool = std.sync.Shared.with_mutex(registry, { mut r =>
+                        r.remove_identity(ident.clone(), std.perf.now_ns())
+                    })
+                    if removed {
+                        let _d2: Result<(), std.sync.SendError<RouterEvent>> =
+                            event_sink.try_send(RouterEvent.Disconnected { identity: ident })
+                        bump_state_seq(state_seq)
+                    }
+                    return
+                }
+            }
+            // Start watching the newly registered terminal fd for idle disconnects.
+            // Note: we only call `peer_closed` (MSG_PEEK) on watched fds, never `recv`.
+            let watch_id: u64 = state.next_id
+            state.next_id += 1u64
+            let watch_tok: u64 = state.next_token
+            state.next_token += 1u64
+            let mut_in_poller: bool = false
+            if !outcome.registration.pty_active {
+                let wr: Result<(), std.sys.IoError> = try std.sys.Poll.register(
+                    mut state.poller,
+                    entry.raw_fd,
+                    std.sys.Token { raw: watch_tok },
+                    std.sys.Interest.of(.Readable),
+                )
+                if wr.is_ok() {
+                    state.tokens.insert(watch_tok, RouterToken.Watched { watch_id })
+                    mut_in_poller = true
+                }
+            }
+            state.watched.insert(
+                watch_id,
+                WatchedRegistration {
+                    watch_id,
+                    identity: ident.clone(),
+                    raw_fd: entry.raw_fd,
+                    token: watch_tok,
+                    in_poller: mut_in_poller,
+                },
+            )
+            let _ev: Result<(), std.sync.SendError<RouterEvent>> = event_sink.try_send(
+                RouterEvent.Registered {
+                    identity: ident,
+                    pty_active: outcome.registration.pty_active,
+                },
+            )
+            bump_state_seq(state_seq)
+        }
+        .Err(err) => {
+            if wants_ack {
+                let err_pkt: et_core.packet.Packet = et_net.local_ipc.registration_status_packet(
+                    et_net.local_ipc.RouterFraming.Packets,
+                    .Some(registration_error_message(err)),
+                )
+                let _ign: Result<(), et_net.local_ipc.LocalPacketError> =
+                    try et_net.local_ipc.write_local_packet_deadline(
+                        entry.raw_fd,
+                        err_pkt,
+                        entry.deadline_ns,
+                    )
+            }
+            et_sys.posix.close_quiet(entry.raw_fd)
+        }
+    }
+}
+
+priv fn retire_dead_watcher(
+    mut state: RouterState,
+    move w: WatchedRegistration,
+    registry: view std.sync.Shared<std.sync.Mutex<et_server.registry.Registry>>,
+    event_sink: view std.sync.Sink<RouterEvent>,
+    state_seq: view std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { std.sys.Poll, et_sys.posix.EtSys } {
+    if w.in_poller {
+        let _t: Option<RouterToken> = state.tokens.remove(w.token)
+        let _d: Result<(), std.sys.IoError> =
+            try std.sys.Poll.deregister(mut state.poller, w.raw_fd)
+    }
+    let removed: bool = std.sync.Shared.with_mutex(registry, { mut r =>
+        r.remove_identity(w.identity.clone(), std.perf.now_ns())
+    })
+    if removed {
+        let _ev: Result<(), std.sync.SendError<RouterEvent>> =
+            event_sink.try_send(RouterEvent.Disconnected { identity: w.identity })
+        bump_state_seq(state_seq)
+    }
+}
+
+priv fn handle_watched_event(
+    mut state: RouterState,
+    watch_id: u64,
+    ev: std.sys.PollEvent,
+    registry: view std.sync.Shared<std.sync.Mutex<et_server.registry.Registry>>,
+    event_sink: view std.sync.Sink<RouterEvent>,
+    state_seq: view std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { std.sys.Poll, std.os.Libc, et_sys.posix.EtSys } {
+    let .Some(w) = state.watched.remove(watch_id) else { return }
+    let is_still_live: bool = std.sync.Shared.with_mutex(registry, { mut r =>
+        r.contains_identity(w.identity.clone())
+    })
+    if !is_still_live {
+        if w.in_poller {
+            let _t: Option<RouterToken> = state.tokens.remove(w.token)
+            let _d: Result<(), std.sys.IoError> =
+                try std.sys.Poll.deregister(mut state.poller, w.raw_fd)
+        }
+        return
+    }
+    if ev.hangup || ev.error || et_server.registry.peer_closed(w.raw_fd) {
+        retire_dead_watcher(mut state, move w, registry, event_sink, state_seq)
+        return
+    }
+    // Readable bytes arrived from a still-live terminal (e.g. STARTUP_STATUS or early
+    // terminal output) before DetachWatcher ran. Stop polling Readable so we do not spin
+    // or interfere with the session bridge; the periodic sweep continues liveness probing.
+    if w.in_poller {
+        let _t: Option<RouterToken> = state.tokens.remove(w.token)
+        let _d: Result<(), std.sys.IoError> =
+            try std.sys.Poll.deregister(mut state.poller, w.raw_fd)
+        w.in_poller = false
+    }
+    state.watched.insert(watch_id, move w)
+}
+
+priv fn sweep_router_state(
+    mut state: RouterState,
+    registry: view std.sync.Shared<std.sync.Mutex<et_server.registry.Registry>>,
+    event_sink: view std.sync.Sink<RouterEvent>,
+    state_seq: view std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { std.sys.Poll, std.os.Libc, et_sys.posix.EtSys } {
+    let now: u64 = std.perf.now_ns()
+    if !state.pending.is_empty() {
+        let pids: Vec<u64> = state.pending.keys()
+        let i: u64 = 0u64
+        while i < pids.len() {
+            let pid: u64 = pids[i]
+            if state.pending.remove(pid) is .Some(entry) {
+                if now >= entry.deadline_ns {
+                    drop_pending_entry(mut state, move entry)
+                } else {
+                    state.pending.insert(pid, move entry)
+                }
+            }
+            i += 1u64
+        }
+    }
+    if !state.watched.is_empty() {
+        let wids: Vec<u64> = state.watched.keys()
+        let j: u64 = 0u64
+        while j < wids.len() {
+            let wid: u64 = wids[j]
+            if state.watched.remove(wid) is .Some(w) {
+                let still_live: bool = std.sync.Shared.with_mutex(registry, { mut r =>
+                    r.contains_identity(w.identity.clone())
+                })
+                if !still_live {
+                    if w.in_poller {
+                        let _t: Option<RouterToken> = state.tokens.remove(w.token)
+                        let _d: Result<(), std.sys.IoError> =
+                            try std.sys.Poll.deregister(mut state.poller, w.raw_fd)
+                    }
+                } else if et_server.registry.peer_closed(w.raw_fd) {
+                    retire_dead_watcher(mut state, move w, registry, event_sink, state_seq)
+                } else {
+                    state.watched.insert(wid, move w)
+                }
+            }
+            j += 1u64
+        }
+    }
+}
+
+priv fn next_poll_timeout_ns(state: RouterState) -> u64 {
+    let now: u64 = std.perf.now_ns()
+    let best: u64 = SWEEP_INTERVAL_NS
+    if !state.pending.is_empty() {
+        let pids: Vec<u64> = state.pending.keys()
+        let i: u64 = 0u64
+        while i < pids.len() {
+            if state.pending.get_view(pids[i]) is .Some(entry) {
+                if entry.deadline_ns <= now {
+                    return 1_000_000u64
+                }
+                let rem: u64 = entry.deadline_ns - now
+                if rem < best {
+                    best = rem
+                }
+            }
+            i += 1u64
+        }
+    }
+    best
+}
+
+/// Run the non-blocking Unix router poll loop until `RouterCommand.Shutdown` or `shutdown_flag`
+/// is observed. Blocks in `std.sys.Poll.wait` so its `PoolTasks` carrier slot is lent while idle.
+pub fn run_router_loop(
+    listener_fd: i32,
+    server_euid: u32,
+    wake_r: i32,
+    registry: view std.sync.Shared<std.sync.Mutex<et_server.registry.Registry>>,
+    cmd_ch: view std.sync.Channel<RouterCommand>,
+    event_sink: view std.sync.Sink<RouterEvent>,
+    state_seq: view std.sync.Shared<std.sync.Atomic<u64>>,
+    shutdown_flag: view std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.os.Libc, et_sys.posix.EtSys } {
+    let poller_res: Result<std.sys.Poller, std.sys.IoError> = try std.sys.Poll.open()
+    let poller: std.sys.Poller = match move poller_res {
+        .Ok(p) => move p,
+        .Err(_) => {
+            event_sink.close()
+            return
+        }
+    }
+    let state: RouterState = RouterState {
+        poller: move poller,
+        next_id: 1u64,
+        next_token: FIRST_DYNAMIC_TOKEN,
+        tokens: Map.new<u64, RouterToken>(),
+        pending: Map.new<u64, PendingRegistration>(),
+        watched: Map.new<u64, WatchedRegistration>(),
+        events: Vec.with_capacity<std.sys.PollEvent>(64u64),
+    }
+
+    let _r1: Result<(), std.sys.IoError> = try std.sys.Poll.register(
+        mut state.poller,
+        listener_fd,
+        std.sys.Token { raw: LISTENER_TOKEN },
+        std.sys.Interest.of(.Readable),
+    )
+    let _r2: Result<(), std.sys.IoError> = try std.sys.Poll.register(
+        mut state.poller,
+        wake_r,
+        std.sys.Token { raw: WAKE_TOKEN },
+        std.sys.Interest.of(.Readable),
+    )
+
+    let running: bool = true
+    while running {
+        let is_shut: bool = std.sync.Shared.with(shutdown_flag, { a =>
+            a.load(std.sync.Ordering.Acquire)
+        })
+        if is_shut {
+            break
+        }
+        let timeout: u64 = next_poll_timeout_ns(state)
+        let wait_res: Result<u64, std.sys.IoError> =
+            try std.sys.Poll.wait(mut state.poller, mut state.events, .Some(timeout))
+        let count: u64 = match wait_res {
+            .Ok(n) => n,
+            .Err(err) => {
+                if err.is_interrupted() {
+                    continue
+                }
+                break
+            }
+        }
+
+        let idx: u64 = 0u64
+        while idx < count {
+            let ev: std.sys.PollEvent = state.events[idx]
+            idx += 1u64
+            let tok: u64 = ev.token.raw
+            if tok == WAKE_TOKEN {
+                drain_wake_pipe(wake_r)
+                while true {
+                    match cmd_ch.try_recv() {
+                        .Ok(.DetachWatcher { identity }) => {
+                            remove_watcher_by_identity(mut state, identity)
+                        }
+                        .Ok(.Shutdown) => {
+                            running = false
+                            break
+                        }
+                        .Err(.Closed) => {
+                            running = false
+                            break
+                        }
+                        .Err(.Empty) => break,
+                    }
+                }
+            } else if tok == LISTENER_TOKEN {
+                if running {
+                    handle_listener_accepts(mut state, listener_fd, server_euid)
+                }
+            } else {
+                let kind_res: Result<RouterToken, std.NotFound> = try state.tokens.get(tok)
+                match kind_res {
+                    .Ok(.Pending { entry_id }) => {
+                        handle_pending_event(
+                            mut state,
+                            entry_id,
+                            registry,
+                            event_sink,
+                            state_seq,
+                        )
+                    }
+                    .Ok(.Watched { watch_id }) => {
+                        handle_watched_event(
+                            mut state,
+                            watch_id,
+                            ev,
+                            registry,
+                            event_sink,
+                            state_seq,
+                        )
+                    }
+                    .Err(_) => {}
+                }
+            }
+        }
+        if running {
+            sweep_router_state(mut state, registry, event_sink, state_seq)
+        }
+    }
+
+    // Clean up all pending sockets, close poller, and release channels.
+    let pids: Vec<u64> = state.pending.keys()
+    let i: u64 = 0u64
+    while i < pids.len() {
+        if state.pending.remove(pids[i]) is .Some(entry) {
+            drop_pending_entry(mut state, move entry)
+        }
+        i += 1u64
+    }
+    let _c: Result<(), std.sys.IoError> = try std.sys.Poll.close(mut state.poller)
+    event_sink.close()
+}

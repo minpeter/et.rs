@@ -1,0 +1,455 @@
+/// Thin POSIX C11 shim bindings and safe wrappers for EternalTerminal.
+namespace et_sys.posix
+
+@derive(std.Eq, std.Show, Copy)
+pub struct SysError {
+    pub errno_code: i32,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum RecvPeekResult {
+    Readable,
+    Eof,
+    WouldBlock,
+}
+
+@derive(std.Eq)
+pub struct RecvFdResult {
+    pub tag: Vec<u8>,
+    pub fd: Option<i32>,
+    pub eof: bool,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct PtySpawn {
+    pub master_fd: i32,
+    pub child_pid: i32,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct PipeSpawn {
+    pub stdin_fd: i32,
+    pub stdout_fd: i32,
+    pub stderr_fd: i32,
+    pub child_pid: i32,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum WaitStatus {
+    Running,
+    Exited { code: i32 },
+}
+
+@derive(std.Eq, std.Show)
+pub struct UserShellInfo {
+    pub home: str,
+    pub user: str,
+    pub shell: str,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct PtyWinsize {
+    pub rows: u16,
+    pub cols: u16,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct PtySize {
+    pub rows: u16 = 24u16,
+    pub cols: u16 = 80u16,
+    pub xpixel: u16 = 0u16,
+    pub ypixel: u16 = 0u16,
+}
+
+@derive(std.Eq, std.Show)
+pub struct SpawnSpec {
+    pub shell: str = "",
+    pub home: str = "",
+    pub user: str = "",
+    pub cmd: str = "",
+    pub env: Vec<(str, str)> = Vec.new<(str, str)>(),
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct DaemonOptions {
+    pub nochdir: bool = false,
+    pub noclose: bool = false,
+}
+
+pub shareable extern service EtSys {
+    fn is_wouldblock(rc: i32) -> i32 = "et_sys_is_wouldblock"
+    fn recv_peek_nonblock(fd: i32) -> i32 = "et_sys_recv_peek_nonblock"
+    fn set_tcp_notsent_lowat(fd: i32, bytes: u32) -> i32 = "et_sys_set_tcp_notsent_lowat"
+    fn set_sndbuf_force(fd: i32, bytes: i32) -> i32 = "et_sys_set_sndbuf_force"
+    fn send_fd(
+        sock_fd: i32,
+        @ptr tag: [u8],
+        tag_len: u64,
+        fd_to_send: i32,
+    ) -> i32 = "et_sys_send_fd"
+    fn recv_fd(
+        sock_fd: i32,
+        @ptr mut tag_out: [u8],
+        tag_cap: u64,
+        mut tag_len_out: u64,
+        mut fd_out: i32,
+    ) -> i32 = "et_sys_recv_fd"
+    fn get_home_user_shell(
+        @ptr mut out: [u8],
+        cap: u64,
+        mut len_out: u64,
+    ) -> i32 = "et_sys_get_home_user_shell"
+    fn spawn_pty_shell(
+        @ptr shell_ptr: [u8],
+        shell_len: u64,
+        @ptr home_ptr: [u8],
+        home_len: u64,
+        @ptr user_ptr: [u8],
+        user_len: u64,
+        @ptr cmd_ptr: [u8],
+        cmd_len: u64,
+        @ptr env_ptr: [u8],
+        env_len: u64,
+        rows: u16,
+        cols: u16,
+        xpixel: u16,
+        ypixel: u16,
+        mut master_fd_out: i32,
+        mut child_pid_out: i32,
+    ) -> i32 = "et_sys_spawn_pty_shell"
+    fn spawn_pipe_cmd(
+        @ptr shell_ptr: [u8],
+        shell_len: u64,
+        @ptr home_ptr: [u8],
+        home_len: u64,
+        @ptr user_ptr: [u8],
+        user_len: u64,
+        @ptr cmd_ptr: [u8],
+        cmd_len: u64,
+        @ptr env_ptr: [u8],
+        env_len: u64,
+        mut stdin_fd_out: i32,
+        mut stdout_fd_out: i32,
+        mut stderr_fd_out: i32,
+        mut child_pid_out: i32,
+    ) -> i32 = "et_sys_spawn_pipe_cmd"
+    fn resize_pty(
+        master_fd: i32,
+        rows: u16,
+        cols: u16,
+        xpixel: u16,
+        ypixel: u16,
+    ) -> i32 = "et_sys_resize_pty"
+    fn get_pty_winsize(
+        master_fd: i32,
+        mut rows_out: u16,
+        mut cols_out: u16,
+    ) -> i32 = "et_sys_get_pty_winsize"
+    fn waitpid_nonblock(pid: i32, mut status_out: i32) -> i32 = "et_sys_waitpid_nonblock"
+    fn waitpid_blocking(pid: i32, mut status_out: i32) -> i32 = "et_sys_waitpid_blocking"
+    fn poll_readable(fd: i32, timeout_ms: i32) -> i32 = "et_sys_poll_readable"
+    fn killpg(pgid: i32, sig: i32) -> i32 = "et_sys_killpg"
+    fn daemonize(nochdir: i32, noclose: i32) -> i32 = "et_sys_daemonize"
+    fn isatty(fd: i32) -> i32 = "et_sys_isatty"
+    fn fd_is_readable(fd: i32) -> i32 = "et_sys_fd_is_readable"
+    fn poll_nval_probe(fd: i32) -> i32 = "et_sys_poll_nval_probe"
+    fn dup(fd: i32) -> i32 = "et_sys_dup"
+    fn close_raw(fd: i32) -> i32 = "et_sys_close_raw"
+    fn read_raw(fd: i32, @ptr mut buf: [u8], len: u64) -> i64 = "et_sys_read_raw"
+    fn write_raw(fd: i32, @ptr buf: [u8], len: u64) -> i64 = "et_sys_write_raw"
+    fn set_nonblock_raw(fd: i32, nonblock: i32) -> i32 = "et_sys_set_nonblock_raw"
+    fn mkdir_mode(@ptr path: [u8], path_len: u64, mode: u32) -> i32 = "et_sys_mkdir_mode"
+    fn rmdir(@ptr path: [u8], path_len: u64) -> i32 = "et_sys_rmdir"
+    fn chown(@ptr path: [u8], path_len: u64, uid: u32, gid: u32) -> i32 = "et_sys_chown"
+}
+
+priv fn sys_err(rc: i32) -> SysError {
+    let code: i32 = if rc < 0i32 { -rc } else { 1i32 }
+    SysError { errno_code: code }
+}
+
+priv fn sys_err_i64(rc: i64) -> SysError {
+    let code: i32 = if rc < 0i64 { (-rc).to_i32() } else { 1i32 }
+    SysError { errno_code: code }
+}
+
+pub fn is_wouldblock(errno_code: i32) -> bool needs { EtSys } {
+    let neg: i32 = if errno_code > 0i32 { -errno_code } else { errno_code }
+    EtSys.is_wouldblock(neg) != 0i32
+}
+
+pub fn SysError.is_wouldblock(e: SysError) -> bool needs { EtSys } {
+    is_wouldblock(e.errno_code)
+}
+
+pub fn recv_peek_nonblock(fd: i32) -> RecvPeekResult needs { EtSys } fails { SysError } {
+    let rc: i32 = EtSys.recv_peek_nonblock(fd)
+    if rc == 1i32 { return RecvPeekResult.Readable }
+    if rc == 0i32 { return RecvPeekResult.Eof }
+    if rc == 2i32 { return RecvPeekResult.WouldBlock }
+    fail sys_err(rc)
+}
+
+pub fn set_tcp_notsent_lowat(fd: i32, bytes: u32) needs { EtSys } fails { SysError } {
+    let rc: i32 = EtSys.set_tcp_notsent_lowat(fd, bytes)
+    if rc < 0i32 { fail sys_err(rc) }
+}
+
+pub fn set_sndbuf_force(fd: i32, bytes: i32) needs { EtSys } fails { SysError } {
+    let rc: i32 = EtSys.set_sndbuf_force(fd, bytes)
+    if rc < 0i32 { fail sys_err(rc) }
+}
+
+pub fn send_fd(sock_fd: i32, tag: [u8], fd_to_send: i32) -> u64 needs { EtSys } fails { SysError } {
+    let dummy: [u8; 1] = [0u8]
+    let rc: i32 = if tag.len == 0u64 {
+        EtSys.send_fd(sock_fd, dummy, 0u64, fd_to_send)
+    } else {
+        EtSys.send_fd(sock_fd, tag, tag.len, fd_to_send)
+    }
+    if rc < 0i32 { fail sys_err(rc) }
+    rc.to_u64()
+}
+
+pub fn recv_fd(sock_fd: i32, max_tag: u64) -> RecvFdResult needs { EtSys } fails { SysError } {
+    let cap: u64 = if max_tag == 0u64 { 1u64 } else { max_tag }
+    let buf: Vec<u8> = Vec.filled<u8>(cap, 0u8)
+    let tag_len: u64 = 0u64
+    let fd_out: i32 = -1i32
+    let rc: i32 = EtSys.recv_fd(sock_fd, mut buf, max_tag, mut tag_len, mut fd_out)
+    if rc < 0i32 { fail sys_err(rc) }
+    if rc == 0i32 {
+        return RecvFdResult { tag: Vec.new<u8>(), fd: .None, eof: true }
+    }
+    buf.truncate(tag_len)
+    let fd: Option<i32> = if rc == 1i32 && fd_out >= 0i32 { .Some(fd_out) } else { .None }
+    RecvFdResult { tag: move buf, fd, eof: false }
+}
+
+priv fn str_bytes_or_dummy(s: str) -> (Vec<u8>, u64) {
+    let raw: Vec<u8> = std.bytes.of_str(s)
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        let d: Vec<u8> = Vec.filled<u8>(1u64, 0u8)
+        return (move d, 0u64)
+    }
+    (move raw, n)
+}
+
+priv fn encode_env_nul(env: Vec<(str, str)>) -> (Vec<u8>, u64) {
+    let out: Vec<u8> = Vec.new<u8>()
+    for pair in env {
+        let k: Vec<u8> = std.bytes.of_str(pair.0)
+        let v: Vec<u8> = std.bytes.of_str(pair.1)
+        out.push_bytes(k)
+        out.push(61u8) // '='
+        out.push_bytes(v)
+        out.push(0u8)
+    }
+    let n: u64 = out.len()
+    if n == 0u64 {
+        let d: Vec<u8> = Vec.filled<u8>(1u64, 0u8)
+        return (move d, 0u64)
+    }
+    (move out, n)
+}
+
+pub fn spawn_pty_shell(
+    spec: SpawnSpec,
+    size: PtySize,
+) -> PtySpawn needs { EtSys } fails { SysError } {
+    let (sh_b, sh_n) = str_bytes_or_dummy(spec.shell)
+    let (hm_b, hm_n) = str_bytes_or_dummy(spec.home)
+    let (us_b, us_n) = str_bytes_or_dummy(spec.user)
+    let (cm_b, cm_n) = str_bytes_or_dummy(spec.cmd)
+    let (en_b, en_n) = encode_env_nul(spec.env)
+    let master_fd: i32 = -1i32
+    let child_pid: i32 = -1i32
+    let rc: i32 = EtSys.spawn_pty_shell(
+        sh_b, sh_n,
+        hm_b, hm_n,
+        us_b, us_n,
+        cm_b, cm_n,
+        en_b, en_n,
+        size.rows, size.cols, size.xpixel, size.ypixel,
+        mut master_fd, mut child_pid,
+    )
+    if rc < 0i32 { fail sys_err(rc) }
+    PtySpawn { master_fd, child_pid }
+}
+
+pub fn spawn_pipe_cmd(
+    spec: SpawnSpec,
+) -> PipeSpawn needs { EtSys } fails { SysError } {
+    let (sh_b, sh_n) = str_bytes_or_dummy(spec.shell)
+    let (hm_b, hm_n) = str_bytes_or_dummy(spec.home)
+    let (us_b, us_n) = str_bytes_or_dummy(spec.user)
+    let (cm_b, cm_n) = str_bytes_or_dummy(spec.cmd)
+    let (en_b, en_n) = encode_env_nul(spec.env)
+    let stdin_fd: i32 = -1i32
+    let stdout_fd: i32 = -1i32
+    let stderr_fd: i32 = -1i32
+    let child_pid: i32 = -1i32
+    let rc: i32 = EtSys.spawn_pipe_cmd(
+        sh_b, sh_n,
+        hm_b, hm_n,
+        us_b, us_n,
+        cm_b, cm_n,
+        en_b, en_n,
+        mut stdin_fd, mut stdout_fd, mut stderr_fd, mut child_pid,
+    )
+    if rc < 0i32 { fail sys_err(rc) }
+    PipeSpawn { stdin_fd, stdout_fd, stderr_fd, child_pid }
+}
+
+pub fn resize_pty(
+    master_fd: i32,
+    size: PtySize,
+) needs { EtSys } fails { SysError } {
+    let rc: i32 = EtSys.resize_pty(master_fd, size.rows, size.cols, size.xpixel, size.ypixel)
+    if rc < 0i32 { fail sys_err(rc) }
+}
+
+pub fn get_pty_winsize(master_fd: i32) -> PtyWinsize needs { EtSys } fails { SysError } {
+    let rows: u16 = 0u16
+    let cols: u16 = 0u16
+    let rc: i32 = EtSys.get_pty_winsize(master_fd, mut rows, mut cols)
+    if rc < 0i32 { fail sys_err(rc) }
+    PtyWinsize { rows, cols }
+}
+
+pub fn waitpid_nonblock(pid: i32) -> WaitStatus needs { EtSys } fails { SysError } {
+    let status: i32 = 0i32
+    let rc: i32 = EtSys.waitpid_nonblock(pid, mut status)
+    if rc < 0i32 { fail sys_err(rc) }
+    if rc == 0i32 { return WaitStatus.Running }
+    WaitStatus.Exited { code: status }
+}
+
+pub fn waitpid_blocking(pid: i32) -> i32 needs { EtSys } fails { SysError } {
+    let status: i32 = 0i32
+    let rc: i32 = EtSys.waitpid_blocking(pid, mut status)
+    if rc < 0i32 { fail sys_err(rc) }
+    status
+}
+
+/// Wait up to `timeout_ms` ms for `fd` to become readable or hang up.
+/// Returns `true` if ready, `false` on timeout.
+pub fn poll_readable(fd: i32, timeout_ms: i32) -> bool needs { EtSys } fails { SysError } {
+    let rc: i32 = EtSys.poll_readable(fd, timeout_ms)
+    if rc < 0i32 { fail sys_err(rc) }
+    rc != 0i32
+}
+
+pub fn killpg(pgid: i32, sig: i32) needs { EtSys } fails { SysError } {
+    let rc: i32 = EtSys.killpg(pgid, sig)
+    if rc < 0i32 { fail sys_err(rc) }
+}
+
+pub fn daemonize(opts: DaemonOptions) needs { EtSys } fails { SysError } {
+    let nc: i32 = if opts.nochdir { 1i32 } else { 0i32 }
+    let ncl: i32 = if opts.noclose { 1i32 } else { 0i32 }
+    let rc: i32 = EtSys.daemonize(nc, ncl)
+    if rc < 0i32 { fail sys_err(rc) }
+}
+
+pub fn isatty(fd: i32) -> bool needs { EtSys } {
+    EtSys.isatty(fd) != 0i32
+}
+
+pub fn fd_is_readable(fd: i32) -> bool needs { EtSys } {
+    EtSys.fd_is_readable(fd) != 0i32
+}
+
+/// Returns `true` when `poll(POLLIN, 0)` reports `POLLNVAL` (EternalTerminal #947).
+pub fn poll_nval_probe(fd: i32) -> bool needs { EtSys } fails { SysError } {
+    let rc: i32 = EtSys.poll_nval_probe(fd)
+    if rc < 0i32 { fail sys_err(rc) }
+    rc != 0i32
+}
+
+pub fn dup(fd: i32) -> i32 needs { EtSys } fails { SysError } {
+    let rc: i32 = EtSys.dup(fd)
+    if rc < 0i32 { fail sys_err(rc) }
+    rc
+}
+
+pub fn close_raw(fd: i32) needs { EtSys } fails { SysError } {
+    let rc: i32 = EtSys.close_raw(fd)
+    if rc < 0i32 { fail sys_err(rc) }
+}
+
+pub fn close_quiet(fd: i32) needs { EtSys } {
+    let _rc: i32 = EtSys.close_raw(fd)
+}
+
+/// Read up to `buf.len` bytes from `fd`. Returns `0` on EOF, or fails with `SysError`.
+pub fn read_raw(fd: i32, mut buf: [u8]) -> u64 needs { EtSys } fails { SysError } {
+    let n: u64 = buf.len
+    if n == 0u64 { return 0u64 }
+    let rc: i64 = EtSys.read_raw(fd, mut buf, n)
+    if rc < 0i64 { fail sys_err_i64(rc) }
+    rc.to_u64()
+}
+
+/// Write up to `buf.len` bytes to `fd`. Returns bytes written, or fails with `SysError`.
+pub fn write_raw(fd: i32, buf: [u8]) -> u64 needs { EtSys } fails { SysError } {
+    if buf.len == 0u64 { return 0u64 }
+    let rc: i64 = EtSys.write_raw(fd, buf, buf.len)
+    if rc < 0i64 { fail sys_err_i64(rc) }
+    rc.to_u64()
+}
+
+pub fn set_nonblock_raw(fd: i32, nonblock: bool) needs { EtSys } fails { SysError } {
+    let flag: i32 = if nonblock { 1i32 } else { 0i32 }
+    let rc: i32 = EtSys.set_nonblock_raw(fd, flag)
+    if rc < 0i32 { fail sys_err(rc) }
+}
+
+pub fn mkdir_mode(path: str, mode: u32) needs { EtSys } fails { SysError } {
+    let (pb, pn): (Vec<u8>, u64) = str_bytes_or_dummy(path)
+    let rc: i32 = EtSys.mkdir_mode(pb, pn, mode)
+    if rc < 0i32 { fail sys_err(rc) }
+}
+
+pub fn rmdir_quiet(path: str) needs { EtSys } {
+    let (pb, pn): (Vec<u8>, u64) = str_bytes_or_dummy(path)
+    if pn > 0u64 {
+        let _rc: i32 = EtSys.rmdir(pb, pn)
+    }
+}
+
+pub fn chown_path(path: str, uid: u32, gid: u32) needs { EtSys } fails { SysError } {
+    let (pb, pn): (Vec<u8>, u64) = str_bytes_or_dummy(path)
+    let rc: i32 = EtSys.chown(pb, pn, uid, gid)
+    if rc < 0i32 { fail sys_err(rc) }
+}
+
+priv fn bytes_to_str_lossy(slice: [u8]) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(slice.len)
+    b.push_bytes(slice)
+    b.into_str_lossy()
+}
+
+pub fn get_home_user_shell() -> UserShellInfo needs { EtSys } fails { SysError } {
+    let cap: u64 = 4096u64
+    let buf: Vec<u8> = Vec.filled<u8>(cap, 0u8)
+    let len_out: u64 = 0u64
+    let rc: i32 = EtSys.get_home_user_shell(mut buf, cap, mut len_out)
+    if rc < 0i32 { fail sys_err(rc) }
+    let nul1: u64 = 0u64
+    while nul1 < len_out && buf[nul1] != 0u8 {
+        nul1 += 1u64
+    }
+    let nul2: u64 = if nul1 < len_out { nul1 + 1u64 } else { len_out }
+    while nul2 < len_out && buf[nul2] != 0u8 {
+        nul2 += 1u64
+    }
+    let view_all: [u8] = buf.view_of()
+    let home: str = bytes_to_str_lossy(view_all[0u64..nul1])
+    let user_start: u64 = if nul1 < len_out { nul1 + 1u64 } else { len_out }
+    let user: str = bytes_to_str_lossy(view_all[user_start..nul2])
+    let shell_start: u64 = if nul2 < len_out { nul2 + 1u64 } else { len_out }
+    let shell: str = bytes_to_str_lossy(view_all[shell_start..len_out])
+    UserShellInfo { home, user, shell }
+}

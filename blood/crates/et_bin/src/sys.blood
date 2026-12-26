@@ -1,0 +1,871 @@
+/// Thin POSIX FFI wrappers for `et_bin` (argv[0], raw TTY, signals, subprocesses, TCP dial).
+namespace et_bin.sys
+
+pub const POLL_IN: i16 = 1i16
+pub const POLL_OUT: i16 = 2i16
+pub const POLL_HUP: i16 = 4i16
+pub const POLL_ERR: i16 = 8i16
+pub const POLL_NVAL: i16 = 16i16
+
+pub const SIG_FLAG_INT: i32 = 1i32
+pub const SIG_FLAG_TERM: i32 = 2i32
+pub const SIG_FLAG_WINCH: i32 = 4i32
+pub const SIG_FLAG_HUP: i32 = 8i32
+
+pub const STDIO_INHERIT: i32 = 0i32
+pub const STDIO_NULL: i32 = 1i32
+pub const STDIO_PIPE: i32 = 2i32
+
+pub const SIG_TERM: i32 = 15i32
+pub const SIG_KILL: i32 = 9i32
+
+@derive(std.Eq, std.Show, Copy)
+pub struct BinSysError {
+    pub errno_code: i32,
+}
+
+@derive(std.Eq, std.Show)
+pub struct MsgError {
+    pub message: str,
+}
+
+pub fn msg_err(message: str) -> MsgError {
+    MsgError { message: message.clone() }
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct WinSize {
+    pub rows: u16,
+    pub cols: u16,
+    pub xpixel: u16,
+    pub ypixel: u16,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct SpawnedProc {
+    pub pid: i32,
+    pub stdin_fd: i32,
+    pub stdout_fd: i32,
+    pub stderr_fd: i32,
+}
+
+@derive(std.Eq, std.Show)
+pub struct CaptureOutput {
+    pub exit_code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+pub const STAT_FILE: i32 = 1i32
+pub const STAT_DIR: i32 = 2i32
+pub const STAT_SYMLINK: i32 = 3i32
+pub const STAT_SOCKET: i32 = 4i32
+pub const STAT_OTHER: i32 = 5i32
+
+@derive(std.Eq, std.Show, Copy)
+pub struct LstatInfo {
+    pub file_type: i32,
+    pub uid: u32,
+    pub mode: u32,
+    pub dev: u64,
+    pub ino: u64,
+    pub nlink: u64,
+}
+
+pub struct RawTermState {
+    pub fd: i32,
+    pub active: bool,
+    pub saved: Vec<u8>,
+}
+
+pub shareable extern service EtBinSys {
+    fn ignore_sigpipe() -> i32 = "et_bin_ignore_sigpipe"
+    fn signals_init(handle_int_term: i32, handle_winch: i32, handle_hup: i32) -> i32 =
+        "et_bin_signals_init"
+    fn signals_take_flags() -> i32 = "et_bin_signals_take_flags"
+    fn argv0(@ptr mut out: [u8], cap: u64, @ptr mut out_len: [u64]) -> i32 = "et_bin_argv0"
+    fn self_exe(@ptr mut out: [u8], cap: u64, @ptr mut out_len: [u64]) -> i32 = "et_bin_self_exe"
+    fn getpid() -> i32 = "et_bin_getpid"
+    fn geteuid() -> u32 = "et_bin_geteuid"
+    fn getegid() -> u32 = "et_bin_getegid"
+    fn setsid() -> i32 = "et_bin_setsid"
+    fn unix_secs() -> i64 = "et_bin_unix_secs"
+    fn sleep_ms(ms: u32) = "et_bin_sleep_ms"
+    fn tty_termios_size() -> i32 = "et_bin_tty_termios_size"
+    fn tty_enter_raw(fd: i32, @ptr mut saved: [u8], cap: u64) -> i32 = "et_bin_tty_enter_raw"
+    fn tty_restore(fd: i32, @ptr saved: [u8], len: u64) -> i32 = "et_bin_tty_restore"
+    fn tty_winsize(
+        fd: i32,
+        @ptr mut rows: [u16],
+        @ptr mut cols: [u16],
+        @ptr mut xpixel: [u16],
+        @ptr mut ypixel: [u16],
+    ) -> i32 = "et_bin_tty_winsize"
+    fn redirect_stdio_devnull() -> i32 = "et_bin_redirect_stdio_devnull"
+    fn close_inherited_fds(keep_max: i32) -> i32 = "et_bin_close_inherited_fds"
+    fn spawn_exec(
+        @ptr argv_nul: [u8],
+        argv_len: u64,
+        stdin_mode: i32,
+        stdout_mode: i32,
+        stderr_mode: i32,
+        detach_setsid: i32,
+        @ptr mut out_stdin_fd: [i32],
+        @ptr mut out_stdout_fd: [i32],
+        @ptr mut out_stderr_fd: [i32],
+        @ptr mut out_pid: [i32],
+    ) -> i32 = "et_bin_spawn_exec"
+    fn waitpid(
+        pid: i32,
+        nohang: i32,
+        @ptr mut out_exited: [i32],
+        @ptr mut out_code: [i32],
+    ) -> i32 = "et_bin_waitpid"
+    fn kill(pid: i32, sig: i32) -> i32 = "et_bin_kill"
+    fn poll_many(
+        @ptr fds: [i32],
+        @ptr evs: [i16],
+        @ptr mut revs: [i16],
+        count: u64,
+        timeout_ms: i32,
+    ) -> i32 = "et_bin_poll_many"
+    fn tcp_connect(
+        @ptr host: [u8],
+        host_len: u64,
+        port: u16,
+        timeout_ms: i32,
+    ) -> i32 = "et_bin_tcp_connect"
+    fn write_file_mode(
+        @ptr path: [u8],
+        path_len: u64,
+        @ptr data: [u8],
+        data_len: u64,
+        mode: u32,
+    ) -> i32 = "et_bin_write_file_mode"
+    fn chmod(@ptr path: [u8], path_len: u64, mode: u32) -> i32 = "et_bin_chmod"
+    fn unlink(@ptr path: [u8], path_len: u64) -> i32 = "et_bin_unlink"
+    fn lstat_info(
+        @ptr path: [u8],
+        path_len: u64,
+        @ptr mut out_type: [i32],
+        @ptr mut out_uid: [u32],
+        @ptr mut out_mode: [u32],
+        @ptr mut out_dev: [u64],
+        @ptr mut out_ino: [u64],
+        @ptr mut out_nlink: [u64],
+    ) -> i32 = "et_bin_lstat_info"
+    fn mkdir_mode(@ptr path: [u8], path_len: u64, mode: u32) -> i32 = "et_bin_mkdir_mode"
+    fn rmdir(@ptr path: [u8], path_len: u64) -> i32 = "et_bin_rmdir"
+    fn symlink(
+        @ptr target: [u8],
+        target_len: u64,
+        @ptr link: [u8],
+        link_len: u64,
+    ) -> i32 = "et_bin_symlink"
+    fn rename(
+        @ptr oldp: [u8],
+        old_len: u64,
+        @ptr newp: [u8],
+        new_len: u64,
+    ) -> i32 = "et_bin_rename"
+    fn flock_open(@ptr path: [u8], path_len: u64) -> i32 = "et_bin_flock_open"
+    fn peer_uid(sock_fd: i32, @ptr mut out_uid: [u32]) -> i32 = "et_bin_peer_uid"
+    fn unix_listen(@ptr path: [u8], path_len: u64, mode: u32) -> i32 = "et_bin_unix_listen"
+    fn unix_accept(listen_fd: i32) -> i32 = "et_bin_unix_accept"
+    fn unix_connect(@ptr path: [u8], path_len: u64, timeout_ms: i32) -> i32 = "et_bin_unix_connect"
+    fn socketpair(@ptr mut out_a: [i32], @ptr mut out_b: [i32]) -> i32 = "et_bin_socketpair"
+    fn send_fd_mux(sock_fd: i32, fd_to_send: i32) -> i32 = "et_bin_send_fd_mux"
+    fn recv_fd_mux(sock_fd: i32, @ptr mut out_fd: [i32]) -> i32 = "et_bin_recv_fd_mux"
+    fn open_devnull(write_only: i32) -> i32 = "et_bin_open_devnull"
+    fn setenv(
+        @ptr key: [u8],
+        key_len: u64,
+        @ptr val: [u8],
+        val_len: u64,
+    ) -> i32 = "et_bin_setenv"
+    fn unsetenv(@ptr key: [u8], key_len: u64) -> i32 = "et_bin_unsetenv"
+    fn read_regular_nonblock(
+        @ptr path: [u8],
+        path_len: u64,
+        @ptr mut out: [u8],
+        cap: u64,
+        @ptr mut out_len: [u64],
+    ) -> i32 = "et_bin_read_regular_nonblock"
+    fn list_dir_nul(
+        @ptr path: [u8],
+        path_len: u64,
+        @ptr mut out: [u8],
+        cap: u64,
+        @ptr mut out_len: [u64],
+    ) -> i32 = "et_bin_list_dir_nul"
+    fn read_lastlog(
+        @ptr path: [u8],
+        path_len: u64,
+        uid: u32,
+        @ptr mut out: [u8],
+        cap: u64,
+        @ptr mut out_len: [u64],
+    ) -> i32 = "et_bin_read_lastlog"
+    fn open_append_mode(@ptr path: [u8], path_len: u64, mode: u32) -> i32 = "et_bin_open_append_mode"
+    fn iso_timestamp(@ptr mut out: [u8], cap: u64, @ptr mut out_len: [u64]) -> i32 = "et_bin_iso_timestamp"
+    fn environ_nul(@ptr mut out: [u8], cap: u64, @ptr mut out_len: [u64]) -> i32 = "et_bin_environ_nul"
+}
+
+priv fn err_i32(rc: i32) -> BinSysError {
+    BinSysError { errno_code: if rc < 0i32 { -rc } else { 1i32 } }
+}
+
+priv fn str_buf(s: str) -> (Vec<u8>, u64) {
+    let raw: Vec<u8> = std.bytes.of_str(s)
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        let dummy: Vec<u8> = Vec.filled<u8>(1u64, 0u8)
+        return (move dummy, 0u64)
+    }
+    (move raw, n)
+}
+
+pub fn ignore_sigpipe() needs { EtBinSys } {
+    let _: i32 = EtBinSys.ignore_sigpipe()
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct SignalMask {
+    pub int_term: bool = false,
+    pub winch: bool = false,
+    pub hup: bool = false,
+}
+
+pub fn signals_init(mask: SignalMask) -> i32 needs { EtBinSys } fails { BinSysError } {
+    let rc: i32 = EtBinSys.signals_init(
+        if mask.int_term { 1i32 } else { 0i32 },
+        if mask.winch { 1i32 } else { 0i32 },
+        if mask.hup { 1i32 } else { 0i32 },
+    )
+    if rc < 0i32 { fail err_i32(rc) }
+    rc
+}
+
+pub fn signals_take_flags() -> i32 needs { EtBinSys } {
+    EtBinSys.signals_take_flags()
+}
+
+pub fn argv0() -> str needs { EtBinSys } {
+    let buf: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    let out_len: Vec<u64> = [0u64]
+    let rc: i32 = EtBinSys.argv0(mut buf, 4096u64, mut out_len)
+    if rc < 0i32 || out_len[0u64] == 0u64 {
+        return "et"
+    }
+    buf.truncate(out_len[0u64])
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(buf.len())
+    b.push_bytes(buf)
+    b.into_str_lossy()
+}
+
+pub fn self_exe() -> str needs { EtBinSys } fails { BinSysError } {
+    let buf: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    let out_len: Vec<u64> = [0u64]
+    let rc: i32 = EtBinSys.self_exe(mut buf, 4096u64, mut out_len)
+    if rc < 0i32 || out_len[0u64] == 0u64 {
+        fail err_i32(rc)
+    }
+    buf.truncate(out_len[0u64])
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(buf.len())
+    b.push_bytes(buf)
+    b.into_str_lossy()
+}
+
+pub fn getpid() -> i32 needs { EtBinSys } {
+    EtBinSys.getpid()
+}
+
+pub fn geteuid() -> u32 needs { EtBinSys } {
+    EtBinSys.geteuid()
+}
+
+pub fn getegid() -> u32 needs { EtBinSys } {
+    EtBinSys.getegid()
+}
+
+pub fn setsid() needs { EtBinSys } fails { BinSysError } {
+    let rc: i32 = EtBinSys.setsid()
+    if rc < 0i32 { fail err_i32(rc) }
+}
+
+pub fn unix_secs() -> i64 needs { EtBinSys } {
+    EtBinSys.unix_secs()
+}
+
+pub fn sleep_ms(ms: u32) needs { EtBinSys } {
+    EtBinSys.sleep_ms(ms)
+}
+
+pub fn redirect_stdio_devnull() needs { EtBinSys } {
+    let _: i32 = EtBinSys.redirect_stdio_devnull()
+}
+
+pub fn close_inherited_fds(keep_max: i32) needs { EtBinSys } {
+    let _: i32 = EtBinSys.close_inherited_fds(keep_max)
+}
+
+pub fn tty_enter_raw(fd: i32) -> RawTermState needs { EtBinSys } {
+    let sz: i32 = EtBinSys.tty_termios_size()
+    if sz <= 0i32 {
+        return RawTermState { fd, active: false, saved: Vec.new<u8>() }
+    }
+    let cap: u64 = sz.to_u64()
+    let saved: Vec<u8> = Vec.filled<u8>(cap, 0u8)
+    let rc: i32 = EtBinSys.tty_enter_raw(fd, mut saved, cap)
+    if rc < 0i32 {
+        return RawTermState { fd, active: false, saved: Vec.new<u8>() }
+    }
+    RawTermState { fd, active: true, saved: move saved }
+}
+
+pub fn RawTermState.restore(mut state: RawTermState) needs { EtBinSys } {
+    if !state.active {
+        return
+    }
+    let _: i32 = EtBinSys.tty_restore(state.fd, state.saved, state.saved.len())
+    state.active = false
+}
+
+pub fn tty_winsize(fd: i32) -> Option<WinSize> needs { EtBinSys } {
+    let rows: Vec<u16> = [0u16]
+    let cols: Vec<u16> = [0u16]
+    let xpixel: Vec<u16> = [0u16]
+    let ypixel: Vec<u16> = [0u16]
+    let rc: i32 = EtBinSys.tty_winsize(fd, mut rows, mut cols, mut xpixel, mut ypixel)
+    if rc < 0i32 {
+        return .None
+    }
+    let r: u16 = if rows[0u64] == 0u16 { 24u16 } else { rows[0u64] }
+    let c: u16 = if cols[0u64] == 0u16 { 80u16 } else { cols[0u64] }
+    .Some(WinSize { rows: r, cols: c, xpixel: xpixel[0u64], ypixel: ypixel[0u64] })
+}
+
+pub fn spawn_exec(
+    argv: [str],
+    stdin_mode: i32,
+    stdout_mode: i32,
+    stderr_mode: i32,
+    detach_setsid: bool,
+) -> SpawnedProc needs { EtBinSys } fails { BinSysError } {
+    if argv.len == 0u64 {
+        fail BinSysError { errno_code: 22i32 }
+    }
+    let packed: Vec<u8> = Vec.new<u8>()
+    for i: u64 in 0u64..argv.len {
+        let bytes: Vec<u8> = std.bytes.of_str(argv[i])
+        packed.push_bytes(bytes)
+        packed.push(0u8)
+    }
+    let in_fd: Vec<i32> = [-1i32]
+    let out_fd: Vec<i32> = [-1i32]
+    let err_fd: Vec<i32> = [-1i32]
+    let pid: Vec<i32> = [-1i32]
+    let rc: i32 = EtBinSys.spawn_exec(
+        packed,
+        packed.len(),
+        stdin_mode,
+        stdout_mode,
+        stderr_mode,
+        if detach_setsid { 1i32 } else { 0i32 },
+        mut in_fd,
+        mut out_fd,
+        mut err_fd,
+        mut pid,
+    )
+    if rc < 0i32 { fail err_i32(rc) }
+    SpawnedProc {
+        pid: pid[0u64],
+        stdin_fd: in_fd[0u64],
+        stdout_fd: out_fd[0u64],
+        stderr_fd: err_fd[0u64],
+    }
+}
+
+pub fn waitpid_blocking(pid: i32) -> i32 needs { EtBinSys } fails { BinSysError } {
+    let exited: Vec<i32> = [0i32]
+    let code: Vec<i32> = [0i32]
+    let rc: i32 = EtBinSys.waitpid(pid, 0i32, mut exited, mut code)
+    if rc < 0i32 { fail err_i32(rc) }
+    code[0u64]
+}
+
+pub fn waitpid_nohang(pid: i32) -> Option<i32> needs { EtBinSys } {
+    let exited: Vec<i32> = [0i32]
+    let code: Vec<i32> = [0i32]
+    let rc: i32 = EtBinSys.waitpid(pid, 1i32, mut exited, mut code)
+    if rc < 0i32 {
+        return .Some(1i32)
+    }
+    if exited[0u64] != 0i32 {
+        .Some(code[0u64])
+    } else {
+        .None
+    }
+}
+
+pub fn kill_pid(pid: i32, sig: i32) needs { EtBinSys } {
+    let _: i32 = EtBinSys.kill(pid, sig)
+}
+
+pub fn poll_many(
+    fds: [i32],
+    evs: [i16],
+    mut revs: Vec<i16>,
+    timeout_ms: i32,
+) -> i32 needs { EtBinSys } fails { BinSysError } {
+    let count: u64 = fds.len
+    if count == 0u64 {
+        if timeout_ms > 0i32 {
+            EtBinSys.sleep_ms(timeout_ms.to_u32())
+        }
+        return 0i32
+    }
+    let rc: i32 = EtBinSys.poll_many(fds, evs, mut revs, count, timeout_ms)
+    if rc < 0i32 { fail err_i32(rc) }
+    rc
+}
+
+pub fn tcp_connect(host: str, port: u16, timeout_ms: i32) -> i32 needs { EtBinSys } fails { BinSysError } {
+    let (hb, hlen): (Vec<u8>, u64) = str_buf(host)
+    let fd: i32 = EtBinSys.tcp_connect(hb, hlen, port, timeout_ms)
+    if fd < 0i32 { fail err_i32(fd) }
+    fd
+}
+
+pub fn write_file_mode(path: str, data: [u8], mode: u32) needs { EtBinSys } fails { BinSysError } {
+    let (pb, plen): (Vec<u8>, u64) = str_buf(path)
+    let dummy: Vec<u8> = Vec.filled<u8>(1u64, 0u8)
+    let rc: i32 = if data.len == 0u64 {
+        EtBinSys.write_file_mode(pb, plen, dummy, 0u64, mode)
+    } else {
+        EtBinSys.write_file_mode(pb, plen, data, data.len, mode)
+    }
+    if rc < 0i32 { fail err_i32(rc) }
+}
+
+pub fn chmod_path(path: str, mode: u32) needs { EtBinSys } fails { BinSysError } {
+    let (pb, plen): (Vec<u8>, u64) = str_buf(path)
+    let rc: i32 = EtBinSys.chmod(pb, plen, mode)
+    if rc < 0i32 { fail err_i32(rc) }
+}
+
+pub fn unlink_path(path: str) needs { EtBinSys } {
+    let (pb, plen): (Vec<u8>, u64) = str_buf(path)
+    let _: i32 = EtBinSys.unlink(pb, plen)
+}
+
+pub fn lstat_info(path: str) -> LstatInfo needs { EtBinSys } fails { BinSysError } {
+    let (pb, plen): (Vec<u8>, u64) = str_buf(path)
+    let ft: Vec<i32> = [0i32]
+    let uid: Vec<u32> = [0u32]
+    let mode: Vec<u32> = [0u32]
+    let dev: Vec<u64> = [0u64]
+    let ino: Vec<u64> = [0u64]
+    let nlink: Vec<u64> = [0u64]
+    let rc: i32 = EtBinSys.lstat_info(pb, plen, mut ft, mut uid, mut mode, mut dev, mut ino, mut nlink)
+    if rc < 0i32 { fail err_i32(rc) }
+    LstatInfo {
+        file_type: ft[0u64],
+        uid: uid[0u64],
+        mode: mode[0u64],
+        dev: dev[0u64],
+        ino: ino[0u64],
+        nlink: nlink[0u64],
+    }
+}
+
+pub fn mkdir_mode(path: str, mode: u32) needs { EtBinSys } fails { BinSysError } {
+    let (pb, plen): (Vec<u8>, u64) = str_buf(path)
+    let rc: i32 = EtBinSys.mkdir_mode(pb, plen, mode)
+    if rc < 0i32 { fail err_i32(rc) }
+}
+
+pub fn rmdir_path(path: str) needs { EtBinSys } {
+    let (pb, plen): (Vec<u8>, u64) = str_buf(path)
+    let _: i32 = EtBinSys.rmdir(pb, plen)
+}
+
+pub fn symlink_path(target: str, link: str) needs { EtBinSys } fails { BinSysError } {
+    let (tb, tlen): (Vec<u8>, u64) = str_buf(target)
+    let (lb, llen): (Vec<u8>, u64) = str_buf(link)
+    let rc: i32 = EtBinSys.symlink(tb, tlen, lb, llen)
+    if rc < 0i32 { fail err_i32(rc) }
+}
+
+pub fn rename_path(oldp: str, newp: str) needs { EtBinSys } fails { BinSysError } {
+    let (ob, olen): (Vec<u8>, u64) = str_buf(oldp)
+    let (nb, nlen): (Vec<u8>, u64) = str_buf(newp)
+    let rc: i32 = EtBinSys.rename(ob, olen, nb, nlen)
+    if rc < 0i32 { fail err_i32(rc) }
+}
+
+pub fn flock_open(path: str) -> i32 needs { EtBinSys } fails { BinSysError } {
+    let (pb, plen): (Vec<u8>, u64) = str_buf(path)
+    let fd: i32 = EtBinSys.flock_open(pb, plen)
+    if fd < 0i32 { fail err_i32(fd) }
+    fd
+}
+
+pub fn peer_uid(sock_fd: i32) -> u32 needs { EtBinSys } fails { BinSysError } {
+    let uid: Vec<u32> = [0u32]
+    let rc: i32 = EtBinSys.peer_uid(sock_fd, mut uid)
+    if rc < 0i32 { fail err_i32(rc) }
+    uid[0u64]
+}
+
+pub fn unix_listen(path: str, mode: u32) -> i32 needs { EtBinSys } fails { BinSysError } {
+    let (pb, plen): (Vec<u8>, u64) = str_buf(path)
+    let fd: i32 = EtBinSys.unix_listen(pb, plen, mode)
+    if fd < 0i32 { fail err_i32(fd) }
+    fd
+}
+
+pub fn unix_accept(listen_fd: i32) -> Option<i32> needs { EtBinSys } fails { BinSysError } {
+    let fd: i32 = EtBinSys.unix_accept(listen_fd)
+    if fd >= 0i32 {
+        return .Some(fd)
+    }
+    let code: i32 = -fd
+    if code == 11i32 || code == 35i32 {
+        return .None
+    }
+    fail BinSysError { errno_code: code }
+}
+
+pub fn unix_connect(path: str, timeout_ms: i32) -> i32 needs { EtBinSys } fails { BinSysError } {
+    let (pb, plen): (Vec<u8>, u64) = str_buf(path)
+    let fd: i32 = EtBinSys.unix_connect(pb, plen, timeout_ms)
+    if fd < 0i32 { fail err_i32(fd) }
+    fd
+}
+
+pub fn socketpair() -> (i32, i32) needs { EtBinSys } fails { BinSysError } {
+    let a: Vec<i32> = [-1i32]
+    let b: Vec<i32> = [-1i32]
+    let rc: i32 = EtBinSys.socketpair(mut a, mut b)
+    if rc < 0i32 { fail err_i32(rc) }
+    (a[0u64], b[0u64])
+}
+
+pub fn send_fd_mux(sock_fd: i32, fd_to_send: i32) needs { EtBinSys } fails { BinSysError } {
+    let rc: i32 = EtBinSys.send_fd_mux(sock_fd, fd_to_send)
+    if rc < 0i32 { fail err_i32(rc) }
+}
+
+pub fn recv_fd_mux(sock_fd: i32) -> i32 needs { EtBinSys } fails { BinSysError } {
+    let out_fd: Vec<i32> = [-1i32]
+    let rc: i32 = EtBinSys.recv_fd_mux(sock_fd, mut out_fd)
+    if rc <= 0i32 {
+        if rc == 0i32 {
+            fail BinSysError { errno_code: 32i32 }
+        }
+        fail err_i32(rc)
+    }
+    out_fd[0u64]
+}
+
+pub fn open_devnull(write_only: bool) -> i32 needs { EtBinSys } fails { BinSysError } {
+    let fd: i32 = EtBinSys.open_devnull(if write_only { 1i32 } else { 0i32 })
+    if fd < 0i32 { fail err_i32(fd) }
+    fd
+}
+
+pub fn setenv_str(key: str, val: str) needs { EtBinSys } fails { BinSysError } {
+    let (kb, klen): (Vec<u8>, u64) = str_buf(key)
+    let (vb, vlen): (Vec<u8>, u64) = str_buf(val)
+    let rc: i32 = EtBinSys.setenv(kb, klen, vb, vlen)
+    if rc < 0i32 { fail err_i32(rc) }
+}
+
+pub fn unsetenv_str(key: str) needs { EtBinSys } {
+    let (kb, klen): (Vec<u8>, u64) = str_buf(key)
+    let _: i32 = EtBinSys.unsetenv(kb, klen)
+}
+
+pub fn read_regular_nonblock(path: str, max_bytes: u64) -> Option<Vec<u8>> needs { EtBinSys } {
+    let (pb, plen): (Vec<u8>, u64) = str_buf(path)
+    let buf: Vec<u8> = Vec.filled<u8>(max_bytes, 0u8)
+    let out_len: Vec<u64> = [0u64]
+    let rc: i32 = EtBinSys.read_regular_nonblock(pb, plen, mut buf, max_bytes, mut out_len)
+    if rc < 0i32 {
+        return .None
+    }
+    buf.truncate(out_len[0u64])
+    .Some(move buf)
+}
+
+pub fn list_dir_names(path: str) -> Vec<str> needs { EtBinSys } {
+    let (pb, plen): (Vec<u8>, u64) = str_buf(path)
+    let buf: Vec<u8> = Vec.filled<u8>(65536u64, 0u8)
+    let out_len: Vec<u64> = [0u64]
+    let rc: i32 = EtBinSys.list_dir_nul(pb, plen, mut buf, 65536u64, mut out_len)
+    let out: Vec<str> = Vec.new<str>()
+    if rc < 0i32 || out_len[0u64] == 0u64 {
+        return out
+    }
+    let total: u64 = out_len[0u64]
+    let v: [u8] = buf.view_of()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < total {
+        if v[i] == 0u8 {
+            if i > start {
+                out.push(bytes_to_str_lossy(v[start..i]))
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn read_lastlog_line(path: str, uid: u32) -> Option<str> needs { EtBinSys } {
+    let (pb, plen): (Vec<u8>, u64) = str_buf(path)
+    let buf: Vec<u8> = Vec.filled<u8>(512u64, 0u8)
+    let out_len: Vec<u64> = [0u64]
+    let rc: i32 = EtBinSys.read_lastlog(pb, plen, uid, mut buf, 512u64, mut out_len)
+    if rc < 0i32 || out_len[0u64] == 0u64 {
+        return .None
+    }
+    buf.truncate(out_len[0u64])
+    .Some(bytes_to_str_lossy(buf))
+}
+
+pub fn open_append_mode(path: str, mode: u32) -> i32 needs { EtBinSys } fails { BinSysError } {
+    let (pb, plen): (Vec<u8>, u64) = str_buf(path)
+    let fd: i32 = EtBinSys.open_append_mode(pb, plen, mode)
+    if fd < 0i32 { fail err_i32(fd) }
+    fd
+}
+
+pub fn iso_timestamp() -> str needs { EtBinSys } {
+    let buf: Vec<u8> = Vec.filled<u8>(32u64, 0u8)
+    let out_len: Vec<u64> = [0u64]
+    let rc: i32 = EtBinSys.iso_timestamp(mut buf, 32u64, mut out_len)
+    if rc < 0i32 || out_len[0u64] == 0u64 {
+        return "0000-00-00T00:00:00Z"
+    }
+    buf.truncate(out_len[0u64])
+    bytes_to_str_lossy(buf)
+}
+
+pub fn environ_pairs() -> Vec<(str, str)> needs { EtBinSys } {
+    let buf: Vec<u8> = Vec.filled<u8>(131072u64, 0u8)
+    let out_len: Vec<u64> = [0u64]
+    let rc: i32 = EtBinSys.environ_nul(mut buf, 131072u64, mut out_len)
+    let out: Vec<(str, str)> = Vec.new<(str, str)>()
+    if rc < 0i32 || out_len[0u64] == 0u64 {
+        return out
+    }
+    let total: u64 = out_len[0u64]
+    let v: [u8] = buf.view_of()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < total {
+        if v[i] == 0u8 {
+            if i > start {
+                let entry: str = bytes_to_str_lossy(v[start..i])
+                if et_cli.find_byte(entry, 61u8) is .Some(eq) {
+                    let k: str = entry[0u64..eq].clone()
+                    let val: str = entry[eq + 1u64..entry.len()].clone()
+                    out.push((k, val))
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn getenv_copy(name: str) -> Option<str> needs { EtBinSys } {
+    let pairs: Vec<(str, str)> = environ_pairs()
+    for i: u64 in 0u64..pairs.len() {
+        if pairs[i].0 == name {
+            return .Some(pairs[i].1.clone())
+        }
+    }
+    .None
+}
+
+pub fn write_all_fd(fd: i32, data: [u8]) needs { et_sys.posix.EtSys } fails { et_sys.posix.SysError } {
+    let off: u64 = 0u64
+    let n: u64 = data.len
+    while off < n {
+        let res: Result<u64, et_sys.posix.SysError> =
+            try et_sys.posix.write_raw(fd, data[off..n])
+        match res {
+            .Ok(w) => {
+                if w == 0u64 {
+                    fail et_sys.posix.SysError { errno_code: 32i32 }
+                }
+                off += w
+            }
+            .Err(e) => {
+                if e.errno_code == 11i32 || e.errno_code == 35i32 {
+                    let _p: Result<bool, et_sys.posix.SysError> =
+                        try et_sys.posix.poll_readable(fd, 5i32)
+                    continue
+                }
+                fail e
+            }
+        }
+    }
+}
+
+pub fn write_stdout_str(s: str) needs { et_sys.posix.EtSys } {
+    let raw: Vec<u8> = std.bytes.of_str(s)
+    let _r: Result<(), et_sys.posix.SysError> = try write_all_fd(1i32, raw)
+}
+
+pub fn write_stderr_str(s: str) needs { et_sys.posix.EtSys } {
+    let raw: Vec<u8> = std.bytes.of_str(s)
+    let _r: Result<(), et_sys.posix.SysError> = try write_all_fd(2i32, raw)
+}
+
+pub fn read_all_fd_limited(
+    fd: i32,
+    max_bytes: u64,
+    deadline_ns: Option<u64>,
+) -> Vec<u8> needs { EtBinSys, et_sys.posix.EtSys } {
+    let out: Vec<u8> = Vec.new<u8>()
+    let buf: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    while out.len() < max_bytes {
+        if deadline_ns is .Some(dl) {
+            let now: u64 = std.perf.now_ns()
+            if now >= dl {
+                break
+            }
+            let rem_ms: i32 = et_net.remaining_ns_to_poll_ms(dl - now)
+            let fds: Vec<i32> = [fd]
+            let evs: Vec<i16> = [POLL_IN]
+            let revs: Vec<i16> = [0i16]
+            let pr: Result<i32, BinSysError> = try poll_many(fds, evs, mut revs, rem_ms)
+            match pr {
+                .Ok(0i32) => continue,
+                .Ok(_) => {}
+                .Err(_) => break,
+            }
+        }
+        let rem: u64 = max_bytes - out.len()
+        let want: u64 = std.num.min<u64>(rem, 4096u64)
+        let r: Result<u64, et_sys.posix.SysError> =
+            try et_sys.posix.read_raw(fd, mut buf.items.slice_mut(0u64, want))
+        match r {
+            .Ok(0u64) => break,
+            .Ok(n) => {
+                let view_all: [u8] = buf.view_of()
+                out.push_bytes(view_all[0u64..n])
+            }
+            .Err(e) => {
+                if e.errno_code == 11i32 || e.errno_code == 35i32 {
+                    sleep_ms(2u32)
+                    continue
+                }
+                break
+            }
+        }
+    }
+    out
+}
+
+/// Run a subprocess capturing stdout and stderr up to `max_bytes` each.
+pub fn run_command_capture(
+    argv: [str],
+    stdin_bytes: Option<[u8]>,
+    timeout_ns: u64,
+    max_bytes: u64,
+) -> CaptureOutput needs { EtBinSys, et_sys.posix.EtSys } fails { BinSysError } {
+    let in_mode: i32 = if stdin_bytes is .Some(_) { STDIO_PIPE } else { STDIO_NULL }
+    let proc: SpawnedProc = spawn_exec(argv, in_mode, STDIO_PIPE, STDIO_PIPE, false)?
+    if stdin_bytes is .Some(input) {
+        let _w: Result<(), et_sys.posix.SysError> = try write_all_fd(proc.stdin_fd, input)
+        et_sys.posix.close_quiet(proc.stdin_fd)
+    }
+
+    let _nb1: Result<(), et_sys.posix.SysError> =
+        try et_sys.posix.set_nonblock_raw(proc.stdout_fd, true)
+    let _nb2: Result<(), et_sys.posix.SysError> =
+        try et_sys.posix.set_nonblock_raw(proc.stderr_fd, true)
+
+    let stdout_buf: Vec<u8> = Vec.new<u8>()
+    let stderr_buf: Vec<u8> = Vec.new<u8>()
+    let out_open: bool = true
+    let err_open: bool = true
+    let deadline: u64 = et_net.deadline_after(std.perf.now_ns(), timeout_ns)
+    let scratch: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+
+    while out_open || err_open {
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline {
+            kill_pid(proc.pid, SIG_KILL)
+            break
+        }
+        let fds: Vec<i32> = [
+            if out_open { proc.stdout_fd } else { -1i32 },
+            if err_open { proc.stderr_fd } else { -1i32 },
+        ]
+        let evs: Vec<i16> = [POLL_IN, POLL_IN]
+        let revs: Vec<i16> = [0i16, 0i16]
+        let rem_ms: i32 = et_net.remaining_ns_to_poll_ms(deadline - now)
+        let step_ms: i32 = if rem_ms > 200i32 { 200i32 } else { rem_ms }
+        let _pr: Result<i32, BinSysError> = try poll_many(fds, evs, mut revs, step_ms)
+        if out_open && revs[0u64] != 0i16 {
+            let rr: Result<u64, et_sys.posix.SysError> =
+                try et_sys.posix.read_raw(proc.stdout_fd, mut scratch.items.slice_mut(0u64, 4096u64))
+            match rr {
+                .Ok(0u64) => out_open = false,
+                .Ok(n) => {
+                    if stdout_buf.len() < max_bytes {
+                        let keep: u64 = std.num.min<u64>(n, max_bytes - stdout_buf.len())
+                        let v: [u8] = scratch.view_of()
+                        stdout_buf.push_bytes(v[0u64..keep])
+                    }
+                }
+                .Err(e) => {
+                    if e.errno_code != 11i32 && e.errno_code != 35i32 {
+                        out_open = false
+                    }
+                }
+            }
+        }
+        if err_open && revs[1u64] != 0i16 {
+            let rr: Result<u64, et_sys.posix.SysError> =
+                try et_sys.posix.read_raw(proc.stderr_fd, mut scratch.items.slice_mut(0u64, 4096u64))
+            match rr {
+                .Ok(0u64) => err_open = false,
+                .Ok(n) => {
+                    if stderr_buf.len() < max_bytes {
+                        let keep: u64 = std.num.min<u64>(n, max_bytes - stderr_buf.len())
+                        let v: [u8] = scratch.view_of()
+                        stderr_buf.push_bytes(v[0u64..keep])
+                    }
+                }
+                .Err(e) => {
+                    if e.errno_code != 11i32 && e.errno_code != 35i32 {
+                        err_open = false
+                    }
+                }
+            }
+        }
+    }
+
+    et_sys.posix.close_quiet(proc.stdout_fd)
+    et_sys.posix.close_quiet(proc.stderr_fd)
+    let code: i32 = match try waitpid_blocking(proc.pid) {
+        .Ok(c) => c,
+        .Err(_) => 1i32,
+    }
+    CaptureOutput { exit_code: code, stdout: move stdout_buf, stderr: move stderr_buf }
+}
+
+pub fn bytes_to_str_lossy(data: [u8]) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len)
+    b.push_bytes(data)
+    b.into_str_lossy()
+}

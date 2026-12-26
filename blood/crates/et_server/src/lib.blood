@@ -1,0 +1,20 @@
+/// EternalTerminal v6 server runtime (`et_server`):
+/// local Unix router, session registration registry, non-blocking TerminalBridge,
+/// X11 authority & display management, and TCP/Unix runtime coordinator.
+namespace et_server
+
+pub fn default_router_path() -> str needs { std.sys.Env } {
+    et_server.router.default_router_path()
+}
+
+pub fn bind(
+    config: et_server.runtime.ServerConfig,
+) -> (et_server.runtime.Runtime, et_server.runtime.RuntimeHandle) needs { std.sys.Net, std.sys.Fs, std.sys.Unix, std.sys.Env, std.sys.Random, std.os.Libc, et_sys.posix.EtSys } fails { et_server.runtime.ServerError } {
+    et_server.runtime.Runtime.bind(config)?
+}
+
+pub fn run_server(
+    config: et_server.runtime.ServerConfig,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.Env, std.os.Libc, std.tasks.Tasks, et_sys.posix.EtSys, et_sys.sodium.Sodium } fails { et_server.runtime.ServerError } {
+    et_server.runtime.run_server(config)?
+}

@@ -1,0 +1,235 @@
+/// Length-encoded packet `[encrypted_flag:1][header:1][payload]` and zero-copy
+/// canonical `TerminalBuffer` helpers matching EternalTerminal `Packet.hpp`.
+namespace et_core.packet
+
+pub const HEADER_LEN: u64 = 2u64
+
+@derive(std.Eq, std.Show, Copy)
+pub enum PacketError {
+    Short,
+}
+
+@derive(std.Eq)
+pub struct Packet {
+    priv encrypted: bool,
+    priv header: u8,
+    priv payload: Vec<u8>,
+}
+
+/// Decoded span into a canonical `TerminalBuffer` protobuf payload.
+@derive(std.Eq, std.Show, Copy)
+pub struct TerminalBufferSpan {
+    pub start: u64,
+    pub end: u64,
+    pub is_stderr: bool,
+}
+
+pub fn Packet.new(header: u8, move payload: Vec<u8>) -> Packet {
+    Packet {
+        encrypted: false,
+        header,
+        payload: move payload,
+    }
+}
+
+pub fn Packet.from_slice(header: u8, payload: [u8]) -> Packet {
+    let v: Vec<u8> = Vec.with_capacity<u8>(payload.len)
+    v.push_bytes(payload)
+    Packet {
+        encrypted: false,
+        header,
+        payload: move v,
+    }
+}
+
+pub fn Packet.raw(encrypted: bool, header: u8, move payload: Vec<u8>) -> Packet {
+    Packet {
+        encrypted,
+        header,
+        payload: move payload,
+    }
+}
+
+pub fn Packet.from_serialized(bytes: [u8]) -> Packet fails { PacketError } {
+    if bytes.len < HEADER_LEN {
+        fail PacketError.Short
+    }
+    let body: Vec<u8> = Vec.with_capacity<u8>(bytes.len - HEADER_LEN)
+    body.push_bytes(bytes[HEADER_LEN..bytes.len])
+    Packet {
+        encrypted: bytes[0] != 0u8,
+        header: bytes[1],
+        payload: move body,
+    }
+}
+
+pub fn Packet.encrypt(
+    mut p: Packet,
+    mut crypto: et_core.crypto.CryptoHandler,
+) needs { et_sys.sodium.Sodium } fails { et_core.crypto.EncryptError } {
+    let ct: Vec<u8> = crypto.encrypt(p.payload)?
+    p.payload = move ct
+    p.encrypted = true
+}
+
+pub fn Packet.decrypt(
+    mut p: Packet,
+    mut crypto: et_core.crypto.CryptoHandler,
+) needs { et_sys.sodium.Sodium } fails { et_core.crypto.DecryptError } {
+    if !p.encrypted {
+        return
+    }
+    let pt: Vec<u8> = crypto.decrypt(p.payload)?
+    p.payload = move pt
+    p.encrypted = false
+}
+
+pub fn Packet.is_encrypted(p: Packet) -> bool {
+    p.encrypted
+}
+
+pub fn Packet.header(p: Packet) -> u8 {
+    p.header
+}
+
+pub fn Packet.payload(p: Packet) -> [u8] {
+    p.payload.view_of()
+}
+
+pub fn Packet.into_payload(move p: Packet) -> Vec<u8> {
+    move p.payload
+}
+
+pub fn Packet.wire_len(p: Packet) -> u64 {
+    HEADER_LEN + p.payload.len()
+}
+
+pub fn Packet.serialize(p: Packet) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(p.wire_len())
+    out.push(if p.encrypted { 1u8 } else { 0u8 })
+    out.push(p.header)
+    out.push_bytes(p.payload)
+    out
+}
+
+/// Zero-copy span decoder for canonical `TerminalBuffer` payloads
+/// (`tag 0x0a` length-delimited `buffer` + optional `tag 0x10` `is_stderr`).
+/// Returns `.None` if non-canonical or unknown tags appear.
+pub fn decode_terminal_buffer(payload: [u8]) -> Option<TerminalBufferSpan> {
+    if payload.len == 0u64 || payload[0] != 0x0au8 {
+        return .None
+    }
+    let len: u64 = 0u64
+    let shift: u64 = 0u64
+    let idx: u64 = 1u64
+    while true {
+        if idx >= payload.len {
+            return .None
+        }
+        let b: u8 = payload[idx]
+        idx += 1u64
+        if shift >= 35u64 {
+            return .None
+        }
+        len = len | ((b & 0x7fu8).to_u64() << shift)
+        if (b & 0x80u8) == 0u8 {
+            break
+        }
+        shift += 7u64
+    }
+    if len > payload.len - idx {
+        return .None
+    }
+    let end: u64 = idx + len
+    let rem: u64 = payload.len - end
+    if rem == 0u64 {
+        return .Some(TerminalBufferSpan { start: idx, end, is_stderr: false })
+    }
+    if rem == 2u64 && payload[end] == 0x10u8 {
+        if payload[end + 1u64] == 0u8 {
+            return .Some(TerminalBufferSpan { start: idx, end, is_stderr: false })
+        }
+        if payload[end + 1u64] == 1u8 {
+            return .Some(TerminalBufferSpan { start: idx, end, is_stderr: true })
+        }
+    }
+    .None
+}
+
+priv fn write_varint_arr(value: u64, mut out: [u8; 10]) -> u64 {
+    let v: u64 = value
+    let len: u64 = 0u64
+    while v >= 0x80u64 {
+        out[len] = ((v & 0x7fu64) | 0x80u64).to_u8()
+        v = v >> 7u64
+        len += 1u64
+    }
+    out[len] = v.to_u8()
+    len + 1u64
+}
+
+/// Encode a `TerminalBuffer` protobuf payload directly from a byte slice.
+pub fn encode_terminal_buffer(bytes: [u8], is_stderr: bool) -> Vec<u8> {
+    let varint: [u8; 10] = [0u8; 10]
+    let v_len: u64 = write_varint_arr(bytes.len, mut varint)
+    let stderr_len: u64 = if is_stderr { 2u64 } else { 0u64 }
+    let out: Vec<u8> = Vec.with_capacity<u8>(1u64 + v_len + bytes.len + stderr_len)
+    out.push(0x0au8)
+    let i: u64 = 0u64
+    while i < v_len {
+        out.push(varint[i])
+        i += 1u64
+    }
+    out.push_bytes(bytes)
+    if is_stderr {
+        out.push(0x10u8)
+        out.push(0x01u8)
+    }
+    out
+}
+
+/// Append `bytes` to an unencrypted canonical `TerminalBuffer` packet in place when
+/// it carries the same stream (`is_stderr`) and stays within `limit` bytes.
+pub fn append_terminal_buffer(
+    mut packet: Packet,
+    bytes: [u8],
+    is_stderr: bool,
+    limit: u64,
+) -> bool {
+    if packet.encrypted {
+        return false
+    }
+    let .Some(span) = decode_terminal_buffer(packet.payload.view_of()) else {
+        return false
+    }
+    let old_len: u64 = span.end - span.start
+    if span.is_stderr != is_stderr || bytes.len > limit || old_len > limit - bytes.len {
+        return false
+    }
+    let new_len: u64 = old_len + bytes.len
+    let varint: [u8; 10] = [0u8; 10]
+    let old_prefix: u64 = span.start
+    let new_vlen: u64 = write_varint_arr(new_len, mut varint)
+    let new_prefix: u64 = 1u64 + new_vlen
+
+    // Drop any trailing `is_stderr` bytes.
+    packet.payload.truncate(span.end)
+    if new_prefix > old_prefix {
+        let delta: u64 = new_prefix - old_prefix
+        let old_end: u64 = packet.payload.len()
+        packet.payload.resize_u8(old_end + delta, 0u8)
+        let mut_view: [u8] = packet.payload.view_of_mut()
+        std.slice.copy_within<u8>(mut mut_view, new_prefix, old_prefix, old_len)
+    }
+    let i: u64 = 0u64
+    while i < new_vlen {
+        packet.payload[1u64 + i] = varint[i]
+        i += 1u64
+    }
+    packet.payload.push_bytes(bytes)
+    if is_stderr {
+        packet.payload.push(0x10u8)
+        packet.payload.push(0x01u8)
+    }
+    true
+}

@@ -1,0 +1,341 @@
+/// Per-pane PTY handler (`et-htm/src/terminal_handler.rs` parity).
+namespace et_htm.terminal_handler
+
+pub const MAX_BUFFER_LINES: u64 = 1024u64
+pub const MAX_BUFFER_CHARS: u64 = 131072u64
+pub const READ_BUFFER: u64 = 16384u64
+pub const MAX_INPUT_CHUNK: u64 = 65536u64
+pub const HTM_VERSION: str = "6.2.11"
+
+@derive(std.Eq, std.Show, Copy)
+pub enum TerminalError {
+    InputTooLarge,
+    SpawnFailed { pub errno_code: i32 },
+    WriteFailed { pub errno_code: i32 },
+}
+
+pub fn TerminalError.message(e: TerminalError) -> str {
+    match e {
+        .InputTooLarge => "pane input too large",
+        .SpawnFailed { errno_code } => "failed to spawn pane PTY (errno $errno_code)",
+        .WriteFailed { errno_code } => "failed to write to pane PTY (errno $errno_code)",
+    }
+}
+
+pub struct TerminalHandler {
+    priv master_fd: i32,
+    priv child_pid: i32,
+    priv initial_cwd: str,
+    priv running: bool,
+    priv exit_deadline_ms: Option<i64>,
+    priv buffer: Vec<str>,
+    priv buffer_length: u64,
+    priv write_queue: Vec<u8>,
+}
+
+priv fn resolve_initial_cwd(cwd: Option<str>) -> str needs { et_htm.sys.HtmSys } {
+    if cwd is .Some(dir) {
+        if dir.len() > 0u64 {
+            return dir.clone()
+        }
+    }
+    if et_htm.sys.getenv("HTM_INITIAL_CWD") is .Some(dir) {
+        if dir.len() > 0u64 {
+            return dir
+        }
+    }
+    if et_htm.sys.getenv("HOME") is .Some(dir) {
+        if dir.len() > 0u64 {
+            return dir
+        }
+    }
+    "/"
+}
+
+/// Spawn a non-login shell on a fresh PTY at 80x24.
+pub fn TerminalHandler.start() -> TerminalHandler needs { et_htm.sys.HtmSys } fails { TerminalError } {
+    TerminalHandler.start_in_size(.None, 80u16, 24u16)?
+}
+
+pub fn TerminalHandler.start_in(
+    cwd: Option<str>,
+) -> TerminalHandler needs { et_htm.sys.HtmSys } fails { TerminalError } {
+    TerminalHandler.start_in_size(cwd, 80u16, 24u16)?
+}
+
+pub fn TerminalHandler.start_in_size(
+    cwd: Option<str>,
+    cols: u16,
+    rows: u16,
+) -> TerminalHandler needs { et_htm.sys.HtmSys } fails { TerminalError } {
+    let initial_cwd: str = resolve_initial_cwd(cwd)
+    let shell: str = match et_htm.sys.getenv("SHELL") {
+        .Some(sh) => if sh.len() > 0u64 { sh } else { "/bin/sh" },
+        .None => "/bin/sh",
+    }
+    let handle: et_htm.sys.PtyHandle = try {
+        et_htm.sys.spawn_pty(shell, initial_cwd, HTM_VERSION, cols, rows)?
+    } catch {
+        et_htm.sys.SysError { errno_code } => fail TerminalError.SpawnFailed { errno_code },
+    }
+    TerminalHandler {
+        master_fd: handle.master_fd,
+        child_pid: handle.pid,
+        initial_cwd,
+        running: true,
+        exit_deadline_ms: .None,
+        buffer: Vec.new<str>(),
+        buffer_length: 0u64,
+        write_queue: Vec.new<u8>(),
+    }
+}
+
+pub fn TerminalHandler.master_fd(this: TerminalHandler) -> i32 {
+    this.master_fd
+}
+
+pub fn TerminalHandler.process_id(this: TerminalHandler) -> Option<u32> {
+    if this.child_pid > 0i32 { .Some(this.child_pid.to_u32()) } else { .None }
+}
+
+pub fn TerminalHandler.is_running(this: TerminalHandler) -> bool {
+    this.running
+}
+
+pub fn TerminalHandler.flush_input(mut this: TerminalHandler) needs { et_htm.sys.HtmSys } {
+    if this.master_fd < 0i32 || this.write_queue.len() == 0u64 {
+        return ()
+    }
+    let off: u64 = 0u64
+    let n: u64 = this.write_queue.len()
+    while off < n {
+        let status: et_htm.sys.WriteStatus = try {
+            et_htm.sys.write_nonblock(this.master_fd, this.write_queue[off..n])?
+        } catch {
+            et_htm.sys.SysError { .. } => {
+                this.write_queue.clear()
+                return ()
+            },
+        }
+        match status {
+            .Wrote { len } => {
+                if len == 0u64 { break }
+                off += len
+            },
+            .WouldBlock => break,
+            .BrokenPipe => {
+                this.write_queue.clear()
+                return ()
+            },
+        }
+    }
+    if off >= n {
+        this.write_queue.clear()
+    } else if off > 0u64 {
+        let rem: Vec<u8> = Vec.with_capacity<u8>(n - off)
+        for i: u64 in off..n {
+            rem.push(this.write_queue[i])
+        }
+        this.write_queue = move rem
+    }
+}
+
+/// Drain a bounded batch of PTY output, retaining diagnostic history and
+/// honoring the 250ms post-exit drain deadline.
+pub fn TerminalHandler.poll_user_terminal(
+    mut this: TerminalHandler,
+) -> Vec<u8> needs { et_htm.sys.HtmSys } {
+    if !this.running {
+        return Vec.new<u8>()
+    }
+    this.flush_input()
+    let collected: Vec<u8> = Vec.new<u8>()
+    let eof: bool = false
+    if this.master_fd >= 0i32 {
+        let chunk: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+        while collected.len() < READ_BUFFER {
+            let res: et_htm.sys.ReadStatus = try {
+                et_htm.sys.read_nonblock(this.master_fd, mut chunk)?
+            } catch {
+                et_htm.sys.SysError { .. } => {
+                    eof = true
+                    break
+                },
+            }
+            match res {
+                .Data { len } => {
+                    if len == 0u64 {
+                        eof = true
+                        break
+                    }
+                    collected.push_bytes(chunk[0u64..len])
+                },
+                .WouldBlock => break,
+                .Eof => {
+                    eof = true
+                    break
+                },
+            }
+        }
+    } else {
+        eof = true
+    }
+
+    if this.exit_deadline_ms is .None && et_htm.sys.waitpid_exited(this.child_pid) {
+        this.exit_deadline_ms = .Some(et_htm.sys.monotonic_ms() + 250i64)
+    }
+    if this.exit_deadline_ms is .Some(deadline) {
+        if eof || et_htm.sys.monotonic_ms() >= deadline {
+            this.running = false
+            this.close_fd()
+        }
+    }
+    if collected.len() > 0u64 {
+        buffer_new_chars(mut this, collected)
+    }
+    collected
+}
+
+priv fn buffer_new_chars(mut this: TerminalHandler, chunk: [u8]) {
+    let text: str = lossy_utf8(chunk)
+    let start: u64 = 0u64
+    let n: u64 = text.len()
+    let first_token: bool = true
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || text.byte(i) == 10u8 {
+            let tok: str = text[start..i].clone()
+            this.buffer_length += tok.len()
+            if first_token && this.buffer.len() > 0u64 {
+                let last_idx: u64 = this.buffer.len() - 1u64
+                this.buffer[last_idx].push(tok)
+            } else {
+                this.buffer.push(tok)
+            }
+            first_token = false
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if this.buffer.len() > MAX_BUFFER_LINES || this.buffer_length > MAX_BUFFER_CHARS {
+        let drop_count: u64 = 0u64
+        let total_lines: u64 = this.buffer.len()
+        while (total_lines - drop_count) > MAX_BUFFER_LINES || this.buffer_length > MAX_BUFFER_CHARS {
+            if drop_count >= total_lines { break }
+            let flen: u64 = this.buffer[drop_count].len()
+            this.buffer_length = if this.buffer_length > flen { this.buffer_length - flen } else { 0u64 }
+            drop_count += 1u64
+        }
+        if drop_count > 0u64 {
+            let kept: Vec<str> = Vec.with_capacity<str>(total_lines - drop_count)
+            for k: u64 in drop_count..total_lines {
+                kept.push(this.buffer[k].clone())
+            }
+            this.buffer = move kept
+        }
+    }
+}
+
+priv fn lossy_utf8(bytes: [u8]) -> str {
+    try {
+        std.bytes.to_str(bytes)?
+    } catch {
+        std.Malformed { .. } => {
+            let out: str = ""
+            for i: u64 in 0u64..bytes.len {
+                let b: u8 = bytes[i]
+                if b < 128u8 {
+                    out.push_byte(b)
+                } else {
+                    out.push("?")
+                }
+            }
+            out
+        },
+    }
+}
+
+pub fn TerminalHandler.append_data(
+    mut this: TerminalHandler,
+    data: [u8],
+) needs { et_htm.sys.HtmSys } fails { TerminalError } {
+    if data.len > MAX_INPUT_CHUNK {
+        fail TerminalError.InputTooLarge
+    }
+    if this.write_queue.len() + data.len > MAX_INPUT_CHUNK * 4u64 {
+        fail TerminalError.WriteFailed { errno_code: 11i32 }
+    }
+    this.write_queue.push_bytes(data)
+    this.flush_input()
+}
+
+pub fn TerminalHandler.cwd(this: TerminalHandler) -> str needs { et_htm.sys.HtmSys } {
+    if this.child_pid > 0i32 {
+        if et_htm.sys.proc_cwd(this.child_pid) is .Some(path) {
+            return path
+        }
+    }
+    this.initial_cwd.clone()
+}
+
+priv fn filter_comm(name: str) -> str {
+    if name == "pgrep" || name == "pkill" || name == "htmd" || name == "htm" {
+        ""
+    } else {
+        name.clone()
+    }
+}
+
+pub fn TerminalHandler.foreground_command(this: TerminalHandler) -> str needs { et_htm.sys.HtmSys } {
+    if this.master_fd >= 0i32 {
+        if et_htm.sys.pty_fg_pgrp(this.master_fd) is .Some(pgrp) {
+            if et_htm.sys.proc_comm(pgrp) is .Some(comm) {
+                let filtered: str = filter_comm(comm)
+                if filtered.len() > 0u64 {
+                    return filtered
+                }
+            }
+        }
+    }
+    if this.child_pid > 0i32 {
+        if et_htm.sys.proc_comm(this.child_pid) is .Some(comm) {
+            return filter_comm(comm)
+        }
+    }
+    ""
+}
+
+pub fn TerminalHandler.update_terminal_size(
+    this: TerminalHandler,
+    cols: i32,
+    rows: i32,
+) needs { et_htm.sys.HtmSys } {
+    if this.master_fd < 0i32 {
+        return ()
+    }
+    let c: u16 = if cols > 0i32 { cols.to_u16() } else { 1u16 }
+    let r: u16 = if rows > 0i32 { rows.to_u16() } else { 1u16 }
+    let _: bool = try {
+        et_htm.sys.pty_resize(this.master_fd, c, r)?
+        true
+    } catch {
+        et_htm.sys.SysError { .. } => false,
+    }
+}
+
+priv fn TerminalHandler.close_fd(mut this: TerminalHandler) needs { et_htm.sys.HtmSys } {
+    if this.master_fd >= 0i32 {
+        et_htm.sys.close_fd(this.master_fd)
+        this.master_fd = -1i32
+    }
+}
+
+pub fn TerminalHandler.stop(mut this: TerminalHandler) needs { et_htm.sys.HtmSys } {
+    this.running = false
+    this.close_fd()
+    if this.child_pid > 0i32 {
+        et_htm.sys.kill_pid(this.child_pid, et_htm.sys.SIG_HUP)
+        et_htm.sys.kill_pid(this.child_pid, et_htm.sys.SIG_TERM)
+        let _: bool = et_htm.sys.waitpid_exited(this.child_pid)
+    }
+}

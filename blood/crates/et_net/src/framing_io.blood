@@ -1,0 +1,338 @@
+/// Deadline-aware I/O for native 8-byte little-endian `i64` length-prefixed
+/// EternalTerminal handshake and recovery protobuf frames.
+namespace et_net.framing_io
+
+/// Idle-gap timeout matching upstream `readAll(..., true)`: progress resets this timer.
+pub const SOCKET_IDLE_TIMEOUT_NS: u64 = 30_000_000_000u64
+/// Absolute read timeout: never reset when bytes arrive (ET #784 / ANT-2026-5PETM5BV).
+pub const SOCKET_ABSOLUTE_TIMEOUT_NS: u64 = 60_000_000_000u64
+/// Grow framed bodies in 64 KiB chunks instead of reserving declared length upfront (#890).
+pub const PROTO_READ_CHUNK: u64 = 64u64 * 1024u64
+/// Threshold up to which header + body are coalesced into one contiguous buffer.
+priv const COALESCE_MAX_BODY: u64 = 64u64 * 1024u64
+
+@derive(std.Eq, std.Show, Copy)
+pub enum FramingError {
+    Eof,
+    TimedOut,
+    WriteZero,
+    LengthOutOfBounds,
+    Frame { err: et_core.framing.FrameError },
+    Wire { err: et_core.wire.WireError },
+    Os { err: std.os.Errno },
+}
+
+pub fn FramingError.is_timeout(e: FramingError) -> bool {
+    e == FramingError.TimedOut
+}
+
+pub fn FramingError.is_eof(e: FramingError) -> bool {
+    e == FramingError.Eof
+}
+
+/// Encode `len` as an 8-byte little-endian signed 64-bit length prefix.
+pub fn encode_len_i64_le(len: i64) -> [u8; 8] {
+    let raw: u64 = len.to_u64()
+    [
+        (raw & 0xffu64).to_u8(),
+        ((raw >> 8u64) & 0xffu64).to_u8(),
+        ((raw >> 16u64) & 0xffu64).to_u8(),
+        ((raw >> 24u64) & 0xffu64).to_u8(),
+        ((raw >> 32u64) & 0xffu64).to_u8(),
+        ((raw >> 40u64) & 0xffu64).to_u8(),
+        ((raw >> 48u64) & 0xffu64).to_u8(),
+        ((raw >> 56u64) & 0xffu64).to_u8(),
+    ]
+}
+
+/// Decode an 8-byte little-endian signed 64-bit length prefix and validate `0 <= len <= max_len`.
+pub fn decode_len_i64_le(buf: [u8], max_len: i64) -> u64 fails { FramingError } {
+    if buf.len < 8u64 {
+        fail FramingError.Frame { err: et_core.framing.FrameError.Short }
+    }
+    let raw: u64 = buf[0].to_u64()
+        | (buf[1].to_u64() << 8u64)
+        | (buf[2].to_u64() << 16u64)
+        | (buf[3].to_u64() << 24u64)
+        | (buf[4].to_u64() << 32u64)
+        | (buf[5].to_u64() << 40u64)
+        | (buf[6].to_u64() << 48u64)
+        | (buf[7].to_u64() << 56u64)
+    let len: i64 = raw.to_i64()
+    if len < 0i64 || len > max_len {
+        fail FramingError.LengthOutOfBounds
+    }
+    len.to_u64()
+}
+
+/// Frame `payload` with an 8-byte LE `i64` length prefix into a single buffer,
+/// verifying `payload.len <= max_len`.
+pub fn encode_frame_limited(payload: [u8], max_len: i64) -> Vec<u8> fails { FramingError } {
+    if max_len < 0i64 || payload.len > max_len.to_u64() {
+        fail FramingError.LengthOutOfBounds
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(8u64 + payload.len)
+    out.push_u64_le(payload.len)
+    out.push_bytes(payload)
+    out
+}
+
+/// Decode one 8-byte LE `i64`-prefixed frame from an in-memory byte slice,
+/// returning `(body, next_offset)`.
+pub fn decode_frame_limited(
+    buf: [u8],
+    max_len: i64,
+) -> (Vec<u8>, u64) fails { FramingError } {
+    let body_len: u64 = decode_len_i64_le(buf, max_len)?
+    if buf.len - 8u64 < body_len {
+        fail FramingError.Eof
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(body_len)
+    out.push_bytes(buf[8u64..8u64 + body_len])
+    (move out, 8u64 + body_len)
+}
+
+/// Read exactly `dst.len` bytes from socket `fd`, enforcing an optional idle-gap timeout
+/// and an optional absolute monotonic deadline (nanoseconds from `std.perf.now_ns()`).
+/// Progress resets the idle timer, never the absolute deadline (ET #784).
+pub fn read_exact_with_deadlines(
+    fd: i32,
+    mut dst: [u8],
+    idle_ns: Option<u64>,
+    absolute_ns: Option<u64>,
+) needs { std.os.Libc } fails { FramingError } {
+    let dst_len: u64 = dst.len
+    let offset: u64 = 0u64
+    let idle_deadline: Option<u64> = match idle_ns {
+        .Some(d) => .Some(et_net.deadline_after(std.perf.now_ns(), d)),
+        .None => .None,
+    }
+    while offset < dst_len {
+        let now: u64 = std.perf.now_ns()
+        if idle_deadline is .Some(idl) {
+            if now >= idl {
+                fail FramingError.TimedOut
+            }
+        }
+        if absolute_ns is .Some(abs) {
+            if now >= abs {
+                fail FramingError.TimedOut
+            }
+        }
+        let next: Option<u64> = match (idle_deadline, absolute_ns) {
+            (.Some(a), .Some(b)) => .Some(std.num.min<u64>(a, b)),
+            (.Some(a), .None) => .Some(a),
+            (.None, .Some(b)) => .Some(b),
+            (.None, .None) => .None,
+        }
+        if next is .Some(dl) {
+            let poll_res: Result<et_net.PollWaitResult, std.os.Errno> =
+                try et_net.poll_fd_until(fd, std.os.POLLIN, dl)
+            match poll_res {
+                .Ok(.Ready { revents: _ }) => {}
+                .Ok(.TimedOut) => fail FramingError.TimedOut,
+                .Err(e) => fail FramingError.Os { err: e },
+            }
+        }
+        let n_res: Result<u64, std.os.Errno> =
+            try et_net.recv_raw(fd, mut dst[offset..dst_len])
+        match n_res {
+            .Ok(0u64) => fail FramingError.Eof,
+            .Ok(n) => {
+                offset += n
+                idle_deadline = match idle_ns {
+                    .Some(d) => .Some(et_net.deadline_after(std.perf.now_ns(), d)),
+                    .None => .None,
+                }
+            }
+            .Err(e) => {
+                if et_net.errno_is_interrupted(e) || et_net.errno_is_wouldblock(e) {
+                    continue
+                }
+                fail FramingError.Os { err: e }
+            }
+        }
+    }
+}
+
+/// Read exactly `dst.len` bytes with the default 30s idle gap and `deadline_ns` absolute cap.
+pub fn read_exact_deadline(
+    fd: i32,
+    mut dst: [u8],
+    deadline_ns: u64,
+) needs { std.os.Libc } fails { FramingError } {
+    read_exact_with_deadlines(fd, mut dst, .Some(SOCKET_IDLE_TIMEOUT_NS), .Some(deadline_ns))?
+}
+
+/// Write all of `bytes` to socket `fd` before `deadline_ns` (monotonic ns).
+pub fn write_all_deadline(
+    fd: i32,
+    bytes: [u8],
+    deadline_ns: u64,
+) needs { std.os.Libc } fails { FramingError } {
+    let offset: u64 = 0u64
+    while offset < bytes.len {
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline_ns {
+            fail FramingError.TimedOut
+        }
+        let poll_res: Result<et_net.PollWaitResult, std.os.Errno> =
+            try et_net.poll_fd_until(fd, std.os.POLLOUT, deadline_ns)
+        match poll_res {
+            .Ok(.Ready { revents: _ }) => {}
+            .Ok(.TimedOut) => fail FramingError.TimedOut,
+            .Err(e) => fail FramingError.Os { err: e },
+        }
+        let n_res: Result<u64, std.os.Errno> =
+            try et_net.send_raw(fd, bytes[offset..bytes.len])
+        match n_res {
+            .Ok(0u64) => fail FramingError.WriteZero,
+            .Ok(n) => offset += n,
+            .Err(e) => {
+                if et_net.errno_is_interrupted(e) || et_net.errno_is_wouldblock(e) {
+                    continue
+                }
+                fail FramingError.Os { err: e }
+            }
+        }
+    }
+}
+
+/// Write one 8-byte LE `i64`-prefixed frame to `fd` before `deadline_ns`, coalescing
+/// header + body into a single syscall (single buffer <= 64 KiB, scatter-gather above).
+pub fn write_frame_limited_deadline(
+    fd: i32,
+    payload: [u8],
+    max_len: i64,
+    deadline_ns: u64,
+) needs { std.os.Libc } fails { FramingError } {
+    if max_len < 0i64 || payload.len > max_len.to_u64() {
+        fail FramingError.LengthOutOfBounds
+    }
+    if payload.len <= COALESCE_MAX_BODY {
+        let frame: Vec<u8> = encode_frame_limited(payload, max_len)?
+        write_all_deadline(fd, frame, deadline_ns)?
+        return
+    }
+    let header: [u8; 8] = encode_len_i64_le(payload.len.to_i64())
+    let total: u64 = 8u64 + payload.len
+    let sent: u64 = 0u64
+    while sent < total {
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline_ns {
+            fail FramingError.TimedOut
+        }
+        let poll_res: Result<et_net.PollWaitResult, std.os.Errno> =
+            try et_net.poll_fd_until(fd, std.os.POLLOUT, deadline_ns)
+        match poll_res {
+            .Ok(.Ready { revents: _ }) => {}
+            .Ok(.TimedOut) => fail FramingError.TimedOut,
+            .Err(e) => fail FramingError.Os { err: e },
+        }
+        let n_res: Result<u64, std.os.Errno> = if sent < 8u64 {
+            try et_net.send_vectored2_raw(fd, header[sent..8u64], payload)
+        } else {
+            try et_net.send_raw(fd, payload[sent - 8u64..payload.len])
+        }
+        match n_res {
+            .Ok(0u64) => fail FramingError.WriteZero,
+            .Ok(n) => sent += n,
+            .Err(e) => {
+                if et_net.errno_is_interrupted(e) || et_net.errno_is_wouldblock(e) {
+                    continue
+                }
+                fail FramingError.Os { err: e }
+            }
+        }
+    }
+}
+
+/// Write a frame with the default `MAX_PROTO_LEN` cap and `SOCKET_ABSOLUTE_TIMEOUT_NS`.
+pub fn write_frame(
+    fd: i32,
+    payload: [u8],
+) needs { std.os.Libc } fails { FramingError } {
+    let deadline: u64 = et_net.deadline_after(std.perf.now_ns(), SOCKET_ABSOLUTE_TIMEOUT_NS)
+    write_frame_limited_deadline(fd, payload, et_core.framing.MAX_PROTO_LEN, deadline)?
+}
+
+/// Read one 8-byte LE `i64`-prefixed frame from `fd` before `deadline_ns`.
+/// Grows the output buffer in 64 KiB chunks so an unauthenticated peer cannot force a
+/// giant upfront allocation by declaring a huge length (#890).
+pub fn read_frame_limited_deadline(
+    fd: i32,
+    max_len: i64,
+    deadline_ns: u64,
+) -> Vec<u8> needs { std.os.Libc } fails { FramingError } {
+    let len_buf: [u8; 8] = [0u8; 8]
+    read_exact_deadline(fd, mut len_buf, deadline_ns)?
+    let frame_len: u64 = decode_len_i64_le(len_buf, max_len)?
+    let body: Vec<u8> = Vec.new<u8>()
+    while body.len() < frame_len {
+        let remaining: u64 = frame_len - body.len()
+        let chunk_len: u64 = std.num.min<u64>(remaining, PROTO_READ_CHUNK)
+        let offset: u64 = body.len()
+        body.resize_u8(offset + chunk_len, 0u8)
+        let chunk_slice: [u8] = body.slice_mut(offset, offset + chunk_len)
+        read_exact_deadline(fd, mut chunk_slice, deadline_ns)?
+    }
+    body
+}
+
+/// Read a frame with the default `MAX_PROTO_LEN` cap and `SOCKET_ABSOLUTE_TIMEOUT_NS`.
+pub fn read_frame(fd: i32) -> Vec<u8> needs { std.os.Libc } fails { FramingError } {
+    let deadline: u64 = et_net.deadline_after(std.perf.now_ns(), SOCKET_ABSOLUTE_TIMEOUT_NS)
+    read_frame_limited_deadline(fd, et_core.framing.MAX_PROTO_LEN, deadline)?
+}
+
+/// Read a `SequenceHeader` protobuf frame under `max_len` and `deadline_ns`.
+pub fn read_sequence_header_deadline(
+    fd: i32,
+    max_len: i64,
+    deadline_ns: u64,
+) -> et_core.proto.SequenceHeader needs { std.os.Libc } fails { FramingError } {
+    let raw: Vec<u8> = read_frame_limited_deadline(fd, max_len, deadline_ns)?
+    let decoded: Result<et_core.proto.SequenceHeader, et_core.wire.WireError> =
+        try et_core.proto.SequenceHeader.decode(raw)
+    match decoded {
+        .Ok(msg) => msg,
+        .Err(e) => fail FramingError.Wire { err: e },
+    }
+}
+
+/// Write a `SequenceHeader` protobuf frame under `max_len` and `deadline_ns`.
+pub fn write_sequence_header_deadline(
+    fd: i32,
+    msg: et_core.proto.SequenceHeader,
+    max_len: i64,
+    deadline_ns: u64,
+) needs { std.os.Libc } fails { FramingError } {
+    let encoded: Vec<u8> = msg.encode()
+    write_frame_limited_deadline(fd, encoded, max_len, deadline_ns)?
+}
+
+/// Write a `CatchupBuffer` protobuf frame under `max_len` and `deadline_ns`.
+pub fn write_catchup_buffer_deadline(
+    fd: i32,
+    msg: et_core.proto.CatchupBuffer,
+    max_len: i64,
+    deadline_ns: u64,
+) needs { std.os.Libc } fails { FramingError } {
+    let encoded: Vec<u8> = msg.encode()
+    write_frame_limited_deadline(fd, encoded, max_len, deadline_ns)?
+}
+
+/// Read a `CatchupBuffer` protobuf frame under `max_len` and `deadline_ns`.
+pub fn read_catchup_buffer_deadline(
+    fd: i32,
+    max_len: i64,
+    deadline_ns: u64,
+) -> et_core.proto.CatchupBuffer needs { std.os.Libc } fails { FramingError } {
+    let raw: Vec<u8> = read_frame_limited_deadline(fd, max_len, deadline_ns)?
+    let decoded: Result<et_core.proto.CatchupBuffer, et_core.wire.WireError> =
+        try et_core.proto.CatchupBuffer.decode(raw)
+    match move decoded {
+        .Ok(msg) => move msg,
+        .Err(e) => fail FramingError.Wire { err: e },
+    }
+}

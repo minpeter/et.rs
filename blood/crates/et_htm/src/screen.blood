@@ -1,0 +1,1137 @@
+/// Pure-Blood VT100/ANSI/xterm pane screen emulator (`et-htm/src/screen.rs` + `screen.c` parity).
+///
+/// Features:
+/// - 2000-line scrollback ring with line-wrap `continuation` flags
+/// - Alternate screen buffer (`CSI ?1049h` / `?1047h` / `?47h`)
+/// - Legacy `ESC k ... BEL` / `ESC k ... ESC \` screen title filter
+/// - OSC `0;` / `2;` pane title tracking
+/// - SGR attributes (bold/underline/italic/reverse + 16/256-color fg/bg)
+/// - Bounded `feed` (64 KiB chunking) and `capture` (131072-byte cap without poisoning)
+namespace et_htm.screen
+
+pub const HISTORY_LIMIT: u64 = 2000u64
+pub const INPUT_MAX: u64 = 65536u64
+pub const OUTPUT_MAX: u64 = 131072u64
+pub const MAX_COLS: u16 = 512u16
+pub const MAX_ROWS: u16 = 256u16
+pub const MAX_TITLE: u64 = 65536u64
+
+@derive(std.Eq, std.Show, Copy)
+pub enum ScreenError {
+    InvalidDimensions,
+    CaptureOverflow,
+}
+
+pub fn ScreenError.message(e: ScreenError) -> str {
+    match e {
+        .InvalidDimensions => "invalid screen dimensions",
+        .CaptureOverflow => "capture output exceeded 131072 bytes",
+    }
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct Capture {
+    pub styled: bool = false,
+    pub alternate: bool = false,
+    pub start: i32 = 0i32,
+    pub end: i32 = 0i32,
+    pub join: bool = false,
+    pub trailing: bool = false,
+}
+
+@derive(std.Eq, Copy)
+priv struct Cell {
+    priv ch: u32,
+    priv width: u8,
+    priv bold: bool,
+    priv underline: bool,
+    priv italic: bool,
+    priv reverse: bool,
+    priv fg: i16,
+    priv bg: i16,
+}
+
+priv fn blank_cell() -> Cell {
+    Cell {
+        ch: 0u32,
+        width: 1u8,
+        bold: false,
+        underline: false,
+        italic: false,
+        reverse: false,
+        fg: -1i16,
+        bg: -1i16,
+    }
+}
+
+priv struct Line {
+    priv cells: Vec<Cell>,
+    priv continuation: bool,
+}
+
+priv fn blank_line(cols: u16, continuation: bool) -> Line {
+    let n: u64 = cols.to_u64()
+    let cells: Vec<Cell> = Vec.with_capacity<Cell>(n)
+    for _: u64 in 0u64..n {
+        cells.push(blank_cell())
+    }
+    Line { cells: move cells, continuation }
+}
+
+priv fn clone_line(line: Line) -> Line {
+    let n: u64 = line.cells.len()
+    let cells: Vec<Cell> = Vec.with_capacity<Cell>(n)
+    for i: u64 in 0u64..n {
+        cells.push(line.cells[i])
+    }
+    Line { cells: move cells, continuation: line.continuation }
+}
+
+priv fn make_grid(cols: u16, rows: u16) -> Vec<Line> {
+    let r: u64 = rows.to_u64()
+    let grid: Vec<Line> = Vec.with_capacity<Line>(r)
+    for _: u64 in 0u64..r {
+        grid.push(blank_line(cols, false))
+    }
+    grid
+}
+
+priv fn clone_grid(src: Vec<Line>) -> Vec<Line> {
+    let out: Vec<Line> = Vec.with_capacity<Line>(src.len())
+    for i: u64 in 0u64..src.len() {
+        out.push(clone_line(src[i]))
+    }
+    out
+}
+
+/// VT parser state: 0=ground, 1=esc, 2=csi, 3=osc, 4=osc_esc, 5=dcs_skip, 6=dcs_esc, 7=charset
+pub struct PaneScreen {
+    priv cols: u16,
+    priv rows: u16,
+    priv grid: Vec<Line>,
+    priv saved_main_grid: Vec<Line>,
+    priv history: Vec<Line>,
+    priv cur_x: u16,
+    priv cur_y: u16,
+    priv pending_wrap: bool,
+    priv saved_x: u16,
+    priv saved_y: u16,
+    priv alt_saved_x: u16,
+    priv alt_saved_y: u16,
+    priv scroll_top: u16,
+    priv scroll_bottom: u16,
+    priv cursor_visible: bool,
+    priv alternate_on: bool,
+    priv mouse_mode: i32,
+    priv pen: Cell,
+    priv filter_state: u8,
+    priv vt_state: u8,
+    priv csi_private: u8,
+    priv csi_params: Vec<u32>,
+    priv csi_cur: u32,
+    priv csi_has_digit: bool,
+    priv osc_buf: Vec<u8>,
+    priv utf8_buf: Vec<u8>,
+    priv utf8_need: u8,
+    priv title_text: str,
+}
+
+priv fn clamp_cols(cols: u16) -> u16 {
+    if cols < 1u16 { 1u16 } else if cols > MAX_COLS { MAX_COLS } else { cols }
+}
+
+priv fn clamp_rows(rows: u16) -> u16 {
+    if rows < 1u16 { 1u16 } else if rows > MAX_ROWS { MAX_ROWS } else { rows }
+}
+
+pub fn PaneScreen.new(cols: u16, rows: u16) -> PaneScreen {
+    let c: u16 = clamp_cols(cols)
+    let r: u16 = clamp_rows(rows)
+    PaneScreen {
+        cols: c,
+        rows: r,
+        grid: make_grid(c, r),
+        saved_main_grid: Vec.new<Line>(),
+        history: Vec.new<Line>(),
+        cur_x: 0u16,
+        cur_y: 0u16,
+        pending_wrap: false,
+        saved_x: 0u16,
+        saved_y: 0u16,
+        alt_saved_x: 0u16,
+        alt_saved_y: 0u16,
+        scroll_top: 0u16,
+        scroll_bottom: r - 1u16,
+        cursor_visible: true,
+        alternate_on: false,
+        mouse_mode: 0i32,
+        pen: blank_cell(),
+        filter_state: 0u8,
+        vt_state: 0u8,
+        csi_private: 0u8,
+        csi_params: Vec.new<u32>(),
+        csi_cur: 0u32,
+        csi_has_digit: false,
+        osc_buf: Vec.new<u8>(),
+        utf8_buf: Vec.new<u8>(),
+        utf8_need: 0u8,
+        title_text: "",
+    }
+}
+
+pub fn PaneScreen.cols(this: PaneScreen) -> u16 { this.cols }
+pub fn PaneScreen.rows(this: PaneScreen) -> u16 { this.rows }
+pub fn PaneScreen.cursor(this: PaneScreen) -> (u16, u16) { (this.cur_x, this.cur_y) }
+pub fn PaneScreen.cursor_visible(this: PaneScreen) -> bool { this.cursor_visible }
+pub fn PaneScreen.alternate(this: PaneScreen) -> bool { this.alternate_on }
+pub fn PaneScreen.history_len(this: PaneScreen) -> u64 { this.history.len() }
+pub fn PaneScreen.mouse(this: PaneScreen) -> i32 { this.mouse_mode }
+pub fn PaneScreen.title(this: PaneScreen) -> str { this.title_text.clone() }
+
+pub fn PaneScreen.resize(mut this: PaneScreen, cols: u16, rows: u16) {
+    let new_c: u16 = clamp_cols(cols)
+    let new_r: u16 = clamp_rows(rows)
+    if new_c == this.cols && new_r == this.rows {
+        return ()
+    }
+    let next_grid: Vec<Line> = Vec.with_capacity<Line>(new_r.to_u64())
+    for y: u64 in 0u64..new_r.to_u64() {
+        if y < this.grid.len() {
+            let old_line: Line = clone_line(this.grid[y])
+            let new_cells: Vec<Cell> = Vec.with_capacity<Cell>(new_c.to_u64())
+            for x: u64 in 0u64..new_c.to_u64() {
+                if x < old_line.cells.len() {
+                    new_cells.push(old_line.cells[x])
+                } else {
+                    new_cells.push(blank_cell())
+                }
+            }
+            next_grid.push(Line { cells: move new_cells, continuation: old_line.continuation })
+        } else {
+            next_grid.push(blank_line(new_c, false))
+        }
+    }
+    this.cols = new_c
+    this.rows = new_r
+    this.grid = move next_grid
+    this.scroll_top = 0u16
+    this.scroll_bottom = new_r - 1u16
+    if this.cur_x >= new_c { this.cur_x = new_c - 1u16 }
+    if this.cur_y >= new_r { this.cur_y = new_r - 1u16 }
+    this.pending_wrap = false
+}
+
+pub fn PaneScreen.feed(mut this: PaneScreen, bytes: [u8]) {
+    let off: u64 = 0u64
+    let total: u64 = bytes.len
+    while off < total {
+        let end: u64 = if off + INPUT_MAX < total { off + INPUT_MAX } else { total }
+        for i: u64 in off..end {
+            let c: u8 = bytes[i]
+            // Legacy screen `ESC k ... BEL` / `ESC k ... ESC \` title filter.
+            if this.filter_state == 0u8 {
+                if c == 27u8 {
+                    this.filter_state = 1u8
+                } else {
+                    feed_vt_byte(mut this, c)
+                }
+            } else if this.filter_state == 1u8 {
+                if c == 107u8 {
+                    this.filter_state = 2u8
+                } else {
+                    feed_vt_byte(mut this, 27u8)
+                    if c != 27u8 {
+                        feed_vt_byte(mut this, c)
+                        this.filter_state = 0u8
+                    }
+                }
+            } else if this.filter_state == 2u8 {
+                if c == 27u8 {
+                    this.filter_state = 3u8
+                } else if c == 7u8 {
+                    this.filter_state = 0u8
+                }
+            } else {
+                if c == 92u8 {
+                    this.filter_state = 0u8
+                } else if c != 27u8 {
+                    this.filter_state = 2u8
+                }
+            }
+        }
+        off = end
+    }
+}
+
+priv fn push_history(mut this: PaneScreen, line: Line) {
+    if this.history.len() >= HISTORY_LIMIT {
+        // Drop oldest line.
+        let next: Vec<Line> = Vec.with_capacity<Line>(HISTORY_LIMIT)
+        for i: u64 in 1u64..this.history.len() {
+            next.push(clone_line(this.history[i]))
+        }
+        next.push(clone_line(line))
+        this.history = move next
+    } else {
+        this.history.push(clone_line(line))
+    }
+}
+
+priv fn scroll_up_region(mut this: PaneScreen, count: u16, record_history: bool) {
+    let top: u64 = this.scroll_top.to_u64()
+    let bot: u64 = this.scroll_bottom.to_u64()
+    if top > bot || bot >= this.grid.len() {
+        return ()
+    }
+    let steps: u64 = count.to_u64()
+    let height: u64 = bot - top + 1u64
+    let actual: u64 = if steps < height { steps } else { height }
+    for _: u64 in 0u64..actual {
+        if record_history && !this.alternate_on && top == 0u64 {
+            push_history(mut this, clone_line(this.grid[top]))
+        }
+        let y: u64 = top
+        while y < bot {
+            this.grid[y] = clone_line(this.grid[y + 1u64])
+            y += 1u64
+        }
+        this.grid[bot] = blank_line(this.cols, false)
+    }
+}
+
+priv fn scroll_down_region(mut this: PaneScreen, count: u16) {
+    let top: u64 = this.scroll_top.to_u64()
+    let bot: u64 = this.scroll_bottom.to_u64()
+    if top > bot || bot >= this.grid.len() {
+        return ()
+    }
+    let steps: u64 = count.to_u64()
+    let height: u64 = bot - top + 1u64
+    let actual: u64 = if steps < height { steps } else { height }
+    for _: u64 in 0u64..actual {
+        let y: u64 = bot
+        while y > top {
+            this.grid[y] = clone_line(this.grid[y - 1u64])
+            y -= 1u64
+        }
+        this.grid[top] = blank_line(this.cols, false)
+    }
+}
+
+priv fn line_feed(mut this: PaneScreen) {
+    this.pending_wrap = false
+    if this.cur_y == this.scroll_bottom {
+        scroll_up_region(mut this, 1u16, true)
+    } else if this.cur_y + 1u16 < this.rows {
+        this.cur_y += 1u16
+    }
+}
+
+priv fn is_wide_cp(cp: u32) -> bool {
+    (cp >= 0x1100u32 && cp <= 0x115fu32)
+        || (cp >= 0x2e80u32 && cp <= 0xa4cfu32 && cp != 0x303fu32)
+        || (cp >= 0xac00u32 && cp <= 0xd7a3u32)
+        || (cp >= 0xf900u32 && cp <= 0xfaffu32)
+        || (cp >= 0xfe10u32 && cp <= 0xfe19u32)
+        || (cp >= 0xfe30u32 && cp <= 0xfe6fu32)
+        || (cp >= 0xff00u32 && cp <= 0xff60u32)
+        || (cp >= 0xffe0u32 && cp <= 0xffe6u32)
+        || (cp >= 0x1f300u32 && cp <= 0x1f9ffu32)
+        || (cp >= 0x20000u32 && cp <= 0x3fffdu32)
+}
+
+priv fn put_codepoint(mut this: PaneScreen, cp: u32) {
+    if cp == 0u32 {
+        return ()
+    }
+    let w: u8 = if is_wide_cp(cp) && this.cols >= 2u16 { 2u8 } else { 1u8 }
+    if this.pending_wrap || (w == 2u8 && this.cur_x + 1u16 >= this.cols) {
+        this.cur_x = 0u16
+        if this.cur_y == this.scroll_bottom {
+            scroll_up_region(mut this, 1u16, true)
+        } else if this.cur_y + 1u16 < this.rows {
+            this.cur_y += 1u16
+        }
+        this.grid[this.cur_y.to_u64()].continuation = true
+        this.pending_wrap = false
+    }
+
+    let y: u64 = this.cur_y.to_u64()
+    let x: u64 = this.cur_x.to_u64()
+    let cell: Cell = Cell {
+        ch: cp,
+        width: w,
+        bold: this.pen.bold,
+        underline: this.pen.underline,
+        italic: this.pen.italic,
+        reverse: this.pen.reverse,
+        fg: this.pen.fg,
+        bg: this.pen.bg,
+    }
+    if y < this.grid.len() && x < this.grid[y].cells.len() {
+        this.grid[y].cells[x] = cell
+        if w == 2u8 && x + 1u64 < this.grid[y].cells.len() {
+            this.grid[y].cells[x + 1u64] = Cell {
+                ch: 0u32,
+                width: 0u8,
+                bold: this.pen.bold,
+                underline: this.pen.underline,
+                italic: this.pen.italic,
+                reverse: this.pen.reverse,
+                fg: this.pen.fg,
+                bg: this.pen.bg,
+            }
+        }
+    }
+
+    let step: u16 = w.to_u16()
+    if this.cur_x + step >= this.cols {
+        this.cur_x = this.cols - 1u16
+        this.pending_wrap = true
+    } else {
+        this.cur_x += step
+    }
+}
+
+priv fn feed_vt_byte(mut this: PaneScreen, b: u8) {
+    // Handle multi-byte UTF-8 continuation in ground state.
+    if this.vt_state == 0u8 && this.utf8_need > 0u8 {
+        if (b & 0xc0u8) == 0x80u8 {
+            this.utf8_buf.push(b)
+            this.utf8_need -= 1u8
+            if this.utf8_need == 0u8 {
+                let cp: u32 = decode_utf8_bytes(this.utf8_buf)
+                this.utf8_buf.clear()
+                put_codepoint(mut this, cp)
+            }
+            return ()
+        } else {
+            this.utf8_buf.clear()
+            this.utf8_need = 0u8
+        }
+    }
+
+    if this.vt_state == 0u8 {
+        if b == 27u8 {
+            this.vt_state = 1u8
+            return ()
+        }
+        if b == 7u8 {
+            return ()
+        }
+        if b == 8u8 {
+            this.pending_wrap = false
+            if this.cur_x > 0u16 { this.cur_x -= 1u16 }
+            return ()
+        }
+        if b == 9u8 {
+            this.pending_wrap = false
+            let next_tab: u16 = ((this.cur_x / 8u16) + 1u16) * 8u16
+            this.cur_x = if next_tab < this.cols { next_tab } else { this.cols - 1u16 }
+            return ()
+        }
+        if b == 10u8 || b == 11u8 || b == 12u8 {
+            line_feed(mut this)
+            return ()
+        }
+        if b == 13u8 {
+            this.cur_x = 0u16
+            this.pending_wrap = false
+            return ()
+        }
+        if b < 32u8 || b == 127u8 {
+            return ()
+        }
+        if b < 128u8 {
+            put_codepoint(mut this, b.to_u32())
+            return ()
+        }
+        if (b & 0xe0u8) == 0xc0u8 {
+            this.utf8_buf.clear()
+            this.utf8_buf.push(b)
+            this.utf8_need = 1u8
+        } else if (b & 0xf0u8) == 0xe0u8 {
+            this.utf8_buf.clear()
+            this.utf8_buf.push(b)
+            this.utf8_need = 2u8
+        } else if (b & 0xf8u8) == 0xf0u8 {
+            this.utf8_buf.clear()
+            this.utf8_buf.push(b)
+            this.utf8_need = 3u8
+        }
+        return ()
+    }
+
+    if this.vt_state == 1u8 {
+        // ESC state
+        if b == 91u8 {
+            // '[' -> CSI
+            this.vt_state = 2u8
+            this.csi_private = 0u8
+            this.csi_params.clear()
+            this.csi_cur = 0u32
+            this.csi_has_digit = false
+        } else if b == 93u8 {
+            // ']' -> OSC
+            this.vt_state = 3u8
+            this.osc_buf.clear()
+        } else if b == 80u8 || b == 94u8 || b == 95u8 {
+            // DCS / PM / APC
+            this.vt_state = 5u8
+        } else if b == 40u8 || b == 41u8 || b == 42u8 || b == 43u8 {
+            this.vt_state = 7u8
+        } else {
+            this.vt_state = 0u8
+            if b == 55u8 {
+                this.saved_x = this.cur_x
+                this.saved_y = this.cur_y
+            } else if b == 56u8 {
+                this.cur_x = if this.saved_x < this.cols { this.saved_x } else { this.cols - 1u16 }
+                this.cur_y = if this.saved_y < this.rows { this.saved_y } else { this.rows - 1u16 }
+                this.pending_wrap = false
+            } else if b == 68u8 {
+                line_feed(mut this)
+            } else if b == 69u8 {
+                this.cur_x = 0u16
+                line_feed(mut this)
+            } else if b == 77u8 {
+                this.pending_wrap = false
+                if this.cur_y == this.scroll_top {
+                    scroll_down_region(mut this, 1u16)
+                } else if this.cur_y > 0u16 {
+                    this.cur_y -= 1u16
+                }
+            } else if b == 99u8 {
+                // RIS full reset
+                this.grid = make_grid(this.cols, this.rows)
+                this.cur_x = 0u16
+                this.cur_y = 0u16
+                this.pending_wrap = false
+                this.scroll_top = 0u16
+                this.scroll_bottom = this.rows - 1u16
+                this.pen = blank_cell()
+                this.cursor_visible = true
+                this.alternate_on = false
+                this.mouse_mode = 0i32
+            }
+        }
+        return ()
+    }
+
+    if this.vt_state == 2u8 {
+        // CSI state
+        if b >= 48u8 && b <= 57u8 {
+            this.csi_has_digit = true
+            let d: u32 = (b - 48u8).to_u32()
+            if this.csi_cur < 100000u32 {
+                this.csi_cur = this.csi_cur * 10u32 + d
+            }
+            return ()
+        }
+        if b == 59u8 || b == 58u8 {
+            if this.csi_params.len() < 32u64 {
+                this.csi_params.push(this.csi_cur)
+            }
+            this.csi_cur = 0u32
+            this.csi_has_digit = false
+            return ()
+        }
+        if b == 63u8 || b == 62u8 || b == 61u8 {
+            if this.csi_params.len() == 0u64 && !this.csi_has_digit {
+                this.csi_private = b
+            }
+            return ()
+        }
+        if b >= 32u8 && b <= 47u8 {
+            // Intermediate bytes, keep waiting for final byte.
+            return ()
+        }
+        if b >= 64u8 && b <= 126u8 {
+            if this.csi_has_digit || this.csi_params.len() > 0u64 {
+                if this.csi_params.len() < 32u64 {
+                    this.csi_params.push(this.csi_cur)
+                }
+            }
+            this.vt_state = 0u8
+            exec_csi(mut this, b)
+            return ()
+        }
+        this.vt_state = 0u8
+        return ()
+    }
+
+    if this.vt_state == 3u8 {
+        // OSC body
+        if b == 7u8 {
+            finish_osc(mut this)
+            this.vt_state = 0u8
+        } else if b == 27u8 {
+            this.vt_state = 4u8
+        } else if this.osc_buf.len() < MAX_TITLE + 8u64 {
+            this.osc_buf.push(b)
+        }
+        return ()
+    }
+
+    if this.vt_state == 4u8 {
+        if b == 92u8 {
+            finish_osc(mut this)
+            this.vt_state = 0u8
+        } else {
+            this.vt_state = 3u8
+        }
+        return ()
+    }
+
+    if this.vt_state == 5u8 {
+        if b == 7u8 {
+            this.vt_state = 0u8
+        } else if b == 27u8 {
+            this.vt_state = 6u8
+        }
+        return ()
+    }
+
+    if this.vt_state == 6u8 {
+        if b == 92u8 {
+            this.vt_state = 0u8
+        } else if b != 27u8 {
+            this.vt_state = 5u8
+        }
+        return ()
+    }
+
+    // State 7: consume one charset designator byte.
+    this.vt_state = 0u8
+}
+
+priv fn decode_utf8_bytes(buf: Vec<u8>) -> u32 {
+    let n: u64 = buf.len()
+    if n == 2u64 {
+        return (((buf[0u64] & 0x1fu8).to_u32()) << 6u32) | ((buf[1u64] & 0x3fu8).to_u32())
+    }
+    if n == 3u64 {
+        return (((buf[0u64] & 0x0fu8).to_u32()) << 12u32)
+            | (((buf[1u64] & 0x3fu8).to_u32()) << 6u32)
+            | ((buf[2u64] & 0x3fu8).to_u32())
+    }
+    if n == 4u64 {
+        return (((buf[0u64] & 0x07u8).to_u32()) << 18u32)
+            | (((buf[1u64] & 0x3fu8).to_u32()) << 12u32)
+            | (((buf[2u64] & 0x3fu8).to_u32()) << 6u32)
+            | ((buf[3u64] & 0x3fu8).to_u32())
+    }
+    0xfffdu32
+}
+
+priv fn finish_osc(mut this: PaneScreen) {
+    let n: u64 = this.osc_buf.len()
+    if n >= 2u64 && (this.osc_buf[0u64] == 48u8 || this.osc_buf[0u64] == 50u8) && this.osc_buf[1u64] == 59u8 {
+        let title_bytes: Vec<u8> = Vec.with_capacity<u8>(n - 2u64)
+        for i: u64 in 2u64..n {
+            if title_bytes.len() < MAX_TITLE {
+                title_bytes.push(this.osc_buf[i])
+            }
+        }
+        let decoded: Option<str> = try {
+            .Some(std.bytes.to_str(title_bytes)?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        if decoded is .Some(t) {
+            this.title_text = t
+        }
+    }
+    this.osc_buf.clear()
+}
+
+priv fn csi_param(params: Vec<u32>, idx: u64, def: u32) -> u32 {
+    if idx < params.len() {
+        let v: u32 = params[idx]
+        if v == 0u32 { def } else { v }
+    } else {
+        def
+    }
+}
+
+priv fn csi_raw(params: Vec<u32>, idx: u64) -> u32 {
+    if idx < params.len() { params[idx] } else { 0u32 }
+}
+
+priv fn enter_alt_screen(mut this: PaneScreen, save_cursor: bool) {
+    if save_cursor {
+        this.alt_saved_x = this.cur_x
+        this.alt_saved_y = this.cur_y
+    }
+    if !this.alternate_on {
+        this.saved_main_grid = clone_grid(this.grid)
+        this.grid = make_grid(this.cols, this.rows)
+        this.alternate_on = true
+        this.cur_x = 0u16
+        this.cur_y = 0u16
+        this.pending_wrap = false
+        this.scroll_top = 0u16
+        this.scroll_bottom = this.rows - 1u16
+    }
+}
+
+priv fn leave_alt_screen(mut this: PaneScreen, restore_cursor: bool) {
+    if this.alternate_on {
+        if this.saved_main_grid.len() == this.rows.to_u64() {
+            this.grid = clone_grid(this.saved_main_grid)
+        } else {
+            this.grid = make_grid(this.cols, this.rows)
+        }
+        this.saved_main_grid.clear()
+        this.alternate_on = false
+        this.scroll_top = 0u16
+        this.scroll_bottom = this.rows - 1u16
+    }
+    if restore_cursor {
+        this.cur_x = if this.alt_saved_x < this.cols { this.alt_saved_x } else { this.cols - 1u16 }
+        this.cur_y = if this.alt_saved_y < this.rows { this.alt_saved_y } else { this.rows - 1u16 }
+        this.pending_wrap = false
+    }
+}
+
+priv fn apply_sgr(mut this: PaneScreen) {
+    let n: u64 = this.csi_params.len()
+    if n == 0u64 {
+        this.pen = blank_cell()
+        return ()
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let p: u32 = this.csi_params[i]
+        if p == 0u32 {
+            this.pen = blank_cell()
+        } else if p == 1u32 {
+            this.pen.bold = true
+        } else if p == 3u32 {
+            this.pen.italic = true
+        } else if p == 4u32 {
+            this.pen.underline = true
+        } else if p == 7u32 {
+            this.pen.reverse = true
+        } else if p == 22u32 {
+            this.pen.bold = false
+        } else if p == 23u32 {
+            this.pen.italic = false
+        } else if p == 24u32 {
+            this.pen.underline = false
+        } else if p == 27u32 {
+            this.pen.reverse = false
+        } else if p >= 30u32 && p <= 37u32 {
+            this.pen.fg = (p - 30u32).to_i16()
+        } else if p == 39u32 {
+            this.pen.fg = -1i16
+        } else if p >= 40u32 && p <= 47u32 {
+            this.pen.bg = (p - 40u32).to_i16()
+        } else if p == 49u32 {
+            this.pen.bg = -1i16
+        } else if p >= 90u32 && p <= 97u32 {
+            this.pen.fg = (p - 90u32 + 8u32).to_i16()
+        } else if p >= 100u32 && p <= 107u32 {
+            this.pen.bg = (p - 100u32 + 8u32).to_i16()
+        } else if p == 38u32 && i + 1u64 < n {
+            let mode: u32 = this.csi_params[i + 1u64]
+            if mode == 5u32 && i + 2u64 < n {
+                let idx: u32 = this.csi_params[i + 2u64]
+                if idx <= 255u32 { this.pen.fg = idx.to_i16() }
+                i += 2u64
+            } else if mode == 2u32 && i + 4u64 < n {
+                i += 4u64
+            }
+        } else if p == 48u32 && i + 1u64 < n {
+            let mode: u32 = this.csi_params[i + 1u64]
+            if mode == 5u32 && i + 2u64 < n {
+                let idx: u32 = this.csi_params[i + 2u64]
+                if idx <= 255u32 { this.pen.bg = idx.to_i16() }
+                i += 2u64
+            } else if mode == 2u32 && i + 4u64 < n {
+                i += 4u64
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn exec_csi(mut this: PaneScreen, final_byte: u8) {
+    if this.csi_private == 63u8 {
+        // DEC private mode `?h` / `?l`
+        let enable: bool = final_byte == 104u8
+        if final_byte == 104u8 || final_byte == 108u8 {
+            for i: u64 in 0u64..this.csi_params.len() {
+                let m: u32 = this.csi_params[i]
+                if m == 25u32 {
+                    this.cursor_visible = enable
+                } else if m == 1049u32 {
+                    if enable { enter_alt_screen(mut this, true) } else { leave_alt_screen(mut this, true) }
+                } else if m == 1047u32 || m == 47u32 {
+                    if enable { enter_alt_screen(mut this, false) } else { leave_alt_screen(mut this, false) }
+                } else if m == 1000u32 {
+                    this.mouse_mode = if enable { 1i32 } else { 0i32 }
+                } else if m == 1002u32 {
+                    this.mouse_mode = if enable { 2i32 } else { 0i32 }
+                } else if m == 1003u32 {
+                    this.mouse_mode = if enable { 3i32 } else { 0i32 }
+                }
+            }
+        }
+        return ()
+    }
+    if this.csi_private != 0u8 {
+        return ()
+    }
+
+    if final_byte == 109u8 {
+        apply_sgr(mut this)
+        return ()
+    }
+    if final_byte == 65u8 {
+        // CUU up
+        let n: u16 = csi_param(this.csi_params, 0u64, 1u32).to_u16()
+        this.pending_wrap = false
+        this.cur_y = if this.cur_y > n { this.cur_y - n } else { 0u16 }
+    } else if final_byte == 66u8 {
+        // CUD down
+        let n: u16 = csi_param(this.csi_params, 0u64, 1u32).to_u16()
+        this.pending_wrap = false
+        let ny: u32 = this.cur_y.to_u32() + n.to_u32()
+        this.cur_y = if ny >= this.rows.to_u32() { this.rows - 1u16 } else { ny.to_u16() }
+    } else if final_byte == 67u8 {
+        // CUF forward
+        let n: u16 = csi_param(this.csi_params, 0u64, 1u32).to_u16()
+        this.pending_wrap = false
+        let nx: u32 = this.cur_x.to_u32() + n.to_u32()
+        this.cur_x = if nx >= this.cols.to_u32() { this.cols - 1u16 } else { nx.to_u16() }
+    } else if final_byte == 68u8 {
+        // CUB back
+        let n: u16 = csi_param(this.csi_params, 0u64, 1u32).to_u16()
+        this.pending_wrap = false
+        this.cur_x = if this.cur_x > n { this.cur_x - n } else { 0u16 }
+    } else if final_byte == 71u8 {
+        // CHA col (1-based)
+        let col: u32 = csi_param(this.csi_params, 0u64, 1u32) - 1u32
+        this.pending_wrap = false
+        this.cur_x = if col >= this.cols.to_u32() { this.cols - 1u16 } else { col.to_u16() }
+    } else if final_byte == 100u8 {
+        // VPA row (1-based)
+        let row: u32 = csi_param(this.csi_params, 0u64, 1u32) - 1u32
+        this.pending_wrap = false
+        this.cur_y = if row >= this.rows.to_u32() { this.rows - 1u16 } else { row.to_u16() }
+    } else if final_byte == 72u8 || final_byte == 102u8 {
+        // CUP / HVP
+        let row: u32 = csi_param(this.csi_params, 0u64, 1u32) - 1u32
+        let col: u32 = csi_param(this.csi_params, 1u64, 1u32) - 1u32
+        this.pending_wrap = false
+        this.cur_y = if row >= this.rows.to_u32() { this.rows - 1u16 } else { row.to_u16() }
+        this.cur_x = if col >= this.cols.to_u32() { this.cols - 1u16 } else { col.to_u16() }
+    } else if final_byte == 74u8 {
+        // ED erase display
+        let mode: u32 = csi_raw(this.csi_params, 0u64)
+        let y: u64 = this.cur_y.to_u64()
+        let x: u64 = this.cur_x.to_u64()
+        if mode == 0u32 {
+            for col: u64 in x..this.cols.to_u64() {
+                this.grid[y].cells[col] = blank_cell()
+            }
+            for row: u64 in (y + 1u64)..this.rows.to_u64() {
+                this.grid[row] = blank_line(this.cols, false)
+            }
+        } else if mode == 1u32 {
+            for row: u64 in 0u64..y {
+                this.grid[row] = blank_line(this.cols, false)
+            }
+            for col: u64 in 0u64..(x + 1u64) {
+                if col < this.cols.to_u64() {
+                    this.grid[y].cells[col] = blank_cell()
+                }
+            }
+        } else if mode == 2u32 || mode == 3u32 {
+            if mode == 3u32 {
+                this.history.clear()
+            }
+            this.grid = make_grid(this.cols, this.rows)
+        }
+    } else if final_byte == 75u8 {
+        // EL erase line
+        let mode: u32 = csi_raw(this.csi_params, 0u64)
+        let y: u64 = this.cur_y.to_u64()
+        let x: u64 = this.cur_x.to_u64()
+        if mode == 0u32 {
+            for col: u64 in x..this.cols.to_u64() {
+                this.grid[y].cells[col] = blank_cell()
+            }
+        } else if mode == 1u32 {
+            for col: u64 in 0u64..(x + 1u64) {
+                if col < this.cols.to_u64() {
+                    this.grid[y].cells[col] = blank_cell()
+                }
+            }
+        } else if mode == 2u32 {
+            this.grid[y] = blank_line(this.cols, false)
+        }
+    } else if final_byte == 88u8 {
+        // ECH erase chars
+        let n: u64 = csi_param(this.csi_params, 0u64, 1u32).to_u64()
+        let y: u64 = this.cur_y.to_u64()
+        let x: u64 = this.cur_x.to_u64()
+        let end: u64 = if x + n < this.cols.to_u64() { x + n } else { this.cols.to_u64() }
+        for col: u64 in x..end {
+            this.grid[y].cells[col] = blank_cell()
+        }
+    } else if final_byte == 80u8 {
+        // DCH delete chars
+        let n: u64 = csi_param(this.csi_params, 0u64, 1u32).to_u64()
+        let y: u64 = this.cur_y.to_u64()
+        let x: u64 = this.cur_x.to_u64()
+        let w: u64 = this.cols.to_u64()
+        for col: u64 in x..w {
+            if col + n < w {
+                this.grid[y].cells[col] = this.grid[y].cells[col + n]
+            } else {
+                this.grid[y].cells[col] = blank_cell()
+            }
+        }
+    } else if final_byte == 64u8 {
+        // ICH insert chars
+        let n: u64 = csi_param(this.csi_params, 0u64, 1u32).to_u64()
+        let y: u64 = this.cur_y.to_u64()
+        let x: u64 = this.cur_x.to_u64()
+        let col: u64 = this.cols.to_u64()
+        while col > x {
+            col -= 1u64
+            if col >= x + n {
+                this.grid[y].cells[col] = this.grid[y].cells[col - n]
+            } else {
+                this.grid[y].cells[col] = blank_cell()
+            }
+        }
+    } else if final_byte == 76u8 {
+        // IL insert lines
+        let n: u16 = csi_param(this.csi_params, 0u64, 1u32).to_u16()
+        let old_top: u16 = this.scroll_top
+        if this.cur_y >= this.scroll_top && this.cur_y <= this.scroll_bottom {
+            this.scroll_top = this.cur_y
+            scroll_down_region(mut this, n)
+            this.scroll_top = old_top
+        }
+    } else if final_byte == 77u8 {
+        // DL delete lines
+        let n: u16 = csi_param(this.csi_params, 0u64, 1u32).to_u16()
+        let old_top: u16 = this.scroll_top
+        if this.cur_y >= this.scroll_top && this.cur_y <= this.scroll_bottom {
+            this.scroll_top = this.cur_y
+            scroll_up_region(mut this, n, false)
+            this.scroll_top = old_top
+        }
+    } else if final_byte == 83u8 {
+        // SU scroll up
+        let n: u16 = csi_param(this.csi_params, 0u64, 1u32).to_u16()
+        scroll_up_region(mut this, n, true)
+    } else if final_byte == 84u8 {
+        // SD scroll down
+        let n: u16 = csi_param(this.csi_params, 0u64, 1u32).to_u16()
+        scroll_down_region(mut this, n)
+    } else if final_byte == 114u8 {
+        // DECSTBM set scroll region
+        let top: u32 = csi_param(this.csi_params, 0u64, 1u32) - 1u32
+        let bot: u32 = csi_param(this.csi_params, 1u64, this.rows.to_u32()) - 1u32
+        if top < bot && bot < this.rows.to_u32() {
+            this.scroll_top = top.to_u16()
+            this.scroll_bottom = bot.to_u16()
+        } else {
+            this.scroll_top = 0u16
+            this.scroll_bottom = this.rows - 1u16
+        }
+        this.cur_x = 0u16
+        this.cur_y = 0u16
+        this.pending_wrap = false
+    } else if final_byte == 115u8 {
+        this.saved_x = this.cur_x
+        this.saved_y = this.cur_y
+    } else if final_byte == 117u8 {
+        this.cur_x = if this.saved_x < this.cols { this.saved_x } else { this.cols - 1u16 }
+        this.cur_y = if this.saved_y < this.rows { this.saved_y } else { this.rows - 1u16 }
+        this.pending_wrap = false
+    }
+}
+
+priv fn push_bounded(mut out: Vec<u8>, bytes: [u8]) -> bool {
+    if bytes.len > OUTPUT_MAX - out.len() {
+        return false
+    }
+    out.push_bytes(bytes)
+    true
+}
+
+priv fn push_bounded_byte(mut out: Vec<u8>, b: u8) -> bool {
+    if out.len() >= OUTPUT_MAX {
+        return false
+    }
+    out.push(b)
+    true
+}
+
+priv fn push_utf8_cp(mut out: Vec<u8>, cp: u32) -> bool {
+    if cp == 0u32 {
+        return true
+    }
+    if cp < 0x80u32 {
+        return push_bounded_byte(mut out, cp.to_u8())
+    }
+    if cp < 0x800u32 {
+        return push_bounded_byte(mut out, (0xc0u32 | (cp >> 6u32)).to_u8())
+            && push_bounded_byte(mut out, (0x80u32 | (cp & 63u32)).to_u8())
+    }
+    if cp < 0x10000u32 {
+        return push_bounded_byte(mut out, (0xe0u32 | (cp >> 12u32)).to_u8())
+            && push_bounded_byte(mut out, (0x80u32 | ((cp >> 6u32) & 63u32)).to_u8())
+            && push_bounded_byte(mut out, (0x80u32 | (cp & 63u32)).to_u8())
+    }
+    push_bounded_byte(mut out, (0xf0u32 | (cp >> 18u32)).to_u8())
+        && push_bounded_byte(mut out, (0x80u32 | ((cp >> 12u32) & 63u32)).to_u8())
+        && push_bounded_byte(mut out, (0x80u32 | ((cp >> 6u32) & 63u32)).to_u8())
+        && push_bounded_byte(mut out, (0x80u32 | (cp & 63u32)).to_u8())
+}
+
+priv fn format_sgr(cell: Cell) -> str {
+    let s: str = "\x1b[0"
+    if cell.bold { s.push(";1") }
+    if cell.underline { s.push(";4") }
+    if cell.italic { s.push(";3") }
+    if cell.reverse { s.push(";7") }
+    if cell.fg >= 0i16 {
+        let n: i16 = cell.fg
+        if n < 8i16 {
+            let code: i16 = 30i16 + n
+            s.push(";$code")
+        } else if n < 16i16 {
+            let code: i16 = 90i16 + (n - 8i16)
+            s.push(";$code")
+        } else {
+            s.push(";38;5;$n")
+        }
+    }
+    if cell.bg >= 0i16 {
+        let n: i16 = cell.bg
+        if n < 8i16 {
+            let code: i16 = 40i16 + n
+            s.push(";$code")
+        } else if n < 16i16 {
+            let code: i16 = 100i16 + (n - 8i16)
+            s.push(";$code")
+        } else {
+            s.push(";48;5;$n")
+        }
+    }
+    s.push("m")
+    s
+}
+
+priv fn render_row(line: Line, styled: bool, trailing: bool, mut out: Vec<u8>) -> bool {
+    let begin: u64 = out.len()
+    let nonspace: bool = false
+    let last_attr: str = ""
+    let width: u64 = line.cells.len()
+    let col: u64 = 0u64
+    while col < width {
+        let cell: Cell = line.cells[col]
+        if styled {
+            let attr: str = format_sgr(cell)
+            if attr != last_attr {
+                if !push_bounded(mut out, std.bytes.of_str(attr)) {
+                    return false
+                }
+                last_attr = attr
+            }
+        }
+        if cell.ch != 0u32 {
+            if !push_utf8_cp(mut out, cell.ch) {
+                return false
+            }
+            nonspace = true
+        } else {
+            if !push_bounded_byte(mut out, 32u8) {
+                return false
+            }
+        }
+        if cell.width > 1u8 {
+            col += cell.width.to_u64()
+        } else {
+            col += 1u64
+        }
+    }
+    if !trailing {
+        if nonspace {
+            while out.len() > begin && out[out.len() - 1u64] == 32u8 {
+                out.truncate(out.len() - 1u64)
+            }
+        } else {
+            out.truncate(begin)
+        }
+    }
+    if styled && out.len() > begin {
+        if !push_bounded(mut out, std.bytes.of_str("\x1b[0m")) {
+            return false
+        }
+    }
+    true
+}
+
+/// Capture screen / scrollback lines following `et-htm/screen-guest/screen.c` byte-for-byte.
+pub fn PaneScreen.capture(this: PaneScreen, req: Capture) -> Vec<u8> fails { ScreenError } {
+    if req.alternate && !this.alternate_on {
+        return Vec.new<u8>()
+    }
+    let count: i64 = this.history.len().to_i64()
+    let total: i64 = count + this.rows.to_i64()
+    let first: i64 = if req.start == 0i32 && req.end == 0i32 {
+        count
+    } else if req.start < 0i32 {
+        total + req.start.to_i64()
+    } else {
+        count + req.start.to_i64()
+    }
+    let last: i64 = if req.start == 0i32 && req.end == 0i32 {
+        total - 1i64
+    } else if req.end < 0i32 {
+        total + req.end.to_i64()
+    } else {
+        count + req.end.to_i64()
+    }
+    if first < 0i64 { first = 0i64 }
+    if last >= total { last = total - 1i64 }
+
+    let out: Vec<u8> = Vec.new<u8>()
+    let idx: i64 = first
+    while idx <= last {
+        let is_hist: bool = idx < count
+        let continuation: bool = if is_hist {
+            this.history[idx.to_u64()].continuation
+        } else {
+            this.grid[(idx - count).to_u64()].continuation
+        }
+        if out.len() > 0u64 && (!req.join || !continuation) {
+            if !push_bounded_byte(mut out, 10u8) {
+                fail ScreenError.CaptureOverflow
+            }
+        }
+        let ok: bool = if is_hist {
+            render_row(this.history[idx.to_u64()], req.styled, req.trailing, mut out)
+        } else {
+            render_row(this.grid[(idx - count).to_u64()], req.styled, req.trailing, mut out)
+        }
+        if !ok {
+            fail ScreenError.CaptureOverflow
+        }
+        idx += 1i64
+    }
+    if out.len() > 0u64 {
+        if !push_bounded_byte(mut out, 10u8) {
+            fail ScreenError.CaptureOverflow
+        }
+    }
+    out
+}

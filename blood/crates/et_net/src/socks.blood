@@ -1,0 +1,344 @@
+/// SOCKS4 / SOCKS4a / SOCKS5 CONNECT parser for dynamic forwarding (`et -D`),
+/// matching EternalTerminal #849 with `early_data` capped at `MAX_DATA_PACKET`.
+namespace et_net.socks
+
+pub const SOCKS4_VERSION: u8 = 0x04u8
+pub const SOCKS4_CONNECT: u8 = 0x01u8
+pub const SOCKS4_GRANTED: u8 = 0x5au8
+pub const SOCKS4_REJECTED: u8 = 0x5bu8
+pub const SOCKS5_VERSION: u8 = 0x05u8
+pub const SOCKS5_NOAUTH: u8 = 0x00u8
+pub const SOCKS5_NO_ACCEPTABLE: u8 = 0xffu8
+pub const SOCKS5_CONNECT: u8 = 0x01u8
+pub const SOCKS5_IPV4: u8 = 0x01u8
+pub const SOCKS5_DOMAIN: u8 = 0x03u8
+pub const SOCKS5_IPV6: u8 = 0x04u8
+pub const SOCKS5_SUCCESS: u8 = 0x00u8
+pub const SOCKS5_CONN_REFUSED: u8 = 0x05u8
+pub const MAX_HANDSHAKE: u64 = 4096u64
+pub const MAX_IDENT: u64 = 255u64
+/// Maximum pipelined `early_data` buffered before destination acceptance (`MAX_DATA_PACKET`).
+pub const MAX_EARLY_DATA: u64 = 64u64 * 1024u64
+
+@derive(std.Eq, std.Show, Copy)
+pub enum SocksParseStatus {
+    NeedMore,
+    Complete,
+    Error,
+}
+
+@derive(std.Eq)
+pub struct SocksHandshake {
+    pub input: Vec<u8> = Vec.new<u8>(),
+    pub reply: Vec<u8> = Vec.new<u8>(),
+    pub destination: et_core.proto.SocketEndpoint = et_core.proto.SocketEndpoint {},
+    pub error: Option<str> = .None,
+    priv socks5_auth_done: bool = false,
+    pub complete: bool = false,
+    pub version: u8 = 0u8,
+    pub early_data: Vec<u8> = Vec.new<u8>(),
+}
+
+pub fn SocksHandshake.new() -> SocksHandshake {
+    SocksHandshake {}
+}
+
+pub fn SocksHandshake.push(mut s: SocksHandshake, bytes: [u8]) {
+    s.input.push_bytes(bytes)
+}
+
+/// Remaining headroom available for pipelined `early_data` before hitting `MAX_EARLY_DATA`.
+pub fn SocksHandshake.early_data_room(s: SocksHandshake) -> u64 {
+    if s.early_data.len() >= MAX_EARLY_DATA {
+        0u64
+    } else {
+        MAX_EARLY_DATA - s.early_data.len()
+    }
+}
+
+/// Build the SOCKS4 (8-byte) or SOCKS5 (10-byte) CONNECT reply.
+pub fn socks_connect_reply(version: u8, success: bool) -> Vec<u8> {
+    if version == SOCKS4_VERSION {
+        let reply: Vec<u8> = Vec.filled<u8>(8u64, 0u8)
+        reply[1] = if success { SOCKS4_GRANTED } else { SOCKS4_REJECTED }
+        return reply
+    }
+    let reply: Vec<u8> = Vec.with_capacity<u8>(10u64)
+    reply.push(SOCKS5_VERSION)
+    reply.push(if success { SOCKS5_SUCCESS } else { SOCKS5_CONN_REFUSED })
+    reply.push(0u8)
+    reply.push(SOCKS5_IPV4)
+    let i: u64 = 0u64
+    while i < 6u64 {
+        reply.push(0u8)
+        i += 1u64
+    }
+    reply
+}
+
+priv fn format_ipv4(a: u8, b: u8, c: u8, d: u8) -> str {
+    let ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([a, b, c, d])
+    ip.text()
+}
+
+priv fn bytes_to_str_lossy(slice: [u8]) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(slice.len)
+    b.push_bytes(slice)
+    b.into_str_lossy()
+}
+
+priv fn drain_prefix(mut v: Vec<u8>, count: u64) {
+    let len: u64 = v.len()
+    if count >= len {
+        v.clear()
+        return
+    }
+    let rem: u64 = len - count
+    let view: [u8] = v.view_of_mut()
+    std.slice.copy_within<u8>(mut view, 0u64, count, rem)
+    v.truncate(rem)
+}
+
+priv fn append_early_data_capped(mut s: SocksHandshake, bytes: [u8]) -> bool {
+    if bytes.len > s.early_data_room() {
+        s.error = .Some("SOCKS early data exceeds 64 KiB limit")
+        return false
+    }
+    s.early_data.push_bytes(bytes)
+    true
+}
+
+priv fn finish_destination(
+    mut s: SocksHandshake,
+    host: str,
+    port: u16,
+    version: u8,
+    consumed: u64,
+) -> SocksParseStatus {
+    let host_bytes: [u8] = host
+    let is_unix: bool = host_bytes.len > 0u64 && host_bytes[0] == 47u8 // '/'
+    if is_unix {
+        s.destination = et_core.proto.SocketEndpoint {
+            name: .Some(host.clone()),
+            port: .None,
+        }
+    } else {
+        s.destination = et_core.proto.SocketEndpoint {
+            name: .Some(host.clone()),
+            port: .Some(port.to_i32()),
+        }
+    }
+    s.version = version
+    let input_len: u64 = s.input.len()
+    let tail_len: u64 = if input_len > consumed { input_len - consumed } else { 0u64 }
+    if tail_len > MAX_EARLY_DATA {
+        s.input.clear()
+        s.error = .Some("SOCKS early data exceeds 64 KiB limit")
+        return SocksParseStatus.Error
+    }
+    s.early_data.clear()
+    if tail_len > 0u64 {
+        s.early_data.push_bytes(s.input.view_range(consumed, input_len))
+    }
+    s.input.clear()
+    s.complete = true
+    SocksParseStatus.Complete
+}
+
+priv fn parse_socks4(mut s: SocksHandshake) -> SocksParseStatus {
+    let in_len: u64 = s.input.len()
+    if in_len < 8u64 {
+        return SocksParseStatus.NeedMore
+    }
+    if s.input[1] != SOCKS4_CONNECT {
+        s.error = .Some("SOCKS4 only supports CONNECT")
+        return SocksParseStatus.Error
+    }
+    let port: u16 = ((s.input[2].to_u16() << 8u16) | s.input[3].to_u16())
+    let ip0: u8 = s.input[4]
+    let ip1: u8 = s.input[5]
+    let ip2: u8 = s.input[6]
+    let ip3: u8 = s.input[7]
+    let socks4a: bool = ip0 == 0u8 && ip1 == 0u8 && ip2 == 0u8 && ip3 != 0u8
+
+    let userid_end: u64 = 8u64
+    while userid_end < in_len && s.input[userid_end] != 0u8 {
+        if userid_end - 8u64 >= MAX_IDENT {
+            s.error = .Some("SOCKS4 userid too long")
+            return SocksParseStatus.Error
+        }
+        userid_end += 1u64
+    }
+    if userid_end >= in_len {
+        if in_len > MAX_IDENT + 8u64 {
+            s.error = .Some("SOCKS4 userid too long")
+            return SocksParseStatus.Error
+        }
+        return SocksParseStatus.NeedMore
+    }
+    userid_end += 1u64
+
+    if socks4a {
+        let domain_end: u64 = userid_end
+        while domain_end < in_len && s.input[domain_end] != 0u8 {
+            if domain_end - userid_end >= MAX_IDENT {
+                s.error = .Some("SOCKS4a domain too long")
+                return SocksParseStatus.Error
+            }
+            domain_end += 1u64
+        }
+        if domain_end >= in_len {
+            if in_len - userid_end > MAX_IDENT {
+                s.error = .Some("SOCKS4a domain too long")
+                return SocksParseStatus.Error
+            }
+            return SocksParseStatus.NeedMore
+        }
+        let host: str = bytes_to_str_lossy(s.input.view_range(userid_end, domain_end))
+        return finish_destination(mut s, host, port, SOCKS4_VERSION, domain_end + 1u64)
+    }
+    let host: str = format_ipv4(ip0, ip1, ip2, ip3)
+    finish_destination(mut s, host, port, SOCKS4_VERSION, userid_end)
+}
+
+priv fn parse_socks5_auth(mut s: SocksHandshake) -> SocksParseStatus {
+    let in_len: u64 = s.input.len()
+    if in_len < 2u64 {
+        return SocksParseStatus.NeedMore
+    }
+    let methods: u64 = s.input[1].to_u64()
+    if in_len < 2u64 + methods {
+        return SocksParseStatus.NeedMore
+    }
+    let found: bool = false
+    let i: u64 = 0u64
+    while i < methods {
+        if s.input[2u64 + i] == SOCKS5_NOAUTH {
+            found = true
+            break
+        }
+        i += 1u64
+    }
+    s.reply.clear()
+    s.reply.push(SOCKS5_VERSION)
+    if !found {
+        s.reply.push(SOCKS5_NO_ACCEPTABLE)
+        s.error = .Some("SOCKS5 client did not offer no-auth")
+        return SocksParseStatus.Error
+    }
+    s.reply.push(SOCKS5_NOAUTH)
+    drain_prefix(mut s.input, 2u64 + methods)
+    s.socks5_auth_done = true
+    SocksParseStatus.NeedMore
+}
+
+priv fn parse_socks5_request(mut s: SocksHandshake) -> SocksParseStatus {
+    let in_len: u64 = s.input.len()
+    if in_len < 4u64 {
+        return SocksParseStatus.NeedMore
+    }
+    if s.input[0] != SOCKS5_VERSION {
+        s.error = .Some("Invalid SOCKS5 request version")
+        return SocksParseStatus.Error
+    }
+    if s.input[1] != SOCKS5_CONNECT {
+        s.error = .Some("SOCKS5 only supports CONNECT")
+        return SocksParseStatus.Error
+    }
+    let atyp: u8 = s.input[3]
+    let host: str = ""
+    let port_offset: u64 = 0u64
+    if atyp == SOCKS5_IPV4 {
+        if in_len < 10u64 {
+            return SocksParseStatus.NeedMore
+        }
+        host = format_ipv4(s.input[4], s.input[5], s.input[6], s.input[7])
+        port_offset = 8u64
+    } else if atyp == SOCKS5_DOMAIN {
+        if in_len < 5u64 {
+            return SocksParseStatus.NeedMore
+        }
+        let dlen: u64 = s.input[4].to_u64()
+        if in_len < 5u64 + dlen + 2u64 {
+            return SocksParseStatus.NeedMore
+        }
+        host = bytes_to_str_lossy(s.input.view_range(5u64, 5u64 + dlen))
+        port_offset = 5u64 + dlen
+    } else if atyp == SOCKS5_IPV6 {
+        if in_len < 22u64 {
+            return SocksParseStatus.NeedMore
+        }
+        let octets: [u8; 16] = [0u8; 16]
+        let i: u64 = 0u64
+        while i < 16u64 {
+            octets[i] = s.input[4u64 + i]
+            i += 1u64
+        }
+        host = std.sys.Ipv6Addr.from_octets(octets).text()
+        port_offset = 20u64
+    } else {
+        s.error = .Some("Unsupported SOCKS5 address type")
+        return SocksParseStatus.Error
+    }
+    if in_len < port_offset + 2u64 {
+        return SocksParseStatus.NeedMore
+    }
+    let port: u16 = ((s.input[port_offset].to_u16() << 8u16) | s.input[port_offset + 1u64].to_u16())
+    finish_destination(mut s, host, port, SOCKS5_VERSION, port_offset + 2u64)
+}
+
+/// Incrementally parse buffered client bytes in `state`.
+/// Preserves pipelined `early_data` up to `MAX_EARLY_DATA` (64 KiB).
+pub fn feed_socks_handshake(mut state: SocksHandshake) -> SocksParseStatus {
+    if state.complete {
+        if !state.input.is_empty() {
+            let extra: Vec<u8> = std.mem.take<Vec<u8>>(mut state.input)
+            if !append_early_data_capped(mut state, extra) {
+                return SocksParseStatus.Error
+            }
+        }
+        return SocksParseStatus.Complete
+    }
+    if state.input.len() > MAX_HANDSHAKE + MAX_EARLY_DATA {
+        state.error = .Some("SOCKS handshake too large")
+        return SocksParseStatus.Error
+    }
+    if state.input.is_empty() {
+        return SocksParseStatus.NeedMore
+    }
+    let ver: u8 = state.input[0]
+    if ver == SOCKS4_VERSION {
+        if state.input.len() > MAX_HANDSHAKE && !state.complete {
+            // Check whether the SOCKS4 header itself exceeds MAX_HANDSHAKE.
+            let status: SocksParseStatus = parse_socks4(mut state)
+            if status == SocksParseStatus.NeedMore {
+                state.error = .Some("SOCKS handshake too large")
+                return SocksParseStatus.Error
+            }
+            return status
+        }
+        return parse_socks4(mut state)
+    }
+    if ver == SOCKS5_VERSION {
+        if !state.socks5_auth_done {
+            let auth_status: SocksParseStatus = parse_socks5_auth(mut state)
+            let auth_reply: Vec<u8> = std.mem.take<Vec<u8>>(mut state.reply)
+            if auth_status == SocksParseStatus.Error {
+                state.reply = move auth_reply
+                return SocksParseStatus.Error
+            }
+            if state.input.is_empty() {
+                state.reply = move auth_reply
+                return SocksParseStatus.NeedMore
+            }
+            let req_status: SocksParseStatus = parse_socks5_request(mut state)
+            let merged: Vec<u8> = move auth_reply
+            merged.push_bytes(state.reply)
+            state.reply = move merged
+            return req_status
+        }
+        return parse_socks5_request(mut state)
+    }
+    state.error = .Some("Unsupported SOCKS version")
+    SocksParseStatus.Error
+}

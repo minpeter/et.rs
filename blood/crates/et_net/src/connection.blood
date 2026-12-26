@@ -1,0 +1,1692 @@
+/// Encrypted EternalTerminal v6 transport: single-allocation framed writes,
+/// non-blocking speculative pending writes, split `ConnectionReader` concurrency,
+/// `MSG_PEEK | MSG_DONTWAIT` dead-peer probing, keep-alive ACK + OutputWindow
+/// flow control, socket buffer tuning, and full reconnect/recovery handshake.
+namespace et_net.connection
+
+/// Upper bound on how long a live socket write may block before soft-disconnecting.
+pub const DEFAULT_LIVE_WRITE_TIMEOUT_NS: u64 = 2_000_000_000u64
+pub const FLOW_CONTROL_LIVE_WRITE_TIMEOUT_NS: u64 = 5_000_000_000u64
+/// How long a stuck live frame survives past its deadline while the peer keeps talking.
+pub const FLOW_CONTROL_PEER_SILENCE_NS: u64 = 10_000_000_000u64
+/// Unsent-byte low-water mark for interactive output (32 KiB, matching upstream).
+pub const OUTPUT_NOTSENT_LOWAT_BYTES: u32 = 32u32 * 1024u32
+/// Requested `SO_SNDBUF` for flow-controlled output (1 MiB on Linux, 256 KiB elsewhere).
+pub const FLOW_CONTROL_SOCKET_BUFFER_BYTES: i32 = 1024i32 * 1024i32
+pub const FLOW_CONTROL_SOCKET_BUFFER_FALLBACK_BYTES: i32 = 256i32 * 1024i32
+/// Default bulk socket buffer size (2 MiB) for high-throughput transfer tuning.
+pub const BULK_SOCKET_BUFFER_BYTES: i32 = 2i32 * 1024i32 * 1024i32
+/// Recovery `CatchupBuffer` size limit (144 MiB, #890 / e3e49d5).
+pub const MAX_RECOVERY_PROTO_LEN: i64 = 144i64 * 1024i64 * 1024i64
+/// Default recovery handshake timeout (10 seconds).
+pub const DEFAULT_RECOVERY_TIMEOUT_NS: u64 = 10_000_000_000u64
+/// Max bytes sent per non-blocking advance quantum (above one 64 KiB forwarding frame).
+pub const WRITE_QUANTUM: u64 = 256u64 * 1024u64
+
+@derive(std.Eq, std.Show, Copy)
+pub enum ConnError {
+    Os { err: std.os.Errno },
+    Sys { err: et_sys.posix.SysError },
+    Framing { err: et_net.framing_io.FramingError },
+    Read { err: et_core.backed_reader.ReadError },
+    Recover { err: et_core.backed_writer.RecoverError },
+    Encrypt { err: et_core.crypto.EncryptError },
+    Backpressure,
+    NotConnected,
+    Eof,
+    TimedOut,
+    WriteZero,
+    SequenceOutOfRange { seq: i64 },
+    InvalidRecoverySequence { seq: Option<i32> },
+    InvalidReset,
+    InvalidCatchup,
+    Wire { err: et_core.wire.WireError },
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum WritePacketError {
+    /// Failed before the packet was admitted to replay history.
+    BeforeReplay { err: ConnError },
+    /// Replay owns the packet; live socket delivery failed and transport disconnected.
+    ReplayOwned { err: ConnError },
+}
+
+pub fn WritePacketError.into_inner(e: WritePacketError) -> ConnError {
+    match e {
+        .BeforeReplay { err } => err,
+        .ReplayOwned { err } => err,
+    }
+}
+
+/// Controls recovery catchup ordering and optional epoch-salt reset.
+/// The client reads peer catchup first so bidirectional catchup cannot deadlock;
+/// the server writes first for compatibility with older C++ clients.
+@derive(std.Eq, Copy)
+pub struct RecoveryExchange {
+    pub read_peer_catchup_first: bool = false,
+    pub reset_salt: Option<[u8; 32]> = .None,
+}
+
+pub fn RecoveryExchange.server(reset_salt: Option<[u8; 32]>) -> RecoveryExchange {
+    RecoveryExchange {
+        read_peer_catchup_first: false,
+        reset_salt,
+    }
+}
+
+pub fn RecoveryExchange.client(reset_salt: Option<[u8; 32]>) -> RecoveryExchange {
+    RecoveryExchange {
+        read_peer_catchup_first: true,
+        reset_salt,
+    }
+}
+
+@derive(std.Eq, Copy)
+priv struct InboundMark {
+    sequence: i64,
+    unread_bytes: u64,
+}
+
+@derive(Copy)
+priv struct HeardState {
+    mark: InboundMark,
+    at_ns: u64,
+}
+
+priv struct PendingWrite {
+    fd: i32,
+    frame: Vec<u8>,
+    offset: u64,
+    deadline_ns: u64,
+    heard: Option<HeardState>,
+}
+
+priv struct PreparedLive {
+    fd: i32,
+    frame: Vec<u8>,
+    timeout_ns: u64,
+}
+
+/// A replay-admitted frame ready to be pushed onto the live socket outside the writer lock.
+pub struct PreparedWrite {
+    priv live: Option<PreparedLive>,
+}
+
+/// Receive half of a `Connection`, sharing the `BackedReader` behind a mutex so a
+/// dedicated RX thread can receive and decrypt without contending on the writer lock.
+/// Linear: callers must call `ConnectionReader.close(move r)` when finished.
+pub struct ConnectionReader {
+    priv fd: i32,
+    priv reader: std.sync.Shared<std.sync.Mutex<et_core.backed_reader.BackedReader>>,
+}
+
+/// Encrypted EternalTerminal v6 session transport.
+/// Linear (owns a `Shared<Mutex<BackedReader>>`): callers must call `Connection.close(move c)`.
+pub struct Connection {
+    priv fd: i32,
+    priv writer: et_core.backed_writer.BackedWriter,
+    priv reader: std.sync.Shared<std.sync.Mutex<et_core.backed_reader.BackedReader>>,
+    priv live_write_timeout_ns: u64,
+    priv peer_silence_ns: Option<u64>,
+    priv pending_live: Option<PendingWrite>,
+    priv acks: et_core.keepalive.AckSchedule,
+    priv output_window: Option<et_core.output_window.OutputWindow>,
+}
+
+priv fn configure_stream_fd(
+    fd: i32,
+) needs { std.os.Libc, et_sys.posix.EtSys } {
+    let _nd: Result<(), std.os.Errno> =
+        try et_net.set_sockopt_raw(fd, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, 1i32)
+    let _nb: Result<(), et_sys.posix.SysError> = try et_sys.posix.set_nonblock_raw(fd, true)
+}
+
+/// Tune a TCP socket for high-throughput bulk forwarding (`TCP_NODELAY`, `SO_SNDBUF`, `SO_RCVBUF`).
+pub fn tune_bulk_socket(
+    fd: i32,
+    buffer_bytes: i32,
+) needs { std.os.Libc } {
+    let _nd: Result<(), std.os.Errno> =
+        try et_net.set_sockopt_raw(fd, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, 1i32)
+    if buffer_bytes > 0i32 {
+        let _sb: Result<(), std.os.Errno> =
+            try et_net.set_sockopt_raw(fd, std.os.SOL_SOCKET, std.os.SO_SNDBUF, buffer_bytes)
+        let _rb: Result<(), std.os.Errno> =
+            try et_net.set_sockopt_raw(fd, std.os.SOL_SOCKET, std.os.SO_RCVBUF, buffer_bytes)
+    }
+}
+
+/// In-place decrypt fast-path helper for a framed packet body `[encrypted:1][header:1][ct+mac]`.
+/// Decrypts ciphertext in place over `buf[2..]` and returns `(header, plaintext_len)`.
+pub fn decrypt_packet_in_place(
+    mut crypto: et_core.crypto.CryptoHandler,
+    mut buf: [u8],
+) -> Option<(u8, u64)> needs { et_sys.sodium.Sodium } {
+    let buf_len: u64 = buf.len
+    if buf_len < et_core.packet.HEADER_LEN || buf[0] == 0u8 {
+        return .None
+    }
+    let header: u8 = buf[1]
+    match crypto.decrypt_in_place(mut buf[et_core.packet.HEADER_LEN..buf_len]) {
+        .Some(pt_len) => .Some((header, pt_len)),
+        .None => .None,
+    }
+}
+
+priv fn sat_sub_u64(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+priv fn PendingWrite.defer_while_peer_talks(
+    mut p: PendingWrite,
+    inbound: InboundMark,
+    now_ns: u64,
+    silence_ns: u64,
+    timeout_ns: u64,
+) {
+    let heard_at: u64 = match p.heard {
+        .Some(prev) => {
+            if prev.mark == inbound { prev.at_ns } else { now_ns }
+        }
+        .None => sat_sub_u64(p.deadline_ns, timeout_ns),
+    }
+    p.heard = .Some(HeardState { mark: inbound, at_ns: heard_at })
+    let limit: u64 = et_net.deadline_after(heard_at, silence_ns)
+    if now_ns < limit {
+        p.deadline_ns = std.num.min<u64>(limit, et_net.deadline_after(now_ns, timeout_ns))
+    }
+}
+
+/// Speculative direct non-blocking send of one quantum (no per-frame `poll(POLLOUT, 0)`).
+/// Returns `true` when the entire frame has been written to the kernel socket buffer.
+priv fn PendingWrite.advance(
+    mut p: PendingWrite,
+) -> bool needs { std.os.Libc } fails { ConnError } {
+    if std.perf.now_ns() >= p.deadline_ns {
+        fail ConnError.TimedOut
+    }
+    let total: u64 = p.frame.len()
+    if p.offset >= total {
+        return true
+    }
+    let end: u64 = std.num.min<u64>(total, p.offset + WRITE_QUANTUM)
+    let view: [u8] = p.frame.view_range(p.offset, end)
+    let n_res: Result<u64, std.os.Errno> = try et_net.send_raw(p.fd, view)
+    match n_res {
+        .Ok(0u64) => fail ConnError.WriteZero,
+        .Ok(count) => {
+            p.offset += count
+            p.offset == total
+        }
+        .Err(e) => {
+            if et_net.errno_is_wouldblock(e) || et_net.errno_is_interrupted(e) {
+                return false
+            }
+            fail ConnError.Os { err: e }
+        }
+    }
+}
+
+priv fn PendingWrite.finish(
+    move p: PendingWrite,
+) needs { std.os.Libc } fails { WritePacketError } {
+    while true {
+        let step_res: Result<bool, ConnError> = try p.advance()
+        match step_res {
+            .Ok(true) => return,
+            .Ok(false) => {
+                let poll_res: Result<et_net.PollWaitResult, std.os.Errno> =
+                    try et_net.poll_fd_until(p.fd, std.os.POLLOUT, p.deadline_ns)
+                match poll_res {
+                    .Ok(.Ready { revents: _ }) => {}
+                    .Ok(.TimedOut) => {
+                        // Re-enter advance() so absolute deadline check produces TimedOut.
+                    }
+                    .Err(e) => {
+                        if p.offset < p.frame.len() {
+                            let _sd: Result<(), std.os.Errno> =
+                                try et_net.shutdown_both_raw(p.fd)
+                        }
+                        fail WritePacketError.ReplayOwned { err: ConnError.Os { err: e } }
+                    }
+                }
+            }
+            .Err(err) => {
+                if p.offset < p.frame.len() {
+                    let _sd: Result<(), std.os.Errno> = try et_net.shutdown_both_raw(p.fd)
+                }
+                fail WritePacketError.ReplayOwned { err }
+            }
+        }
+    }
+}
+
+priv fn PreparedWrite.into_pending(move pw: PreparedWrite) -> Option<PendingWrite> {
+    match move pw.live {
+        .Some(live) => .Some(PendingWrite {
+            fd: live.fd,
+            frame: move live.frame,
+            offset: 0u64,
+            deadline_ns: et_net.deadline_after(std.perf.now_ns(), live.timeout_ns),
+            heard: .None,
+        }),
+        .None => .None,
+    }
+}
+
+pub fn PreparedWrite.send(
+    move pw: PreparedWrite,
+) needs { std.os.Libc } fails { WritePacketError } {
+    if pw.into_pending() is .Some(pending) {
+        pending.finish()?
+    }
+}
+
+pub fn PreparedWrite.send_until(
+    move pw: PreparedWrite,
+    deadline_ns: u64,
+) needs { std.os.Libc } fails { WritePacketError } {
+    if pw.into_pending() is .Some(pending) {
+        pending.deadline_ns = deadline_ns
+        pending.finish()?
+    }
+}
+
+priv fn try_read_from_fd(
+    fd: i32,
+    mut reader: et_core.backed_reader.BackedReader,
+) -> Option<et_core.packet.Packet> needs { std.os.Libc, et_sys.sodium.Sodium } fails { ConnError } {
+    if fd < 0i32 {
+        fail ConnError.NotConnected
+    }
+    let attempt: u64 = 0u64
+    while attempt < 4u64 {
+        let item_res: Result<et_core.backed_reader.ReadItem, et_core.backed_reader.ReadError> =
+            try reader.pop()
+        match move item_res {
+            .Ok(.Packet { packet }) => return .Some(move packet),
+            .Ok(.NeedMore) => {}
+            .Err(e) => fail ConnError.Read { err: e },
+        }
+        let buf_slice: [u8] = reader.prepare_socket_read()
+        let n_res: Result<u64, std.os.Errno> = try et_net.recv_raw(fd, mut buf_slice)
+        match n_res {
+            .Ok(0u64) => fail ConnError.Eof,
+            .Ok(count) => reader.commit_socket_read(count),
+            .Err(e) => {
+                if et_net.errno_is_wouldblock(e) || et_net.errno_is_interrupted(e) {
+                    return .None
+                }
+                fail ConnError.Os { err: e }
+            }
+        }
+        attempt += 1u64
+    }
+    let final_res: Result<et_core.backed_reader.ReadItem, et_core.backed_reader.ReadError> =
+        try reader.pop()
+    match move final_res {
+        .Ok(.Packet { packet }) => .Some(move packet),
+        .Ok(.NeedMore) => .None,
+        .Err(e) => fail ConnError.Read { err: e },
+    }
+}
+
+/// Non-blocking packet read via the split `ConnectionReader`.
+/// On error, invalidates the shared reader; the connection owner disconnects the writer.
+pub fn ConnectionReader.try_read_packet(
+    r: ConnectionReader,
+) -> Option<et_core.packet.Packet> needs { std.os.Libc, et_sys.sodium.Sodium } fails { ConnError } {
+    let fd: i32 = r.fd
+    let res: Result<Option<et_core.packet.Packet>, ConnError> =
+        std.sync.Shared.with_mutex(r.reader, { mut br =>
+            let inner: Result<Option<et_core.packet.Packet>, ConnError> =
+                try try_read_from_fd(fd, mut br)
+            if inner.is_err() {
+                br.invalidate()
+            }
+            move inner
+        })
+    match move res {
+        .Ok(opt) => move opt,
+        .Err(e) => fail e,
+    }
+}
+
+pub fn ConnectionReader.has_buffered_read(r: ConnectionReader) -> bool {
+    std.sync.Shared.with_mutex(r.reader, { mut br => br.has_buffered_data() })
+}
+
+pub fn ConnectionReader.raw_fd(r: ConnectionReader) -> i32 {
+    r.fd
+}
+
+/// Release the split reader handle and close its duplicated socket descriptor.
+pub fn ConnectionReader.close(move r: ConnectionReader) needs { et_sys.posix.EtSys } {
+    if r.fd >= 0i32 {
+        et_sys.posix.close_quiet(r.fd)
+    }
+    std.sync.Shared.release_mutex(move r.reader)
+}
+
+priv fn new_connection_raw(
+    fd: i32,
+    key: [u8; 32],
+    encrypt_dir: u8,
+    decrypt_dir: u8,
+    max_socket_read: u64,
+) -> Connection needs { std.os.Libc, et_sys.posix.EtSys } {
+    configure_stream_fd(fd)
+    let br: et_core.backed_reader.BackedReader = et_core.backed_reader.BackedReader.new(
+        et_core.crypto.CryptoHandler.new(key, decrypt_dir),
+        true,
+    )
+    let sized_br: et_core.backed_reader.BackedReader =
+        br.with_max_socket_read(max_socket_read)
+    Connection {
+        fd,
+        writer: et_core.backed_writer.BackedWriter.new(
+            et_core.crypto.CryptoHandler.new(key, encrypt_dir),
+            true,
+        ),
+        reader: std.sync.Shared.new_mutex(move sized_br),
+        live_write_timeout_ns: DEFAULT_LIVE_WRITE_TIMEOUT_NS,
+        peer_silence_ns: .None,
+        pending_live: .None,
+        acks: et_core.keepalive.AckSchedule.new(),
+        output_window: .None,
+    }
+}
+
+/// Construct a client-side encrypted `Connection` taking ownership of `stream`.
+pub fn Connection.new_client(
+    move stream: std.os.Fd,
+    key: [u8; 32],
+) -> Connection needs { std.os.Libc, et_sys.posix.EtSys } {
+    let raw: i32 = std.os.into_raw(move stream)
+    Connection.new_client_raw(raw, key)
+}
+
+/// Construct a client-side encrypted `Connection` taking ownership of raw socket `fd`.
+pub fn Connection.new_client_raw(
+    fd: i32,
+    key: [u8; 32],
+) -> Connection needs { std.os.Libc, et_sys.posix.EtSys } {
+    new_connection_raw(
+        fd,
+        key,
+        et_core.crypto.DIR_CLIENT_TO_SERVER,
+        et_core.crypto.DIR_SERVER_TO_CLIENT,
+        et_core.backed_reader.CLIENT_MAX_SOCKET_READ,
+    )
+}
+
+/// Construct a server-side encrypted `Connection` taking ownership of `stream`.
+pub fn Connection.new_server(
+    move stream: std.os.Fd,
+    key: [u8; 32],
+) -> Connection needs { std.os.Libc, et_sys.posix.EtSys } {
+    let raw: i32 = std.os.into_raw(move stream)
+    Connection.new_server_raw(raw, key)
+}
+
+/// Construct a server-side encrypted `Connection` taking ownership of raw socket `fd`.
+pub fn Connection.new_server_raw(
+    fd: i32,
+    key: [u8; 32],
+) -> Connection needs { std.os.Libc, et_sys.posix.EtSys } {
+    new_connection_raw(
+        fd,
+        key,
+        et_core.crypto.DIR_SERVER_TO_CLIENT,
+        et_core.crypto.DIR_CLIENT_TO_SERVER,
+        et_core.backed_reader.SERVER_MAX_SOCKET_READ,
+    )
+}
+
+/// Create a split `ConnectionReader` sharing this connection's `BackedReader` state
+/// on a duplicated socket fd so RX decryption runs concurrently with TX writes.
+pub fn Connection.reader_handle(
+    c: Connection,
+) -> ConnectionReader needs { et_sys.posix.EtSys } fails { ConnError } {
+    if c.fd < 0i32 {
+        fail ConnError.NotConnected
+    }
+    let dup_fd: i32 = try {
+        et_sys.posix.dup(c.fd)?
+    } catch {
+        e => fail ConnError.Sys { err: e }
+    }
+    ConnectionReader {
+        fd: dup_fd,
+        reader: std.sync.Shared.share(c.reader),
+    }
+}
+
+pub fn Connection.raw_fd(c: Connection) -> i32 {
+    c.fd
+}
+
+/// Duplicate the underlying socket descriptor for external readiness polling or shutdown.
+pub fn Connection.dup_fd(c: Connection) -> i32 needs { et_sys.posix.EtSys } fails { ConnError } {
+    if c.fd < 0i32 {
+        fail ConnError.NotConnected
+    }
+    try {
+        et_sys.posix.dup(c.fd)?
+    } catch {
+        e => fail ConnError.Sys { err: e }
+    }
+}
+
+pub fn Connection.connected(c: Connection) -> bool {
+    c.writer.connected()
+}
+
+pub fn Connection.can_buffer_write(c: Connection, bytes: i64) -> bool {
+    c.writer.has_capacity(bytes)
+}
+
+pub fn Connection.writer_sequence(c: Connection) -> i64 {
+    c.writer.sequence()
+}
+
+pub fn Connection.reader_sequence(c: Connection) -> i64 {
+    std.sync.Shared.with_mutex(c.reader, { mut br => br.sequence() })
+}
+
+pub fn Connection.has_buffered_read(c: Connection) -> bool {
+    std.sync.Shared.with_mutex(c.reader, { mut br => br.has_buffered_data() })
+}
+
+pub fn Connection.write_pending(c: Connection) -> bool {
+    c.pending_live.is_some()
+}
+
+pub fn Connection.pending_write_deadline(c: Connection) -> Option<u64> {
+    match c.pending_live {
+        .Some(p) => .Some(p.deadline_ns),
+        .None => .None,
+    }
+}
+
+pub fn Connection.live_write_deadline(c: Connection, since_ns: u64) -> u64 {
+    et_net.deadline_after(since_ns, c.live_write_timeout_ns)
+}
+
+pub fn Connection.backdate_pending_write(mut c: Connection, since_ns: u64) {
+    let dl: u64 = c.live_write_deadline(since_ns)
+    let taken: Option<PendingWrite> = std.mem.take<Option<PendingWrite>>(mut c.pending_live)
+    if taken is .Some(p) {
+        let mut_p: PendingWrite = move p
+        if dl < mut_p.deadline_ns {
+            mut_p.deadline_ns = dl
+        }
+        c.pending_live = .Some(move mut_p)
+    }
+}
+
+/// Whether the transport has room to start another live frame (non-blocking `POLLOUT` probe).
+pub fn Connection.has_write_room(c: Connection) -> bool needs { std.os.Libc } {
+    if c.fd < 0i32 {
+        return false
+    }
+    let res: Result<et_net.PollWaitResult, std.os.Errno> =
+        try et_net.poll_fd_now(c.fd, std.os.POLLOUT)
+    match res {
+        .Ok(.TimedOut) => false,
+        _ => true,
+    }
+}
+
+/// Probe socket liveness via `MSG_PEEK | MSG_DONTWAIT` before live writes so a dead
+/// peer transitions the writer into replay-only buffering instead of losing packets.
+pub fn Connection.refresh_connectivity(
+    mut c: Connection,
+) needs { et_sys.posix.EtSys } fails { ConnError } {
+    if !c.writer.connected() {
+        return
+    }
+    if c.fd < 0i32 {
+        c.writer.invalidate()
+        return
+    }
+    let probe: Result<et_sys.posix.RecvPeekResult, et_sys.posix.SysError> =
+        try et_sys.posix.recv_peek_nonblock(c.fd)
+    match probe {
+        .Ok(.Eof) => c.writer.invalidate(),
+        .Ok(.Readable) => {}
+        .Ok(.WouldBlock) => {}
+        .Err(e) => {
+            if e.errno_code == std.os.EINTR || e.is_wouldblock() {
+                return
+            }
+            if e.errno_code == std.os.EPIPE
+                || e.errno_code == std.os.ECONNABORTED
+                || e.errno_code == std.os.ECONNRESET
+                || e.errno_code == std.os.ENOTCONN
+            {
+                c.writer.invalidate()
+                return
+            }
+            c.writer.invalidate()
+            fail ConnError.Sys { err: e }
+        }
+    }
+}
+
+priv fn Connection.note_output(
+    mut c: Connection,
+    outcome: et_core.backed_writer.WriterOutcome,
+    header: u8,
+    payload_len: u64,
+) {
+    if outcome is .Skipped {
+        return
+    }
+    let seq: i64 = c.writer.sequence()
+    let carries_ack: bool = header == et_core.proto.TerminalPacketType.KeepAlive.to_u8()
+        && payload_len == et_core.keepalive.ACK_PAYLOAD_LEN
+    let is_term: bool = header == et_core.proto.TerminalPacketType.TerminalBuffer.to_u8()
+    let now_ns: u64 = std.perf.now_ns()
+    let taken_win: Option<et_core.output_window.OutputWindow> =
+        std.mem.take<Option<et_core.output_window.OutputWindow>>(mut c.output_window)
+    if taken_win is .Some(win) {
+        let mut_win: et_core.output_window.OutputWindow = move win
+        mut_win.on_write(et_core.output_window.WriteEvent {
+            sequence: seq,
+            payload_len,
+            terminal: is_term,
+            carries_ack,
+            now_ns,
+        })
+        c.output_window = .Some(move mut_win)
+    }
+}
+
+/// Soft-disconnect: invalidates live transport state while keeping replay buffers alive.
+/// If a partial live frame was in flight, shuts down the socket to avoid corrupt framing.
+pub fn Connection.disconnect(mut c: Connection) needs { std.os.Libc } {
+    if c.pending_live is .Some(p) {
+        if p.offset > 0u64 && p.offset < p.frame.len() && p.fd >= 0i32 {
+            let _sd: Result<(), std.os.Errno> = try et_net.shutdown_both_raw(p.fd)
+        }
+    }
+    c.pending_live = .None
+    c.writer.invalidate()
+    std.sync.Shared.with_mutex(c.reader, { mut br => br.invalidate() })
+}
+
+/// Soft-disconnect AND close the current socket fd (`fd = -1`), keeping replay buffers
+/// intact for subsequent `recover()` / `recover_with_exchange()`.
+pub fn Connection.close_socket(
+    mut c: Connection,
+) needs { std.os.Libc, et_sys.posix.EtSys } {
+    c.disconnect()
+    if c.fd >= 0i32 {
+        let _sd: Result<(), std.os.Errno> = try et_net.shutdown_both_raw(c.fd)
+        et_sys.posix.close_quiet(c.fd)
+        c.fd = -1i32
+    }
+}
+
+/// Soft-disconnect and shut down both directions (`SHUT_RDWR`) on the socket.
+pub fn Connection.shutdown(mut c: Connection) needs { std.os.Libc } fails { ConnError } {
+    c.disconnect()
+    if c.fd < 0i32 {
+        return
+    }
+    let res: Result<(), std.os.Errno> = try et_net.shutdown_both_raw(c.fd)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => {
+            if e.code == std.os.ENOTCONN {
+                return
+            }
+            fail ConnError.Os { err: e }
+        }
+    }
+}
+
+/// Permanently close the `Connection`, closing its socket fd and releasing its shared reader.
+pub fn Connection.close(
+    move c: Connection,
+) needs { std.os.Libc, et_sys.posix.EtSys } {
+    c.close_socket()
+    std.sync.Shared.release_mutex(move c.reader)
+}
+
+pub fn Connection.prepare_write_packet(
+    mut c: Connection,
+    header: u8,
+    payload: [u8],
+) -> PreparedWrite needs { std.os.Libc, et_sys.posix.EtSys, et_sys.sodium.Sodium } fails { WritePacketError } {
+    if c.pending_live.is_some() {
+        fail WritePacketError.BeforeReplay { err: ConnError.Backpressure }
+    }
+    let probe: Result<(), ConnError> = try c.refresh_connectivity()
+    if probe.is_err() {
+        c.disconnect()
+    }
+    c.prepare_write_packet_unprobed(header, payload)?
+}
+
+pub fn Connection.prepare_write_packet_unprobed(
+    mut c: Connection,
+    header: u8,
+    payload: [u8],
+) -> PreparedWrite needs { et_sys.sodium.Sodium } fails { WritePacketError } {
+    if c.pending_live.is_some() {
+        fail WritePacketError.BeforeReplay { err: ConnError.Backpressure }
+    }
+    let is_live: bool = c.writer.connected() && c.fd >= 0i32
+    let outcome_res: Result<et_core.backed_writer.WriterOutcome, et_core.crypto.EncryptError> =
+        try c.writer.write_packet(header, payload)
+    let outcome: et_core.backed_writer.WriterOutcome = match move outcome_res {
+        .Ok(o) => move o,
+        .Err(e) => fail WritePacketError.BeforeReplay { err: ConnError.Encrypt { err: e } },
+    }
+    c.note_output(outcome, header, payload.len)
+    match move outcome {
+        .Send { frame } => {
+            if is_live {
+                PreparedWrite {
+                    live: .Some(PreparedLive {
+                        fd: c.fd,
+                        frame: move frame,
+                        timeout_ns: c.live_write_timeout_ns,
+                    }),
+                }
+            } else {
+                PreparedWrite { live: .None }
+            }
+        }
+        .BufferedOnly => PreparedWrite { live: .None },
+        .Skipped => fail WritePacketError.BeforeReplay { err: ConnError.Backpressure },
+    }
+}
+
+/// Reserve a nonce/sequence slot so encryption can run outside the connection lock.
+pub fn Connection.reserve_write_packet(
+    mut c: Connection,
+    header: u8,
+    payload_len: u64,
+) -> et_core.backed_writer.ReservedWrite fails { WritePacketError } {
+    if c.pending_live.is_some() {
+        fail WritePacketError.BeforeReplay { err: ConnError.Backpressure }
+    }
+    match c.writer.reserve_write(header, payload_len) {
+        .Some(r) => move r,
+        .None => fail WritePacketError.BeforeReplay { err: ConnError.Backpressure },
+    }
+}
+
+/// Commit a frame encrypted from `reserve_write_packet` and return a `PreparedWrite`.
+pub fn Connection.commit_write_packet(
+    mut c: Connection,
+    move reserved: et_core.backed_writer.ReservedWrite,
+    move frame: Vec<u8>,
+) -> PreparedWrite {
+    let is_live: bool = c.writer.connected() && c.fd >= 0i32
+    let header: u8 = reserved.header()
+    let payload_len: u64 = reserved.payload_len()
+    let outcome: et_core.backed_writer.WriterOutcome =
+        c.writer.commit_write(move reserved, move frame)
+    c.note_output(outcome, header, payload_len)
+    match move outcome {
+        .Send { frame: out_frame } => {
+            if is_live {
+                PreparedWrite {
+                    live: .Some(PreparedLive {
+                        fd: c.fd,
+                        frame: move out_frame,
+                        timeout_ns: c.live_write_timeout_ns,
+                    }),
+                }
+            } else {
+                PreparedWrite { live: .None }
+            }
+        }
+        .BufferedOnly => PreparedWrite { live: .None },
+        .Skipped => PreparedWrite { live: .None },
+    }
+}
+
+pub fn Connection.write_packet_owned(
+    mut c: Connection,
+    header: u8,
+    payload: [u8],
+) needs { std.os.Libc, et_sys.posix.EtSys, et_sys.sodium.Sodium } fails { WritePacketError } {
+    let prepared: PreparedWrite = c.prepare_write_packet(header, payload)?
+    let res: Result<(), WritePacketError> = try prepared.send()
+    match res {
+        .Ok(_) => {},
+        .Err(e) => {
+            c.disconnect()
+            fail e
+        }
+    }
+}
+
+pub fn Connection.write_packet_owned_until(
+    mut c: Connection,
+    header: u8,
+    payload: [u8],
+    deadline_ns: u64,
+) needs { std.os.Libc, et_sys.posix.EtSys, et_sys.sodium.Sodium } fails { WritePacketError } {
+    let prepared: PreparedWrite = c.prepare_write_packet(header, payload)?
+    let res: Result<(), WritePacketError> = try prepared.send_until(deadline_ns)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => {
+            c.disconnect()
+            fail e
+        }
+    }
+}
+
+pub fn Connection.write_packet(
+    mut c: Connection,
+    header: u8,
+    payload: [u8],
+) needs { std.os.Libc, et_sys.posix.EtSys, et_sys.sodium.Sodium } fails { ConnError } {
+    try {
+        c.write_packet_owned(header, payload)?
+    } catch {
+        e => fail e.into_inner()
+    }
+}
+
+/// Write initialization/handshake traffic requiring delivery on a live transport.
+pub fn Connection.write_packet_live(
+    mut c: Connection,
+    header: u8,
+    payload: [u8],
+) needs { std.os.Libc, et_sys.posix.EtSys, et_sys.sodium.Sodium } fails { ConnError } {
+    if !c.connected() {
+        fail ConnError.NotConnected
+    }
+    c.write_packet(header, payload)?
+    if !c.connected() {
+        fail ConnError.NotConnected
+    }
+}
+
+pub fn Connection.write_packet_live_until(
+    mut c: Connection,
+    header: u8,
+    payload: [u8],
+    deadline_ns: u64,
+) needs { std.os.Libc, et_sys.posix.EtSys, et_sys.sodium.Sodium } fails { ConnError } {
+    if !c.connected() {
+        fail ConnError.NotConnected
+    }
+    try {
+        c.write_packet_owned_until(header, payload, deadline_ns)?
+    } catch {
+        e => fail e.into_inner()
+    }
+    if !c.connected() {
+        fail ConnError.NotConnected
+    }
+}
+
+/// Admit one packet to replay and advance its live non-blocking write once (speculative send).
+pub fn Connection.start_write_packet_owned(
+    mut c: Connection,
+    header: u8,
+    payload: [u8],
+) -> bool needs { std.os.Libc, et_sys.posix.EtSys, et_sys.sodium.Sodium } fails { WritePacketError } {
+    let prepared: PreparedWrite = c.prepare_write_packet(header, payload)?
+    c.pending_live = prepared.into_pending()
+    c.advance_write()?
+}
+
+pub fn Connection.start_write_packet_owned_unprobed(
+    mut c: Connection,
+    header: u8,
+    payload: [u8],
+) -> bool needs { std.os.Libc, et_sys.sodium.Sodium } fails { WritePacketError } {
+    let prepared: PreparedWrite = c.prepare_write_packet_unprobed(header, payload)?
+    c.pending_live = prepared.into_pending()
+    c.advance_write()?
+}
+
+priv fn Connection.inbound_mark(c: Connection) -> InboundMark needs { std.os.Libc } {
+    let unread: u64 = if c.fd >= 0i32 {
+        match try et_net.bytes_readable_raw(c.fd) {
+            .Ok(n) => n,
+            .Err(_) => 0u64,
+        }
+    } else {
+        0u64
+    }
+    InboundMark {
+        sequence: c.reader_sequence(),
+        unread_bytes: unread,
+    }
+}
+
+/// Advance the retained non-blocking live write by one quantum.
+/// Returns `true` when no pending live write remains, `false` when it needs `POLLOUT`.
+pub fn Connection.advance_write(
+    mut c: Connection,
+) -> bool needs { std.os.Libc } fails { WritePacketError } {
+    if c.peer_silence_ns is .Some(silence_ns) {
+        let now_ns: u64 = std.perf.now_ns()
+        let past_deadline: bool = match c.pending_live {
+            .Some(p) => now_ns >= p.deadline_ns,
+            .None => false,
+        }
+        if past_deadline {
+            let inbound: InboundMark = c.inbound_mark()
+            let timeout_ns: u64 = c.live_write_timeout_ns
+            let taken: Option<PendingWrite> =
+                std.mem.take<Option<PendingWrite>>(mut c.pending_live)
+            if taken is .Some(p) {
+                let mut_p: PendingWrite = move p
+                mut_p.defer_while_peer_talks(inbound, now_ns, silence_ns, timeout_ns)
+                c.pending_live = .Some(move mut_p)
+            }
+        }
+    }
+    let taken_step: Option<PendingWrite> = std.mem.take<Option<PendingWrite>>(mut c.pending_live)
+    let .Some(mut_p) = move taken_step else {
+        return true
+    }
+    let step_res: Result<bool, ConnError> = try mut_p.advance()
+    match step_res {
+        .Ok(true) => true,
+        .Ok(false) => {
+            c.pending_live = .Some(move mut_p)
+            false
+        }
+        .Err(err) => {
+            c.pending_live = .Some(move mut_p)
+            c.disconnect()
+            fail WritePacketError.ReplayOwned { err }
+        }
+    }
+}
+
+/// Drain any retained partial frame up to its deadline before sending a terminal frame.
+pub fn Connection.finish_pending_write(
+    mut c: Connection,
+) needs { std.os.Libc } fails { WritePacketError } {
+    let taken: Option<PendingWrite> = std.mem.take<Option<PendingWrite>>(mut c.pending_live)
+    let .Some(pending) = move taken else {
+        return
+    }
+    let res: Result<(), WritePacketError> = try pending.finish()
+    match res {
+        .Ok(_) => {},
+        .Err(e) => {
+            c.disconnect()
+            fail e
+        }
+    }
+}
+
+/// Non-blocking packet read directly into `BackedReader`'s adaptive buffer.
+pub fn Connection.try_read_packet(
+    mut c: Connection,
+) -> Option<et_core.packet.Packet> needs { std.os.Libc, et_sys.sodium.Sodium } fails { ConnError } {
+    let fd: i32 = c.fd
+    let res: Result<Option<et_core.packet.Packet>, ConnError> =
+        std.sync.Shared.with_mutex(c.reader, { mut br =>
+            try try_read_from_fd(fd, mut br)
+        })
+    match move res {
+        .Ok(opt) => move opt,
+        .Err(e) => {
+            c.disconnect()
+            fail e
+        }
+    }
+}
+
+/// Blocking packet read with an absolute monotonic deadline (`std.perf.now_ns()`).
+pub fn Connection.read_packet_until(
+    mut c: Connection,
+    deadline_ns: u64,
+) -> et_core.packet.Packet needs { std.os.Libc, et_sys.sodium.Sodium } fails { ConnError } {
+    while true {
+        let opt_res: Result<Option<et_core.packet.Packet>, ConnError> =
+            try c.try_read_packet()
+        match move opt_res {
+            .Ok(.Some(pkt)) => return move pkt,
+            .Ok(.None) => {}
+            .Err(e) => fail e,
+        }
+        if std.perf.now_ns() >= deadline_ns {
+            c.disconnect()
+            fail ConnError.TimedOut
+        }
+        let poll_res: Result<et_net.PollWaitResult, std.os.Errno> =
+            try et_net.poll_fd_until(c.fd, std.os.POLLIN, deadline_ns)
+        match poll_res {
+            .Ok(.Ready { revents: _ }) => {}
+            .Ok(.TimedOut) => {
+                c.disconnect()
+                fail ConnError.TimedOut
+            }
+            .Err(e) => {
+                c.disconnect()
+                fail ConnError.Os { err: e }
+            }
+        }
+    }
+    fail ConnError.TimedOut
+}
+
+/// Blocking packet read without an explicit timeout (uses a 1-hour monotonic step loop).
+pub fn Connection.read_packet(
+    mut c: Connection,
+) -> et_core.packet.Packet needs { std.os.Libc, et_sys.sodium.Sodium } fails { ConnError } {
+    while true {
+        let opt_res: Result<Option<et_core.packet.Packet>, ConnError> =
+            try c.try_read_packet()
+        match move opt_res {
+            .Ok(.Some(pkt)) => return move pkt,
+            .Ok(.None) => {}
+            .Err(e) => fail e,
+        }
+        let step_dl: u64 = et_net.deadline_after(std.perf.now_ns(), 3_600_000_000_000u64)
+        let poll_res: Result<et_net.PollWaitResult, std.os.Errno> =
+            try et_net.poll_fd_until(c.fd, std.os.POLLIN, step_dl)
+        match poll_res {
+            .Ok(_) => {}
+            .Err(e) => {
+                c.disconnect()
+                fail ConnError.Os { err: e }
+            }
+        }
+    }
+    fail ConnError.Eof
+}
+
+// ── Keep-alive ACKs & OutputWindow flow control ──────────────────────────────
+
+pub fn Connection.acknowledge_delivery(mut c: Connection, sequence: i64) {
+    c.writer.acknowledge(sequence)
+    let backlog_opt: Option<et_core.backed_writer.DeliveryBacklog> = c.writer.delivery_backlog()
+    let is_conn: bool = c.writer.connected()
+    let writer_seq: i64 = c.writer.sequence()
+    let taken_win: Option<et_core.output_window.OutputWindow> =
+        std.mem.take<Option<et_core.output_window.OutputWindow>>(mut c.output_window)
+    if taken_win is .Some(win) {
+        let mut_win: et_core.output_window.OutputWindow = move win
+        if backlog_opt is .Some(bl) {
+            if bl.acknowledged == sequence && is_conn {
+                let payload: u64 = et_core.output_window.unacknowledged_payload(
+                    bl.acknowledged,
+                    bl.unacknowledged_bytes,
+                    writer_seq,
+                )
+                mut_win.on_ack(bl.acknowledged, payload, std.perf.now_ns())
+            }
+        }
+        c.output_window = .Some(move mut_win)
+    }
+}
+
+pub fn Connection.delivery_backlog(
+    c: Connection,
+) -> Option<et_core.backed_writer.DeliveryBacklog> {
+    c.writer.delivery_backlog()
+}
+
+pub fn Connection.bound_unacknowledged_output(mut c: Connection) {
+    if c.output_window.is_none() {
+        c.output_window = .Some(et_core.output_window.OutputWindow.new())
+    }
+}
+
+pub fn Connection.seed_output_round_trip_ns(mut c: Connection, rtt_ns: u64) {
+    let taken_win: Option<et_core.output_window.OutputWindow> =
+        std.mem.take<Option<et_core.output_window.OutputWindow>>(mut c.output_window)
+    if taken_win is .Some(win) {
+        let mut_win: et_core.output_window.OutputWindow = move win
+        mut_win.seed_round_trip_ns(rtt_ns)
+        c.output_window = .Some(move mut_win)
+    }
+}
+
+pub fn Connection.output_window_blocked(mut c: Connection, now_ns: u64) -> Option<u64> {
+    if !c.writer.connected() {
+        return .None
+    }
+    let .Some(bl) = c.writer.delivery_backlog() else {
+        return .None
+    }
+    let writer_seq: i64 = c.writer.sequence()
+    let taken_win: Option<et_core.output_window.OutputWindow> =
+        std.mem.take<Option<et_core.output_window.OutputWindow>>(mut c.output_window)
+    if taken_win is .Some(win) {
+        let mut_win: et_core.output_window.OutputWindow = move win
+        let payload: u64 = et_core.output_window.unacknowledged_payload(
+            bl.acknowledged,
+            bl.unacknowledged_bytes,
+            writer_seq,
+        )
+        let blocked_until: Option<u64> = mut_win.blocked(bl.acknowledged, payload, now_ns)
+        c.output_window = .Some(move mut_win)
+        return blocked_until
+    }
+    .None
+}
+
+pub fn Connection.keepalive_ack(c: Connection) -> [u8; 8] {
+    et_core.keepalive.encode_ack(c.reader_sequence())
+}
+
+pub fn Connection.next_keepalive_ack(
+    mut c: Connection,
+    side: et_core.keepalive.AckSide,
+    volume: bool,
+) -> Option<[u8; 8]> {
+    let (seq, data_seq): (i64, i64) = std.sync.Shared.with_mutex(c.reader, { mut br =>
+        (br.sequence(), br.data_sequence())
+    })
+    let peer_acks: bool = c.writer.delivery_backlog().is_some()
+    c.acks.next(et_core.keepalive.AckQuery {
+        side,
+        sequence: seq,
+        data_sequence: data_seq,
+        peer_acknowledges: peer_acks,
+        volume,
+    })
+}
+
+// ── Socket buffering & tuning ────────────────────────────────────────────────
+
+/// Bound kernel send queue so interactive interrupts (Ctrl+C) drop unsent output quickly.
+pub fn Connection.minimize_output_buffering(
+    mut c: Connection,
+) needs { std.os.Libc, et_sys.posix.EtSys } fails { ConnError } {
+    c.live_write_timeout_ns = FLOW_CONTROL_LIVE_WRITE_TIMEOUT_NS
+    c.peer_silence_ns = .Some(FLOW_CONTROL_PEER_SILENCE_NS)
+    if c.fd < 0i32 {
+        fail ConnError.NotConnected
+    }
+    let buf_bytes: i32 = if std.os.linux() {
+        let lowat_res: Result<(), et_sys.posix.SysError> =
+            try et_sys.posix.set_tcp_notsent_lowat(c.fd, OUTPUT_NOTSENT_LOWAT_BYTES)
+        match lowat_res {
+            .Ok(_) => {},
+            .Err(e) => {
+                if e.errno_code != std.os.ENOPROTOOPT {
+                    fail ConnError.Sys { err: e }
+                }
+            }
+        }
+        let force_res: Result<(), et_sys.posix.SysError> =
+            try et_sys.posix.set_sndbuf_force(c.fd, FLOW_CONTROL_SOCKET_BUFFER_BYTES)
+        match force_res {
+            .Ok(_) => return,
+            .Err(e) => {
+                if e.errno_code != std.os.EPERM {
+                    fail ConnError.Sys { err: e }
+                }
+            }
+        }
+        FLOW_CONTROL_SOCKET_BUFFER_BYTES
+    } else {
+        FLOW_CONTROL_SOCKET_BUFFER_FALLBACK_BYTES
+    }
+    try {
+        et_net.set_sockopt_raw(c.fd, std.os.SOL_SOCKET, std.os.SO_SNDBUF, buf_bytes)?
+    } catch {
+        e => fail ConnError.Os { err: e }
+    }
+}
+
+/// Shrink both socket buffers and `TCP_NOTSENT_LOWAT` for deterministic backpressure tests.
+pub fn Connection.shrink_transport_window_for_tests(
+    c: Connection,
+    bytes: i32,
+) needs { std.os.Libc, et_sys.posix.EtSys } fails { ConnError } {
+    if c.fd < 0i32 {
+        fail ConnError.NotConnected
+    }
+    try {
+        et_net.set_sockopt_raw(c.fd, std.os.SOL_SOCKET, std.os.SO_SNDBUF, bytes)?
+        et_net.set_sockopt_raw(c.fd, std.os.SOL_SOCKET, std.os.SO_RCVBUF, bytes)?
+    } catch {
+        e => fail ConnError.Os { err: e }
+    }
+    if std.os.linux() {
+        let _lowat: Result<(), et_sys.posix.SysError> =
+            try et_sys.posix.set_tcp_notsent_lowat(c.fd, bytes.to_u32())
+    }
+}
+
+// ── Reconnect & Recovery Handshake ───────────────────────────────────────────
+
+priv fn decode_varint_u64(bytes: [u8]) -> Option<(u64, u64)> {
+    let value: u64 = 0u64
+    let idx: u64 = 0u64
+    let limit: u64 = std.num.min<u64>(bytes.len, 10u64)
+    while idx < limit {
+        let b: u8 = bytes[idx]
+        if idx == 9u64 && b > 1u8 {
+            return .None
+        }
+        value = value | ((b & 0x7fu8).to_u64() << (idx * 7u64))
+        if (b & 0x80u8) == 0u8 {
+            return .Some((value, idx + 1u64))
+        }
+        idx += 1u64
+    }
+    .None
+}
+
+/// Strictly validate raw `CatchupBuffer` protobuf bytes before decoding:
+/// only field 1 (`0x0a`), non-empty entries, and bounded entry count.
+pub fn validate_catchup_encoding(encoded: [u8]) fails { ConnError } {
+    let offset: u64 = 0u64
+    let entries: u64 = 0u64
+    let max_entries: u64 =
+        et_core.backed_writer.MAX_BACKUP_PACKETS + et_core.backed_writer.MAX_DISCONNECT_PACKETS
+    while offset < encoded.len {
+        if encoded[offset] != 0x0au8 {
+            fail ConnError.InvalidCatchup
+        }
+        offset += 1u64
+        let .Some((entry_len, consumed)) = decode_varint_u64(encoded[offset..encoded.len]) else {
+            fail ConnError.InvalidCatchup
+        }
+        offset += consumed
+        if entry_len == 0u64 {
+            fail ConnError.InvalidCatchup
+        }
+        entries += 1u64
+        if entries > max_entries {
+            fail ConnError.InvalidCatchup
+        }
+        if entry_len > encoded.len - offset {
+            fail ConnError.InvalidCatchup
+        }
+        offset += entry_len
+    }
+}
+
+priv fn bytes_eq_arr32(opt_vec: Option<Vec<u8>>, expected: [u8; 32]) -> bool {
+    let .Some(v) = opt_vec else { return false }
+    if v.len() != 32u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if v[i] != expected[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn vec_from_arr32(arr: [u8; 32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(32u64)
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out.push(arr[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn Connection.exchange_recovery(
+    c: Connection,
+    deadline_ns: u64,
+    exchange: RecoveryExchange,
+) -> et_core.proto.CatchupBuffer needs { std.os.Libc } fails { ConnError } {
+    if c.fd < 0i32 {
+        fail ConnError.NotConnected
+    }
+    let resetting: bool = exchange.reset_salt.is_some()
+    let local_seq: i64 = if resetting { 0i64 } else { c.reader_sequence() }
+    if local_seq < 0i64 || local_seq > 2_147_483_647i64 {
+        fail ConnError.SequenceOutOfRange { seq: local_seq }
+    }
+    let reset_flag: Option<bool> = if resetting { .Some(true) } else { .None }
+    let salt_field: Option<Vec<u8>> = match exchange.reset_salt {
+        .Some(arr) => .Some(vec_from_arr32(arr)),
+        .None => .None,
+    }
+    let local_header: et_core.proto.SequenceHeader = et_core.proto.SequenceHeader {
+        sequence_number: .Some(local_seq.to_i32()),
+        reset: reset_flag,
+        reset_salt: move salt_field,
+    }
+    try {
+        et_net.framing_io.write_sequence_header_deadline(
+            c.fd,
+            local_header,
+            et_net.handshake.MAX_HANDSHAKE_PROTO_LEN,
+            deadline_ns,
+        )?
+    } catch {
+        e => fail ConnError.Framing { err: e }
+    }
+    let remote: et_core.proto.SequenceHeader = try {
+        et_net.framing_io.read_sequence_header_deadline(
+            c.fd,
+            et_net.handshake.MAX_HANDSHAKE_PROTO_LEN,
+            deadline_ns,
+        )?
+    } catch {
+        e => fail ConnError.Framing { err: e }
+    }
+
+    if exchange.reset_salt is .Some(salt) {
+        let remote_reset: bool = match remote.reset {
+            .Some(v) => v,
+            .None => false,
+        }
+        if !remote_reset || !bytes_eq_arr32(remote.reset_salt, salt) {
+            fail ConnError.InvalidReset
+        }
+        let empty: et_core.proto.CatchupBuffer = et_core.proto.CatchupBuffer {}
+        let encoded: Vec<u8> = if exchange.read_peer_catchup_first {
+            let raw: Vec<u8> = try {
+                et_net.framing_io.read_frame_limited_deadline(
+                    c.fd,
+                    MAX_RECOVERY_PROTO_LEN,
+                    deadline_ns,
+                )?
+            } catch {
+                e => fail ConnError.Framing { err: e }
+            }
+            try {
+                et_net.framing_io.write_catchup_buffer_deadline(
+                    c.fd,
+                    empty,
+                    MAX_RECOVERY_PROTO_LEN,
+                    deadline_ns,
+                )?
+            } catch {
+                e => fail ConnError.Framing { err: e }
+            }
+            move raw
+        } else {
+            try {
+                et_net.framing_io.write_catchup_buffer_deadline(
+                    c.fd,
+                    empty,
+                    MAX_RECOVERY_PROTO_LEN,
+                    deadline_ns,
+                )?
+            } catch {
+                e => fail ConnError.Framing { err: e }
+            }
+            try {
+                et_net.framing_io.read_frame_limited_deadline(
+                    c.fd,
+                    MAX_RECOVERY_PROTO_LEN,
+                    deadline_ns,
+                )?
+            } catch {
+                e => fail ConnError.Framing { err: e }
+            }
+        }
+        if encoded.len() == 0u64 {
+            return et_core.proto.CatchupBuffer {}
+        }
+        validate_catchup_encoding(encoded)?
+        let decoded: Result<et_core.proto.CatchupBuffer, et_core.wire.WireError> =
+            try et_core.proto.CatchupBuffer.decode(encoded)
+        return match move decoded {
+            .Ok(cb) => move cb,
+            .Err(e) => fail ConnError.Wire { err: e },
+        }
+    }
+
+    let unexpected_reset: bool = match remote.reset {
+        .Some(v) => v,
+        .None => false,
+    }
+    let unexpected_salt: bool = match remote.reset_salt {
+        .Some(s) => s.len() > 0u64,
+        .None => false,
+    }
+    if unexpected_reset || unexpected_salt {
+        fail ConnError.InvalidReset
+    }
+    let remote_seq: i64 = match remote.sequence_number {
+        .Some(s) => {
+            if s < 0i32 {
+                fail ConnError.InvalidRecoverySequence { seq: .Some(s) }
+            }
+            s.to_i64()
+        }
+        .None => fail ConnError.InvalidRecoverySequence { seq: .None },
+    }
+    let local_catchup_buf: Vec<Vec<u8>> = try {
+        c.writer.recover(remote_seq)?
+    } catch {
+        e => fail ConnError.Recover { err: e }
+    }
+    let catchup: et_core.proto.CatchupBuffer = et_core.proto.CatchupBuffer {
+        buffer: move local_catchup_buf,
+    }
+    let encoded: Vec<u8> = if exchange.read_peer_catchup_first {
+        let raw: Vec<u8> = try {
+            et_net.framing_io.read_frame_limited_deadline(
+                c.fd,
+                MAX_RECOVERY_PROTO_LEN,
+                deadline_ns,
+            )?
+        } catch {
+            e => fail ConnError.Framing { err: e }
+        }
+        try {
+            et_net.framing_io.write_catchup_buffer_deadline(
+                c.fd,
+                catchup,
+                MAX_RECOVERY_PROTO_LEN,
+                deadline_ns,
+            )?
+        } catch {
+            e => fail ConnError.Framing { err: e }
+        }
+        move raw
+    } else {
+        try {
+            et_net.framing_io.write_catchup_buffer_deadline(
+                c.fd,
+                catchup,
+                MAX_RECOVERY_PROTO_LEN,
+                deadline_ns,
+            )?
+        } catch {
+            e => fail ConnError.Framing { err: e }
+        }
+        try {
+            et_net.framing_io.read_frame_limited_deadline(
+                c.fd,
+                MAX_RECOVERY_PROTO_LEN,
+                deadline_ns,
+            )?
+        } catch {
+            e => fail ConnError.Framing { err: e }
+        }
+    }
+    validate_catchup_encoding(encoded)?
+    let decoded: Result<et_core.proto.CatchupBuffer, et_core.wire.WireError> =
+        try et_core.proto.CatchupBuffer.decode(encoded)
+    match move decoded {
+        .Ok(cb) => move cb,
+        .Err(e) => fail ConnError.Wire { err: e },
+    }
+}
+
+/// Snapshot writer/reader replay state onto `new_stream` without network I/O so recovery
+/// can run outside any session mutex.
+pub fn Connection.prepare_recovery_candidate(
+    c: Connection,
+    move new_stream: std.os.Fd,
+) -> Connection needs { std.os.Libc, et_sys.posix.EtSys } {
+    c.prepare_recovery_candidate_raw(std.os.into_raw(move new_stream))
+}
+
+pub fn Connection.prepare_recovery_candidate_raw(
+    c: Connection,
+    new_fd: i32,
+) -> Connection needs { std.os.Libc, et_sys.posix.EtSys } {
+    configure_stream_fd(new_fd)
+    let reader_clone: et_core.backed_reader.BackedReader =
+        std.sync.Shared.with_mutex(c.reader, { mut br => br.clone() })
+    let next_win: Option<et_core.output_window.OutputWindow> = match c.output_window {
+        .Some(w) => .Some(w.for_new_transport()),
+        .None => .None,
+    }
+    let cand: Connection = Connection {
+        fd: new_fd,
+        writer: c.writer.clone(),
+        reader: std.sync.Shared.new_mutex(move reader_clone),
+        live_write_timeout_ns: c.live_write_timeout_ns,
+        peer_silence_ns: c.peer_silence_ns,
+        pending_live: .None,
+        acks: et_core.keepalive.AckSchedule.new(),
+        output_window: move next_win,
+    }
+    cand.disconnect()
+    move cand
+}
+
+/// Run the sequence exchange, catchup transfer, and stream revive on a recovery candidate.
+/// Returns the number of peer catchup packets revived.
+pub fn Connection.run_recovery_handshake(
+    mut c: Connection,
+    timeout_ns: u64,
+) -> u64 needs { std.os.Libc, et_sys.sodium.Sodium } fails { ConnError } {
+    c.run_recovery_handshake_with(timeout_ns, RecoveryExchange {})?
+}
+
+pub fn Connection.run_recovery_handshake_with(
+    mut c: Connection,
+    timeout_ns: u64,
+    exchange: RecoveryExchange,
+) -> u64 needs { std.os.Libc, et_sys.sodium.Sodium } fails { ConnError } {
+    let deadline_ns: u64 = et_net.deadline_after(std.perf.now_ns(), timeout_ns)
+    let cb_res: Result<et_core.proto.CatchupBuffer, ConnError> =
+        try c.exchange_recovery(deadline_ns, exchange)
+    let remote_catchup: et_core.proto.CatchupBuffer = match move cb_res {
+        .Ok(cb) => move cb,
+        .Err(e) => {
+            if c.fd >= 0i32 {
+                let _sd: Result<(), std.os.Errno> = try et_net.shutdown_both_raw(c.fd)
+            }
+            fail e
+        }
+    }
+    let catchup: Vec<Vec<u8>> = if exchange.reset_salt is .Some(salt) {
+        let r_reset: Result<(), et_core.crypto.ProofError> =
+            std.sync.Shared.with_mutex(c.reader, { mut br => try br.reset(salt) })
+        if r_reset.is_err() {
+            fail ConnError.InvalidReset
+        }
+        let w_reset: Result<(), et_core.crypto.ProofError> = try c.writer.reset(salt)
+        if w_reset.is_err() {
+            fail ConnError.InvalidReset
+        }
+        if c.output_window.is_some() {
+            c.output_window = .Some(et_core.output_window.OutputWindow.new())
+        }
+        Vec.new<Vec<u8>>()
+    } else {
+        move remote_catchup.buffer
+    }
+    let revived: u64 = catchup.len()
+    let rev_res: Result<(), et_core.backed_reader.ReadError> =
+        std.sync.Shared.with_mutex(c.reader, { mut br => try br.revive(catchup) })
+    match rev_res {
+        .Ok(_) => {},
+        .Err(e) => {
+            if c.fd >= 0i32 {
+                let _sd: Result<(), std.os.Errno> = try et_net.shutdown_both_raw(c.fd)
+            }
+            fail ConnError.Read { err: e }
+        }
+    }
+    c.writer.revive()
+    revived
+}
+
+/// Swap a verified recovery candidate into `c`, closing the old transport and releasing its reader.
+pub fn Connection.install_recovered(
+    mut c: Connection,
+    move candidate: Connection,
+) needs { std.os.Libc, et_sys.posix.EtSys } {
+    let old_fd: i32 = c.fd
+    c.fd = candidate.fd
+    c.writer = move candidate.writer
+    let old_reader: std.sync.Shared<std.sync.Mutex<et_core.backed_reader.BackedReader>> =
+        std.mem.replace<std.sync.Shared<std.sync.Mutex<et_core.backed_reader.BackedReader>>>(
+            mut c.reader,
+            move candidate.reader,
+        )
+    c.live_write_timeout_ns = candidate.live_write_timeout_ns
+    c.peer_silence_ns = candidate.peer_silence_ns
+    c.pending_live = move candidate.pending_live
+    c.acks = candidate.acks
+    c.output_window = move candidate.output_window
+    if old_fd >= 0i32 && old_fd != c.fd {
+        let _sd: Result<(), std.os.Errno> = try et_net.shutdown_both_raw(old_fd)
+        et_sys.posix.close_quiet(old_fd)
+    }
+    std.sync.Shared.release_mutex(move old_reader)
+}
+
+pub fn Connection.recover(
+    mut c: Connection,
+    move new_stream: std.os.Fd,
+) needs { std.os.Libc, et_sys.posix.EtSys, et_sys.sodium.Sodium } fails { ConnError } {
+    c.recover_with_exchange(move new_stream, DEFAULT_RECOVERY_TIMEOUT_NS, RecoveryExchange {})?
+}
+
+pub fn Connection.recover_with_timeout(
+    mut c: Connection,
+    move new_stream: std.os.Fd,
+    timeout_ns: u64,
+) needs { std.os.Libc, et_sys.posix.EtSys, et_sys.sodium.Sodium } fails { ConnError } {
+    c.recover_with_exchange(move new_stream, timeout_ns, RecoveryExchange {})?
+}
+
+pub fn Connection.recover_with_exchange(
+    mut c: Connection,
+    move new_stream: std.os.Fd,
+    timeout_ns: u64,
+    exchange: RecoveryExchange,
+) needs { std.os.Libc, et_sys.posix.EtSys, et_sys.sodium.Sodium } fails { ConnError } {
+    let candidate: Connection = c.prepare_recovery_candidate(move new_stream)
+    let hs_res: Result<u64, ConnError> =
+        try candidate.run_recovery_handshake_with(timeout_ns, exchange)
+    match hs_res {
+        .Ok(_) => c.install_recovered(move candidate),
+        .Err(e) => {
+            candidate.close()
+            fail e
+        }
+    }
+}
+
+/// Run a reset-salt recovery exchange in place on the socket this connection already owns.
+pub fn Connection.establish_reset(
+    mut c: Connection,
+    timeout_ns: u64,
+    exchange: RecoveryExchange,
+) needs { std.os.Libc, et_sys.sodium.Sodium } fails { ConnError } {
+    let .Some(salt) = exchange.reset_salt else {
+        fail ConnError.InvalidReset
+    }
+    c.disconnect()
+    c.acks = et_core.keepalive.AckSchedule.new()
+    let deadline_ns: u64 = et_net.deadline_after(std.perf.now_ns(), timeout_ns)
+    let cb_res: Result<et_core.proto.CatchupBuffer, ConnError> =
+        try c.exchange_recovery(deadline_ns, exchange)
+    let remote_catchup: et_core.proto.CatchupBuffer = match move cb_res {
+        .Ok(cb) => move cb,
+        .Err(e) => {
+            if c.fd >= 0i32 {
+                let _sd: Result<(), std.os.Errno> = try et_net.shutdown_both_raw(c.fd)
+            }
+            fail e
+        }
+    }
+    if remote_catchup.buffer.len() != 0u64 {
+        fail ConnError.InvalidCatchup
+    }
+    let r_reset: Result<(), et_core.crypto.ProofError> =
+        std.sync.Shared.with_mutex(c.reader, { mut br => try br.reset(salt) })
+    if r_reset.is_err() {
+        fail ConnError.InvalidReset
+    }
+    let w_reset: Result<(), et_core.crypto.ProofError> = try c.writer.reset(salt)
+    if w_reset.is_err() {
+        fail ConnError.InvalidReset
+    }
+    if c.output_window.is_some() {
+        c.output_window = .Some(et_core.output_window.OutputWindow.new())
+    }
+    let rev_res: Result<(), et_core.backed_reader.ReadError> =
+        std.sync.Shared.with_mutex(c.reader, { mut br =>
+            try br.revive(Vec.new<Vec<u8>>())
+        })
+    match rev_res {
+        .Ok(_) => {},
+        .Err(e) => fail ConnError.Read { err: e },
+    }
+    c.writer.revive()
+}
+
+/// Wait for one live encrypted packet on the revived stream and requeue it for the session loop.
+/// Successfully decrypting a packet proves the peer holds the session key.
+pub fn Connection.authenticate_peer(
+    mut c: Connection,
+    timeout_ns: u64,
+) needs { std.os.Libc, et_sys.sodium.Sodium } fails { ConnError } {
+    let deadline_ns: u64 = et_net.deadline_after(std.perf.now_ns(), timeout_ns)
+    while true {
+        let fd: i32 = c.fd
+        let pop_res: Result<Option<et_core.packet.Packet>, ConnError> =
+            std.sync.Shared.with_mutex(c.reader, { mut br =>
+                let item_res: Result<et_core.backed_reader.ReadItem, et_core.backed_reader.ReadError> =
+                    try br.pop_live()
+                match move item_res {
+                    .Ok(.Packet { packet }) => .Ok(.Some(move packet)),
+                    .Ok(.NeedMore) => {
+                        let buf_slice: [u8] = br.prepare_socket_read()
+                        let n_res: Result<u64, std.os.Errno> = try et_net.recv_raw(fd, mut buf_slice)
+                        match n_res {
+                            .Ok(0u64) => .Err(ConnError.Eof),
+                            .Ok(count) => {
+                                br.commit_socket_read(count)
+                                match try br.pop_live() {
+                                    .Ok(.Packet { packet }) => .Ok(.Some(move packet)),
+                                    .Ok(.NeedMore) => .Ok(.None),
+                                    .Err(e) => .Err(ConnError.Read { err: e }),
+                                }
+                            }
+                            .Err(e) => {
+                                if et_net.errno_is_wouldblock(e) || et_net.errno_is_interrupted(e) {
+                                    .Ok(.None)
+                                } else {
+                                    .Err(ConnError.Os { err: e })
+                                }
+                            }
+                        }
+                    }
+                    .Err(e) => .Err(ConnError.Read { err: e }),
+                }
+            })
+        match move pop_res {
+            .Ok(.Some(pkt)) => {
+                std.sync.Shared.with_mutex(c.reader, { mut br => br.unread(move pkt) })
+                return
+            }
+            .Ok(.None) => {}
+            .Err(e) => {
+                c.disconnect()
+                fail e
+            }
+        }
+        if std.perf.now_ns() >= deadline_ns {
+            c.disconnect()
+            fail ConnError.TimedOut
+        }
+        let poll_res: Result<et_net.PollWaitResult, std.os.Errno> =
+            try et_net.poll_fd_until(c.fd, std.os.POLLIN, deadline_ns)
+        match poll_res {
+            .Ok(.Ready { revents: _ }) => {}
+            .Ok(.TimedOut) => {
+                c.disconnect()
+                fail ConnError.TimedOut
+            }
+            .Err(e) => {
+                c.disconnect()
+                fail ConnError.Os { err: e }
+            }
+        }
+    }
+}

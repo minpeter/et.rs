@@ -1,0 +1,1399 @@
+/// Local IPC between `etserver` and `etterminal`:
+/// - Persistent 64 KiB buffered streaming decoder (`BufferedLocalDecoder`, 1 `read()` per batch)
+/// - Single-write & scatter-gather vectored encoders (`TerminalBufferFrame`, `RouterHead`)
+/// - Upstream & legacy `RouterFraming` (`RouterStreamDecoder`)
+/// - `TERMINAL_SOCKET_CONNECT` (#934) `SCM_RIGHTS` fd passing helpers
+/// - Secure `0600`/`0700` Unix domain socket listener & kernel `SO_PEERCRED` verification
+/// - Registration acknowledgement capability sidecar
+namespace et_net.local_ipc
+
+pub const MAX_LOCAL_PACKET_LEN: u64 = 128u64 * 1024u64 * 1024u64
+pub const MAX_REGISTRATION_LEN: u64 = 4096u64
+pub const REGISTRATION_STATUS: u8 = 254u8
+pub const STARTUP_STATUS: u8 = 255u8
+pub const MAX_STATUS_MESSAGE: u64 = 8u64 * 1024u64
+pub const FLOW_CONTROL_SEND_BUFFER_BYTES: i32 = 64i32 * 1024i32
+pub const LOCAL_READ_BUFFER_CAP: u64 = 64u64 * 1024u64
+pub const SOCKET_CONNECT: u8 = 13u8
+pub const MAX_PENDING_REQUESTS: u64 = 64u64
+pub const SOCKET_CONNECT_TIMEOUT_NS: u64 = 5_000_000_000u64
+
+priv const PREFIX_LEN: u64 = 8u64
+priv const UPSTREAM_ROUTER_STREAM: u8 = 1u8
+priv const ROUTER_HEAD_MAX: u64 = 10u64
+priv const TERMINAL_FRAME_HEAD_MAX: u64 = 21u64
+priv const SUN_PATH_MAX_LEN: u64 = 108u64
+priv const REGISTRATION_ACK_CAPABILITY: str = "et-registration-ack-v1"
+
+@derive(std.Eq, std.Show, Copy)
+pub enum LocalPacketError {
+    Os { err: std.os.Errno },
+    Sys { err: et_sys.posix.SysError },
+    Io { kind: std.sys.IoKind },
+    Eof,
+    TimedOut,
+    WriteZero,
+    TruncatedPrefix,
+    TruncatedPayload,
+    NegativeLength,
+    FrameTooLarge { length: i64, limit: u64 },
+    MalformedPacket { err: et_core.packet.PacketError },
+    InvalidRouterMessage { header: u8 },
+    InvalidStatus,
+    InvalidPath,
+    PeerRejected,
+    ProtocolError,
+    LengthMismatch,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum RouterFraming {
+    Upstream,
+    Packets,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct PeerCreds {
+    pub uid: u32,
+    pub gid: u32,
+    pub pid: Option<i32>,
+}
+
+/// Wire prefix preceding one router message payload.
+@derive(std.Eq, Copy)
+pub struct RouterHead {
+    priv bytes: [u8; 10],
+    priv len: u64,
+}
+
+priv fn parse_i64_le_len(buf: [u8], limit: u64) -> u64 fails { LocalPacketError } {
+    if buf.len < PREFIX_LEN {
+        fail LocalPacketError.TruncatedPrefix
+    }
+    let raw: u64 = buf[0].to_u64()
+        | (buf[1].to_u64() << 8u64)
+        | (buf[2].to_u64() << 16u64)
+        | (buf[3].to_u64() << 24u64)
+        | (buf[4].to_u64() << 32u64)
+        | (buf[5].to_u64() << 40u64)
+        | (buf[6].to_u64() << 48u64)
+        | (buf[7].to_u64() << 56u64)
+    let len: i64 = raw.to_i64()
+    if len < 0i64 {
+        fail LocalPacketError.NegativeLength
+    }
+    let ulen: u64 = len.to_u64()
+    if ulen > limit {
+        fail LocalPacketError.FrameTooLarge { length: len, limit }
+    }
+    ulen
+}
+
+priv fn write_i64_le_into(mut dst: [u8], value: i64) {
+    let raw: u64 = value.to_u64()
+    dst[0] = (raw & 0xffu64).to_u8()
+    dst[1] = ((raw >> 8u64) & 0xffu64).to_u8()
+    dst[2] = ((raw >> 16u64) & 0xffu64).to_u8()
+    dst[3] = ((raw >> 24u64) & 0xffu64).to_u8()
+    dst[4] = ((raw >> 32u64) & 0xffu64).to_u8()
+    dst[5] = ((raw >> 40u64) & 0xffu64).to_u8()
+    dst[6] = ((raw >> 48u64) & 0xffu64).to_u8()
+    dst[7] = ((raw >> 56u64) & 0xffu64).to_u8()
+}
+
+priv fn is_upstream_proto_header(header: u8) -> bool {
+    header == et_core.proto.TerminalPacketType.TerminalBuffer.to_u8()
+        || header == et_core.proto.TerminalPacketType.TerminalInfo.to_u8()
+}
+
+priv fn is_upstream_close_header(header: u8) -> bool {
+    header == et_core.proto.TerminalPacketType.TerminalClose.to_u8()
+}
+
+pub fn RouterHead.new(
+    header: u8,
+    payload_len: u64,
+    framing: RouterFraming,
+) -> RouterHead fails { LocalPacketError } {
+    let max_payload: u64 = match framing {
+        .Packets => MAX_LOCAL_PACKET_LEN - et_core.packet.HEADER_LEN,
+        .Upstream => MAX_LOCAL_PACKET_LEN,
+    }
+    if payload_len > max_payload {
+        fail LocalPacketError.FrameTooLarge {
+            length: payload_len.to_i64(),
+            limit: max_payload,
+        }
+    }
+    let bytes: [u8; 10] = [0u8; 10]
+    let len: u64 = match framing {
+        .Packets => {
+            let wire_len: i64 = (et_core.packet.HEADER_LEN + payload_len).to_i64()
+            write_i64_le_into(mut bytes[0u64..8u64], wire_len)
+            bytes[8] = 0u8
+            bytes[9] = header
+            ROUTER_HEAD_MAX
+        }
+        .Upstream => {
+            if is_upstream_close_header(header) && payload_len == 0u64 {
+                bytes[0] = header
+                1u64
+            } else if is_upstream_proto_header(header) {
+                bytes[0] = header
+                write_i64_le_into(mut bytes[1u64..9u64], payload_len.to_i64())
+                9u64
+            } else {
+                fail LocalPacketError.InvalidRouterMessage { header }
+            }
+        }
+    }
+    RouterHead { bytes, len }
+}
+
+pub fn RouterHead.len(h: RouterHead) -> u64 {
+    h.len
+}
+
+pub fn RouterHead.to_vec(h: RouterHead) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(h.len)
+    let i: u64 = 0u64
+    while i < h.len {
+        out.push(h.bytes[i])
+        i += 1u64
+    }
+    out
+}
+
+/// Encode one local packet `[8B LE len][1B encrypted][1B header][payload]` into one buffer.
+pub fn encode_local_packet(
+    packet: et_core.packet.Packet,
+) -> Vec<u8> fails { LocalPacketError } {
+    let wire_len: u64 = packet.wire_len()
+    if wire_len > MAX_LOCAL_PACKET_LEN {
+        fail LocalPacketError.FrameTooLarge {
+            length: wire_len.to_i64(),
+            limit: MAX_LOCAL_PACKET_LEN,
+        }
+    }
+    let frame: Vec<u8> = Vec.with_capacity<u8>(PREFIX_LEN + wire_len)
+    frame.push_u64_le(wire_len)
+    frame.push(if packet.is_encrypted() { 1u8 } else { 0u8 })
+    frame.push(packet.header())
+    frame.push_bytes(packet.payload())
+    frame
+}
+
+priv fn write_all_local(
+    fd: i32,
+    bytes: [u8],
+    deadline_ns: Option<u64>,
+) needs { std.os.Libc } fails { LocalPacketError } {
+    let offset: u64 = 0u64
+    while offset < bytes.len {
+        if deadline_ns is .Some(dl) {
+            if std.perf.now_ns() >= dl {
+                fail LocalPacketError.TimedOut
+            }
+        }
+        let n_res: Result<u64, std.os.Errno> =
+            try et_net.send_raw(fd, bytes[offset..bytes.len])
+        match n_res {
+            .Ok(0u64) => fail LocalPacketError.WriteZero,
+            .Ok(n) => offset += n,
+            .Err(e) => {
+                if et_net.errno_is_interrupted(e) {
+                    continue
+                }
+                if et_net.errno_is_wouldblock(e) {
+                    let wait_dl: u64 = match deadline_ns {
+                        .Some(dl) => dl,
+                        .None => et_net.deadline_after(std.perf.now_ns(), 3_600_000_000_000u64),
+                    }
+                    let poll_res: Result<et_net.PollWaitResult, std.os.Errno> =
+                        try et_net.poll_fd_until(fd, std.os.POLLOUT, wait_dl)
+                    match poll_res {
+                        .Ok(.Ready { revents: _ }) => continue,
+                        .Ok(.TimedOut) => {
+                            if deadline_ns.is_some() {
+                                fail LocalPacketError.TimedOut
+                            }
+                            continue
+                        }
+                        .Err(pe) => fail LocalPacketError.Os { err: pe },
+                    }
+                }
+                fail LocalPacketError.Os { err: e }
+            }
+        }
+    }
+}
+
+/// Write one local packet in a single coalesced write, handling `WouldBlock` via `poll(POLLOUT)`.
+pub fn write_local_packet(
+    fd: i32,
+    packet: et_core.packet.Packet,
+) needs { std.os.Libc } fails { LocalPacketError } {
+    let frame: Vec<u8> = encode_local_packet(packet)?
+    write_all_local(fd, frame, .None)?
+}
+
+pub fn write_local_packet_deadline(
+    fd: i32,
+    packet: et_core.packet.Packet,
+    deadline_ns: u64,
+) needs { std.os.Libc } fails { LocalPacketError } {
+    let frame: Vec<u8> = encode_local_packet(packet)?
+    write_all_local(fd, frame, .Some(deadline_ns))?
+}
+
+/// Write one router message under either `RouterFraming.Upstream` or `RouterFraming.Packets`.
+pub fn write_router_message(
+    fd: i32,
+    packet: et_core.packet.Packet,
+    framing: RouterFraming,
+) needs { std.os.Libc } fails { LocalPacketError } {
+    write_router_message_opt_deadline(fd, packet, framing, .None)?
+}
+
+pub fn write_router_message_deadline(
+    fd: i32,
+    packet: et_core.packet.Packet,
+    framing: RouterFraming,
+    deadline_ns: u64,
+) needs { std.os.Libc } fails { LocalPacketError } {
+    write_router_message_opt_deadline(fd, packet, framing, .Some(deadline_ns))?
+}
+
+priv fn write_router_message_opt_deadline(
+    fd: i32,
+    packet: et_core.packet.Packet,
+    framing: RouterFraming,
+    deadline_ns: Option<u64>,
+) needs { std.os.Libc } fails { LocalPacketError } {
+    let payload: [u8] = packet.payload()
+    let head: RouterHead = RouterHead.new(packet.header(), payload.len, framing)?
+    let head_vec: Vec<u8> = head.to_vec()
+    if payload.len == 0u64 {
+        write_all_local(fd, head_vec, deadline_ns)?
+        return
+    }
+    if payload.len <= LOCAL_READ_BUFFER_CAP {
+        let frame: Vec<u8> = Vec.with_capacity<u8>(head_vec.len() + payload.len)
+        frame.push_bytes(head_vec)
+        frame.push_bytes(payload)
+        write_all_local(fd, frame, deadline_ns)?
+        return
+    }
+    // Large message: vectored head + payload to avoid copying megabytes.
+    let head_len: u64 = head_vec.len()
+    let total: u64 = head_len + payload.len
+    let sent: u64 = 0u64
+    while sent < total {
+        if deadline_ns is .Some(dl) {
+            if std.perf.now_ns() >= dl {
+                fail LocalPacketError.TimedOut
+            }
+        }
+        let n_res: Result<u64, std.os.Errno> = if sent < head_len {
+            try et_net.send_vectored2_raw(fd, head_vec.view_range(sent, head_len), payload)
+        } else {
+            try et_net.send_raw(fd, payload[sent - head_len..payload.len])
+        }
+        match n_res {
+            .Ok(0u64) => fail LocalPacketError.WriteZero,
+            .Ok(n) => sent += n,
+            .Err(e) => {
+                if et_net.errno_is_interrupted(e) {
+                    continue
+                }
+                if et_net.errno_is_wouldblock(e) {
+                    let wait_dl: u64 = match deadline_ns {
+                        .Some(dl) => dl,
+                        .None => et_net.deadline_after(std.perf.now_ns(), 3_600_000_000_000u64),
+                    }
+                    let poll_res: Result<et_net.PollWaitResult, std.os.Errno> =
+                        try et_net.poll_fd_until(fd, std.os.POLLOUT, wait_dl)
+                    match poll_res {
+                        .Ok(.Ready { revents: _ }) => continue,
+                        .Ok(.TimedOut) => {
+                            if deadline_ns.is_some() {
+                                fail LocalPacketError.TimedOut
+                            }
+                            continue
+                        }
+                        .Err(pe) => fail LocalPacketError.Os { err: pe },
+                    }
+                }
+                fail LocalPacketError.Os { err: e }
+            }
+        }
+    }
+}
+
+// ── Zero-copy vectored TerminalBufferFrame ───────────────────────────────────
+
+/// One framed local `TERMINAL_BUFFER` packet sent via scatter-gather `send_vectored2_raw`
+/// without copying the caller's output slice into an intermediate buffer.
+@derive(Copy)
+pub struct TerminalBufferFrame {
+    priv head: [u8; 21],
+    priv head_len: u64,
+    priv output_len: u64,
+    priv is_stderr: bool,
+    priv written: u64,
+}
+
+priv fn write_varint_into(value: u64, mut out: [u8; 10]) -> u64 {
+    let v: u64 = value
+    let len: u64 = 0u64
+    while v >= 0x80u64 {
+        out[len] = ((v & 0x7fu64) | 0x80u64).to_u8()
+        v = v >> 7u64
+        len += 1u64
+    }
+    out[len] = v.to_u8()
+    len + 1u64
+}
+
+pub fn TerminalBufferFrame.new(
+    output_len: u64,
+    is_stderr: bool,
+) -> TerminalBufferFrame fails { LocalPacketError } {
+    if output_len > MAX_LOCAL_PACKET_LEN {
+        fail LocalPacketError.FrameTooLarge {
+            length: output_len.to_i64(),
+            limit: MAX_LOCAL_PACKET_LEN,
+        }
+    }
+    let varint: [u8; 10] = [0u8; 10]
+    let v_len: u64 = write_varint_into(output_len, mut varint)
+    let suffix_len: u64 = if is_stderr { 2u64 } else { 0u64 }
+    let payload_len: u64 = if output_len == 0u64 {
+        suffix_len
+    } else {
+        1u64 + v_len + output_len + suffix_len
+    }
+    let wire_len: u64 = et_core.packet.HEADER_LEN + payload_len
+    if wire_len > MAX_LOCAL_PACKET_LEN {
+        fail LocalPacketError.FrameTooLarge {
+            length: wire_len.to_i64(),
+            limit: MAX_LOCAL_PACKET_LEN,
+        }
+    }
+    let head: [u8; 21] = [0u8; 21]
+    write_i64_le_into(mut head[0u64..8u64], wire_len.to_i64())
+    head[8] = 0u8
+    head[9] = et_core.proto.TerminalPacketType.TerminalBuffer.to_u8()
+    let head_len: u64 = if output_len == 0u64 {
+        10u64
+    } else {
+        head[10] = 0x0au8
+        let i: u64 = 0u64
+        while i < v_len {
+            head[11u64 + i] = varint[i]
+            i += 1u64
+        }
+        11u64 + v_len
+    }
+    TerminalBufferFrame {
+        head,
+        head_len,
+        output_len,
+        is_stderr,
+        written: 0u64,
+    }
+}
+
+pub fn TerminalBufferFrame.total_len(f: TerminalBufferFrame) -> u64 {
+    let suffix_len: u64 = if f.is_stderr { 2u64 } else { 0u64 }
+    f.head_len + f.output_len + suffix_len
+}
+
+pub fn TerminalBufferFrame.is_complete(f: TerminalBufferFrame) -> bool {
+    f.written == f.total_len()
+}
+
+pub fn TerminalBufferFrame.is_started(f: TerminalBufferFrame) -> bool {
+    f.written != 0u64
+}
+
+/// Issue one non-blocking vectored write for the unsent remainder of this frame.
+/// Returns `0` when the underlying socket returns `WouldBlock`.
+pub fn TerminalBufferFrame.write_some(
+    mut f: TerminalBufferFrame,
+    fd: i32,
+    output: [u8],
+) -> u64 needs { std.os.Libc } fails { LocalPacketError } {
+    if output.len != f.output_len {
+        fail LocalPacketError.LengthMismatch
+    }
+    if f.is_complete() {
+        return 0u64
+    }
+    let suffix: [u8; 2] = [0x10u8, 0x01u8]
+    let suffix_len: u64 = if f.is_stderr { 2u64 } else { 0u64 }
+    let head_end: u64 = f.head_len
+    let body_end: u64 = head_end + f.output_len
+    let n_res: Result<u64, std.os.Errno> = if f.written < head_end {
+        if f.output_len > 0u64 {
+            try et_net.send_vectored2_raw(fd, f.head[f.written..head_end], output)
+        } else {
+            try et_net.send_vectored2_raw(fd, f.head[f.written..head_end], suffix[0u64..suffix_len])
+        }
+    } else if f.written < body_end {
+        let off: u64 = f.written - head_end
+        try et_net.send_vectored2_raw(fd, output[off..f.output_len], suffix[0u64..suffix_len])
+    } else {
+        let off: u64 = f.written - body_end
+        try et_net.send_raw(fd, suffix[off..suffix_len])
+    }
+    match n_res {
+        .Ok(0u64) => fail LocalPacketError.WriteZero,
+        .Ok(n) => {
+            f.written += n
+            n
+        }
+        .Err(e) => {
+            if et_net.errno_is_wouldblock(e) || et_net.errno_is_interrupted(e) {
+                return 0u64
+            }
+            fail LocalPacketError.Os { err: e }
+        }
+    }
+}
+
+/// Write a complete `TerminalBuffer` packet using zero-copy vectored writes.
+pub fn write_terminal_buffer_vectored(
+    fd: i32,
+    output: [u8],
+    is_stderr: bool,
+    deadline_ns: Option<u64>,
+) needs { std.os.Libc } fails { LocalPacketError } {
+    let frame: TerminalBufferFrame = TerminalBufferFrame.new(output.len, is_stderr)?
+    while !frame.is_complete() {
+        if deadline_ns is .Some(dl) {
+            if std.perf.now_ns() >= dl {
+                fail LocalPacketError.TimedOut
+            }
+        }
+        let n: u64 = frame.write_some(fd, output)?
+        if n == 0u64 && !frame.is_complete() {
+            let wait_dl: u64 = match deadline_ns {
+                .Some(dl) => dl,
+                .None => et_net.deadline_after(std.perf.now_ns(), 3_600_000_000_000u64),
+            }
+            let poll_res: Result<et_net.PollWaitResult, std.os.Errno> =
+                try et_net.poll_fd_until(fd, std.os.POLLOUT, wait_dl)
+            match poll_res {
+                .Ok(.Ready { revents: _ }) => {}
+                .Ok(.TimedOut) => {
+                    if deadline_ns.is_some() {
+                        fail LocalPacketError.TimedOut
+                    }
+                }
+                .Err(e) => fail LocalPacketError.Os { err: e },
+            }
+        }
+    }
+}
+
+// ── Status & Registration Status Packets ─────────────────────────────────────
+
+pub fn status_packet(header: u8, error: Option<str>) -> et_core.packet.Packet {
+    let payload: Vec<u8> = Vec.new<u8>()
+    match error {
+        .None => payload.push(0u8),
+        .Some(msg) => {
+            payload.push(1u8)
+            let raw: [u8] = msg
+            let take: u64 = std.num.min<u64>(raw.len, MAX_STATUS_MESSAGE)
+            payload.push_bytes(raw[0u64..take])
+        }
+    }
+    et_core.packet.Packet.new(header, move payload)
+}
+
+/// Parse a local status packet. Returns `.Ok(.None)` for success, `.Ok(.Some(err_msg))`
+/// when the peer reported a structured error string, or fails `InvalidStatus` if malformed.
+pub fn parse_status(
+    packet: et_core.packet.Packet,
+    expected_header: u8,
+) -> Option<str> fails { LocalPacketError } {
+    if packet.is_encrypted() || packet.header() != expected_header {
+        fail LocalPacketError.InvalidStatus
+    }
+    let payload: [u8] = packet.payload()
+    if payload.len == 0u64 {
+        fail LocalPacketError.InvalidStatus
+    }
+    if payload[0] == 0u8 && payload.len == 1u64 {
+        return .None
+    }
+    if payload[0] == 1u8 && (payload.len - 1u64) <= MAX_STATUS_MESSAGE {
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(payload.len - 1u64)
+        b.push_bytes(payload[1u64..payload.len])
+        return .Some(b.into_str_lossy())
+    }
+    fail LocalPacketError.InvalidStatus
+}
+
+pub fn registration_status_packet(
+    framing: RouterFraming,
+    error: Option<str>,
+) -> et_core.packet.Packet {
+    if error is .Some(msg) {
+        return status_packet(REGISTRATION_STATUS, .Some(msg.clone()))
+    }
+    match framing {
+        .Packets => status_packet(REGISTRATION_STATUS, .None),
+        .Upstream => {
+            let p: Vec<u8> = [0u8, UPSTREAM_ROUTER_STREAM]
+            et_core.packet.Packet.new(REGISTRATION_STATUS, move p)
+        }
+    }
+}
+
+/// Parse a `REGISTRATION_STATUS` packet. Returns `Ok(framing)` on success, or fails
+/// `InvalidStatus` if the packet is malformed or carries a registration error.
+pub fn parse_registration_status(
+    packet: et_core.packet.Packet,
+) -> RouterFraming fails { LocalPacketError } {
+    let payload: [u8] = packet.payload()
+    if !packet.is_encrypted()
+        && packet.header() == REGISTRATION_STATUS
+        && payload.len == 2u64
+        && payload[0] == 0u8
+        && payload[1] == UPSTREAM_ROUTER_STREAM
+    {
+        return RouterFraming.Upstream
+    }
+    let err_opt: Option<str> = parse_status(packet, REGISTRATION_STATUS)?
+    if err_opt.is_some() {
+        fail LocalPacketError.InvalidStatus
+    }
+    RouterFraming.Packets
+}
+
+// ── Persistent 64 KiB Buffered Streaming Decoder (1 read() per batch) ────────
+
+/// Persistent streaming decoder with a reusable 64 KiB read buffer so one `read()`
+/// drains multiple queued local packets without per-packet allocations or 3 reads/packet.
+pub struct BufferedLocalDecoder {
+    priv max_packet_len: u64,
+    priv buf: Vec<u8>,
+    priv offset: u64,
+    priv filled: u64,
+    priv read_calls: u64,
+}
+
+pub fn BufferedLocalDecoder.new() -> BufferedLocalDecoder {
+    BufferedLocalDecoder.with_limit(MAX_LOCAL_PACKET_LEN)
+}
+
+pub fn BufferedLocalDecoder.with_limit(max_packet_len: u64) -> BufferedLocalDecoder {
+    let clamped: u64 = std.num.min<u64>(max_packet_len, MAX_LOCAL_PACKET_LEN)
+    let buf: Vec<u8> = Vec.filled<u8>(LOCAL_READ_BUFFER_CAP, 0u8)
+    BufferedLocalDecoder {
+        max_packet_len: clamped,
+        buf: move buf,
+        offset: 0u64,
+        filled: 0u64,
+        read_calls: 0u64,
+    }
+}
+
+pub fn BufferedLocalDecoder.buffered_len(d: BufferedLocalDecoder) -> u64 {
+    d.filled - d.offset
+}
+
+pub fn BufferedLocalDecoder.read_calls(d: BufferedLocalDecoder) -> u64 {
+    d.read_calls
+}
+
+priv fn BufferedLocalDecoder.ensure_space(mut d: BufferedLocalDecoder, min_space: u64) {
+    if d.offset == d.filled {
+        d.offset = 0u64
+        d.filled = 0u64
+    } else if d.offset > 0u64 && (d.buf.len() - d.filled < min_space || d.offset >= LOCAL_READ_BUFFER_CAP / 2u64) {
+        let rem: u64 = d.filled - d.offset
+        let view: [u8] = d.buf.view_of_mut()
+        std.slice.copy_within<u8>(mut view, 0u64, d.offset, rem)
+        d.offset = 0u64
+        d.filled = rem
+    }
+    let need: u64 = d.filled + min_space
+    if d.buf.len() < need {
+        d.buf.resize_u8(need, 0u8)
+    }
+}
+
+/// Feed raw bytes directly into the decoder buffer (useful for unit tests & pipelined buffers).
+pub fn BufferedLocalDecoder.feed(mut d: BufferedLocalDecoder, bytes: [u8]) {
+    if bytes.len == 0u64 {
+        return
+    }
+    d.ensure_space(bytes.len)
+    let dst: [u8] = d.buf.slice_mut(d.filled, d.filled + bytes.len)
+    let _n: u64 = std.slice.copy_bytes(mut dst, bytes)
+    d.filled += bytes.len
+}
+
+/// Extract the next complete local packet from the internal buffer with ZERO syscalls.
+/// Returns `.None` when more bytes are needed.
+pub fn BufferedLocalDecoder.pop_packet(
+    mut d: BufferedLocalDecoder,
+) -> Option<et_core.packet.Packet> fails { LocalPacketError } {
+    let avail: u64 = d.filled - d.offset
+    if avail < PREFIX_LEN {
+        return .None
+    }
+    let wire_len: u64 = parse_i64_le_len(d.buf.view_range(d.offset, d.filled), d.max_packet_len)?
+    if wire_len < et_core.packet.HEADER_LEN {
+        fail LocalPacketError.MalformedPacket { err: et_core.packet.PacketError.Short }
+    }
+    if avail < PREFIX_LEN + wire_len {
+        return .None
+    }
+    let start: u64 = d.offset + PREFIX_LEN
+    let encrypted: bool = d.buf[start] != 0u8
+    let header: u8 = d.buf[start + 1u64]
+    let body_start: u64 = start + et_core.packet.HEADER_LEN
+    let body_end: u64 = start + wire_len
+    let body_len: u64 = body_end - body_start
+    let payload: Vec<u8> = Vec.with_capacity<u8>(body_len)
+    payload.push_bytes(d.buf.view_range(body_start, body_end))
+    d.offset = body_end
+    if d.offset == d.filled {
+        d.offset = 0u64
+        d.filled = 0u64
+        if d.buf.len() > 4u64 * LOCAL_READ_BUFFER_CAP {
+            d.buf = Vec.filled<u8>(LOCAL_READ_BUFFER_CAP, 0u8)
+        }
+    }
+    .Some(et_core.packet.Packet.raw(encrypted, header, move payload))
+}
+
+/// Read one complete packet from `fd`: first checks already-buffered bytes (0 syscalls),
+/// then performs one batched `recv` of up to 64 KiB. Returns `.None` on `WouldBlock`.
+pub fn BufferedLocalDecoder.read_from_fd(
+    mut d: BufferedLocalDecoder,
+    fd: i32,
+) -> Option<et_core.packet.Packet> needs { std.os.Libc } fails { LocalPacketError } {
+    if d.pop_packet()? is .Some(pkt) {
+        return .Some(move pkt)
+    }
+    while true {
+        d.ensure_space(LOCAL_READ_BUFFER_CAP)
+        let buf_len: u64 = d.buf.len()
+        let read_end: u64 = std.num.min<u64>(buf_len, d.filled + LOCAL_READ_BUFFER_CAP)
+        let dst: [u8] = d.buf.slice_mut(d.filled, read_end)
+        let n_res: Result<u64, std.os.Errno> = try et_net.recv_raw(fd, mut dst)
+        match n_res {
+            .Ok(0u64) => {
+                if d.filled == d.offset {
+                    fail LocalPacketError.Eof
+                }
+                if d.filled - d.offset < PREFIX_LEN {
+                    fail LocalPacketError.TruncatedPrefix
+                }
+                fail LocalPacketError.TruncatedPayload
+            }
+            .Ok(n) => {
+                d.read_calls += 1u64
+                d.filled += n
+                if d.pop_packet()? is .Some(pkt) {
+                    return .Some(move pkt)
+                }
+            }
+            .Err(e) => {
+                if et_net.errno_is_interrupted(e) {
+                    continue
+                }
+                if et_net.errno_is_wouldblock(e) {
+                    return .None
+                }
+                fail LocalPacketError.Os { err: e }
+            }
+        }
+    }
+    .None
+}
+
+/// Drain all complete packets currently queued on `fd` into `out` in batched 64 KiB reads.
+pub fn BufferedLocalDecoder.drain_ready(
+    mut d: BufferedLocalDecoder,
+    fd: i32,
+    mut out: Vec<et_core.packet.Packet>,
+) -> u64 needs { std.os.Libc } fails { LocalPacketError } {
+    let added: u64 = 0u64
+    while d.pop_packet()? is .Some(pkt) {
+        out.push(move pkt)
+        added += 1u64
+    }
+    if d.read_from_fd(fd)? is .Some(pkt) {
+        out.push(move pkt)
+        added += 1u64
+        while d.pop_packet()? is .Some(more) {
+            out.push(move more)
+            added += 1u64
+        }
+    }
+    added
+}
+
+/// Blocking helper to read a single local packet with an explicit max length.
+pub fn read_local_packet_limited(
+    fd: i32,
+    max_len: u64,
+    deadline_ns: Option<u64>,
+) -> et_core.packet.Packet needs { std.os.Libc } fails { LocalPacketError } {
+    let dec: BufferedLocalDecoder = BufferedLocalDecoder.with_limit(max_len)
+    while true {
+        if dec.read_from_fd(fd)? is .Some(pkt) {
+            return move pkt
+        }
+        let wait_dl: u64 = match deadline_ns {
+            .Some(dl) => {
+                if std.perf.now_ns() >= dl {
+                    fail LocalPacketError.TimedOut
+                }
+                dl
+            }
+            .None => et_net.deadline_after(std.perf.now_ns(), 3_600_000_000_000u64),
+        }
+        let poll_res: Result<et_net.PollWaitResult, std.os.Errno> =
+            try et_net.poll_fd_until(fd, std.os.POLLIN, wait_dl)
+        match poll_res {
+            .Ok(.Ready { revents: _ }) => {}
+            .Ok(.TimedOut) => {
+                if deadline_ns.is_some() {
+                    fail LocalPacketError.TimedOut
+                }
+            }
+            .Err(e) => fail LocalPacketError.Os { err: e },
+        }
+    }
+    fail LocalPacketError.Eof
+}
+
+pub fn read_local_packet(
+    fd: i32,
+) -> et_core.packet.Packet needs { std.os.Libc } fails { LocalPacketError } {
+    read_local_packet_limited(fd, MAX_LOCAL_PACKET_LEN, .None)?
+}
+
+// ── RouterStreamDecoder (Upstream + Packets + SCM_RIGHTS #934) ───────────────
+
+priv struct UpstreamRouterState {
+    header: Option<u8>,
+    len_buf: [u8; 8],
+    len_filled: u64,
+    body_len: Option<u64>,
+    payload: Vec<u8>,
+    payload_filled: u64,
+    socket_request: Option<i32>,
+}
+
+priv fn UpstreamRouterState.new() -> UpstreamRouterState {
+    UpstreamRouterState {
+        header: .None,
+        len_buf: [0u8; 8],
+        len_filled: 0u64,
+        body_len: .None,
+        payload: Vec.new<u8>(),
+        payload_filled: 0u64,
+        socket_request: .None,
+    }
+}
+
+priv fn UpstreamRouterState.reset_message(mut s: UpstreamRouterState) {
+    s.header = .None
+    s.len_filled = 0u64
+    s.body_len = .None
+    s.payload = Vec.new<u8>()
+    s.payload_filled = 0u64
+}
+
+/// Persistent router-stream decoder supporting both `RouterFraming.Packets` (batched
+/// 64 KiB buffered decoding) and `RouterFraming.Upstream` (with `SCM_RIGHTS` capture
+/// on `TERMINAL_SOCKET_CONNECT` #934).
+pub struct RouterStreamDecoder {
+    priv framing: RouterFraming,
+    priv packets: BufferedLocalDecoder,
+    priv upstream: UpstreamRouterState,
+}
+
+pub fn RouterStreamDecoder.new(framing: RouterFraming) -> RouterStreamDecoder {
+    RouterStreamDecoder {
+        framing,
+        packets: BufferedLocalDecoder.new(),
+        upstream: UpstreamRouterState.new(),
+    }
+}
+
+pub fn RouterStreamDecoder.framing(d: RouterStreamDecoder) -> RouterFraming {
+    d.framing
+}
+
+/// Take the `SCM_RIGHTS` descriptor attached to the last `TERMINAL_SOCKET_CONNECT` (#934).
+pub fn RouterStreamDecoder.take_socket_request(mut d: RouterStreamDecoder) -> Option<i32> {
+    let taken: Option<i32> = d.upstream.socket_request
+    d.upstream.socket_request = .None
+    taken
+}
+
+priv fn read_exact_nonblock_step(
+    fd: i32,
+    mut buf: [u8],
+) -> Option<u64> needs { std.os.Libc } fails { LocalPacketError } {
+    let n_res: Result<u64, std.os.Errno> = try et_net.recv_raw(fd, mut buf)
+    match n_res {
+        .Ok(0u64) => fail LocalPacketError.Eof,
+        .Ok(n) => .Some(n),
+        .Err(e) => {
+            if et_net.errno_is_wouldblock(e) || et_net.errno_is_interrupted(e) {
+                return .None
+            }
+            fail LocalPacketError.Os { err: e }
+        }
+    }
+}
+
+/// Read one message from the router Unix socket `fd`.
+/// In `RouterFraming.Upstream`, the command byte uses `recvmsg`/`SCM_RIGHTS` so
+/// `TERMINAL_SOCKET_CONNECT` preserves its attached fd (accessible via `take_socket_request`).
+pub fn RouterStreamDecoder.read_from_socket(
+    mut d: RouterStreamDecoder,
+    fd: i32,
+) -> Option<et_core.packet.Packet> needs { std.os.Libc, et_sys.posix.EtSys } fails { LocalPacketError } {
+    if d.framing == RouterFraming.Packets {
+        return d.packets.read_from_fd(fd)?
+    }
+    let header: u8 = match d.upstream.header {
+        .Some(h) => h,
+        .None => {
+            let .Some((cmd, req_fd)) = recv_socket_connect_command(fd)? else {
+                return .None
+            }
+            if cmd == SOCKET_CONNECT {
+                if d.upstream.socket_request is .Some(old_fd) {
+                    et_sys.posix.close_quiet(old_fd)
+                }
+                d.upstream.socket_request = req_fd
+                return .Some(et_core.packet.Packet.new(cmd, Vec.new<u8>()))
+            }
+            if req_fd is .Some(extra_fd) {
+                et_sys.posix.close_quiet(extra_fd)
+            }
+            if is_upstream_close_header(cmd) {
+                return .Some(et_core.packet.Packet.new(cmd, Vec.new<u8>()))
+            }
+            if !is_upstream_proto_header(cmd) {
+                fail LocalPacketError.InvalidRouterMessage { header: cmd }
+            }
+            d.upstream.header = .Some(cmd)
+            cmd
+        }
+    }
+    while d.upstream.body_len.is_none() {
+        let off: u64 = d.upstream.len_filled
+        let .Some(n) = read_exact_nonblock_step(fd, mut d.upstream.len_buf[off..PREFIX_LEN])? else {
+            return .None
+        }
+        d.upstream.len_filled += n
+        if d.upstream.len_filled == PREFIX_LEN {
+            let parsed: u64 = parse_i64_le_len(d.upstream.len_buf, MAX_LOCAL_PACKET_LEN)?
+            d.upstream.body_len = .Some(parsed)
+        }
+    }
+    let .Some(body_len) = d.upstream.body_len else {
+        return .None
+    }
+    while d.upstream.payload_filled < body_len {
+        let filled: u64 = d.upstream.payload_filled
+        if d.upstream.payload.len() == filled {
+            let target: u64 = std.num.min<u64>(body_len, filled + LOCAL_READ_BUFFER_CAP)
+            d.upstream.payload.resize_u8(target, 0u8)
+        }
+        let end: u64 = d.upstream.payload.len()
+        let slice: [u8] = d.upstream.payload.slice_mut(filled, end)
+        let .Some(n) = read_exact_nonblock_step(fd, mut slice)? else {
+            return .None
+        }
+        d.upstream.payload_filled += n
+    }
+    let body: Vec<u8> = std.mem.take<Vec<u8>>(mut d.upstream.payload)
+    d.upstream.reset_message()
+    .Some(et_core.packet.Packet.new(header, move body))
+}
+
+// ── SCM_RIGHTS / TERMINAL_SOCKET_CONNECT (#934) ──────────────────────────────
+
+/// Send `tag` bytes alongside `fd_to_send` over a Unix domain socket using `SCM_RIGHTS`.
+pub fn send_fd_with_tag(
+    sock_fd: i32,
+    tag: [u8],
+    fd_to_send: i32,
+) -> u64 needs { et_sys.posix.EtSys } fails { LocalPacketError } {
+    try {
+        et_sys.posix.send_fd(sock_fd, tag, fd_to_send)?
+    } catch {
+        e => fail LocalPacketError.Sys { err: e }
+    }
+}
+
+/// Receive up to `max_tag` bytes and an optional `SCM_RIGHTS` file descriptor.
+pub fn recv_fd_with_tag(
+    sock_fd: i32,
+    max_tag: u64,
+) -> et_sys.posix.RecvFdResult needs { et_sys.posix.EtSys } fails { LocalPacketError } {
+    try {
+        et_sys.posix.recv_fd(sock_fd, max_tag)?
+    } catch {
+        e => fail LocalPacketError.Sys { err: e }
+    }
+}
+
+/// Send the bare `TERMINAL_SOCKET_CONNECT` (`13`) byte + `request_fd` over `router_fd`.
+pub fn send_socket_connect_request(
+    router_fd: i32,
+    request_fd: i32,
+) needs { et_sys.posix.EtSys } fails { LocalPacketError } {
+    let tag: [u8; 1] = [SOCKET_CONNECT]
+    let n: u64 = send_fd_with_tag(router_fd, tag, request_fd)?
+    if n != 1u64 {
+        fail LocalPacketError.ProtocolError
+    }
+}
+
+/// Read one command byte from `router_fd`, keeping an attached `SCM_RIGHTS` descriptor
+/// only when the byte is `TERMINAL_SOCKET_CONNECT` (`13`). Returns `.None` on `WouldBlock`.
+pub fn recv_socket_connect_command(
+    router_fd: i32,
+) -> Option<(u8, Option<i32>)> needs { et_sys.posix.EtSys } fails { LocalPacketError } {
+    let res: Result<et_sys.posix.RecvFdResult, et_sys.posix.SysError> =
+        try et_sys.posix.recv_fd(router_fd, 1u64)
+    match move res {
+        .Ok(r) => {
+            if r.eof {
+                fail LocalPacketError.Eof
+            }
+            if r.tag.len() != 1u64 {
+                if r.fd is .Some(extra) {
+                    et_sys.posix.close_quiet(extra)
+                }
+                fail LocalPacketError.ProtocolError
+            }
+            let cmd: u8 = r.tag[0]
+            if cmd == SOCKET_CONNECT {
+                return .Some((cmd, r.fd))
+            }
+            if r.fd is .Some(extra) {
+                et_sys.posix.close_quiet(extra)
+            }
+            .Some((cmd, .None))
+        }
+        .Err(e) => {
+            if e.is_wouldblock() || e.errno_code == std.os.EINTR {
+                return .None
+            }
+            fail LocalPacketError.Sys { err: e }
+        }
+    }
+}
+
+/// Create a Unix socket pair `(reply_fd, request_fd)` pre-loaded with the destination `path`
+/// for `TERMINAL_SOCKET_CONNECT` (#934). Caller sends `request_fd` over the router stream,
+/// then waits for the opened socket on `reply_fd` via `recv_opened_unix_socket`.
+pub fn create_socket_connect_pair(
+    path: str,
+) -> (i32, i32) needs { std.os.Libc, std.sys.Unix, et_sys.posix.EtSys } fails { LocalPacketError } {
+    let path_bytes: [u8] = path
+    if path_bytes.len == 0u64 || path_bytes.len >= SUN_PATH_MAX_LEN {
+        fail LocalPacketError.InvalidPath
+    }
+    let i: u64 = 0u64
+    while i < path_bytes.len {
+        if path_bytes[i] == 0u8 {
+            fail LocalPacketError.InvalidPath
+        }
+        i += 1u64
+    }
+    let (reply_fd_obj, req_fd_obj): (std.os.Fd, std.os.Fd) = try {
+        std.sys.Unix.pair()?
+    } catch {
+        e => fail LocalPacketError.Io { kind: e.kind }
+    }
+    let reply_fd: i32 = std.os.into_raw(move reply_fd_obj)
+    let req_fd: i32 = std.os.into_raw(move req_fd_obj)
+    let send_res: Result<u64, std.os.Errno> = try et_net.send_raw(reply_fd, path_bytes)
+    match send_res {
+        .Ok(n) => {
+            if n != path_bytes.len {
+                et_sys.posix.close_quiet(reply_fd)
+                et_sys.posix.close_quiet(req_fd)
+                fail LocalPacketError.ProtocolError
+            }
+            (reply_fd, req_fd)
+        }
+        .Err(e) => {
+            et_sys.posix.close_quiet(reply_fd)
+            et_sys.posix.close_quiet(req_fd)
+            fail LocalPacketError.Os { err: e }
+        }
+    }
+}
+
+priv fn encode_i32_le(v: i32) -> [u8; 4] {
+    let raw: u32 = v.to_u32()
+    [
+        (raw & 0xffu32).to_u8(),
+        ((raw >> 8u32) & 0xffu32).to_u8(),
+        ((raw >> 16u32) & 0xffu32).to_u8(),
+        ((raw >> 24u32) & 0xffu32).to_u8(),
+    ]
+}
+
+priv fn decode_i32_le(b: [u8]) -> i32 {
+    let raw: u32 = b[0].to_u32()
+        | (b[1].to_u32() << 8u32)
+        | (b[2].to_u32() << 16u32)
+        | (b[3].to_u32() << 24u32)
+    raw.to_i32()
+}
+
+/// Terminal-side handler for `TERMINAL_SOCKET_CONNECT` (#934): reads the requested Unix
+/// path from `request_fd`, connects in the login session, and replies with native-endian
+/// `errno: i32` plus the connected fd via `SCM_RIGHTS` when `errno == 0`.
+pub fn open_requested_unix_socket(
+    request_fd: i32,
+) needs { std.os.Libc, et_sys.posix.EtSys } {
+    let path_buf: [u8; 108] = [0u8; 108]
+    let n_res: Result<u64, std.os.Errno> = try et_net.recv_raw(request_fd, mut path_buf)
+    let path_len: u64 = match n_res {
+        .Ok(n) => n,
+        .Err(_) => {
+            let err_bytes: [u8; 4] = encode_i32_le(std.os.EINVAL)
+            let _w: Result<u64, std.os.Errno> = try et_net.send_raw(request_fd, err_bytes)
+            return
+        }
+    }
+    if path_len == 0u64 || path_len >= SUN_PATH_MAX_LEN {
+        let err_bytes: [u8; 4] = encode_i32_le(std.os.EINVAL)
+        let _w: Result<u64, std.os.Errno> = try et_net.send_raw(request_fd, err_bytes)
+        return
+    }
+    let idx: u64 = 0u64
+    while idx < path_len {
+        if path_buf[idx] == 0u8 {
+            let err_bytes: [u8; 4] = encode_i32_le(std.os.EINVAL)
+            let _w: Result<u64, std.os.Errno> = try et_net.send_raw(request_fd, err_bytes)
+            return
+        }
+        idx += 1u64
+    }
+    let path_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(path_len)
+    path_bytes.push_bytes(path_buf[0u64..path_len])
+    let path_str: str = path_bytes.into_str_lossy()
+    let conn_res: Result<std.os.Fd, std.os.Errno> =
+        try std.os.unix_connect_nonblocking(path_str)
+    match move conn_res {
+        .Ok(fd_obj) => {
+            let opened: i32 = std.os.into_raw(move fd_obj)
+            let ok_bytes: [u8; 4] = encode_i32_le(0i32)
+            let _s: Result<u64, et_sys.posix.SysError> =
+                try et_sys.posix.send_fd(request_fd, ok_bytes, opened)
+            et_sys.posix.close_quiet(opened)
+        }
+        .Err(e) => {
+            let err_bytes: [u8; 4] = encode_i32_le(e.code)
+            let _w: Result<u64, std.os.Errno> = try et_net.send_raw(request_fd, err_bytes)
+        }
+    }
+}
+
+/// Server-side receiver for `TERMINAL_SOCKET_CONNECT` (#934): waits up to `timeout_ns`
+/// on `reply_fd` for `etterminal`'s 4-byte errno + `SCM_RIGHTS` connected Unix socket fd.
+pub fn recv_opened_unix_socket(
+    reply_fd: i32,
+    timeout_ns: u64,
+) -> i32 needs { std.os.Libc, et_sys.posix.EtSys } fails { LocalPacketError } {
+    let deadline_ns: u64 = et_net.deadline_after(std.perf.now_ns(), timeout_ns)
+    while true {
+        let poll_res: Result<et_net.PollWaitResult, std.os.Errno> =
+            try et_net.poll_fd_until(reply_fd, std.os.POLLIN, deadline_ns)
+        match poll_res {
+            .Ok(.Ready { revents: _ }) => {}
+            .Ok(.TimedOut) => fail LocalPacketError.TimedOut,
+            .Err(e) => fail LocalPacketError.Os { err: e },
+        }
+        let res: Result<et_sys.posix.RecvFdResult, et_sys.posix.SysError> =
+            try et_sys.posix.recv_fd(reply_fd, 4u64)
+        match move res {
+            .Ok(r) => {
+                if r.eof || r.tag.len() != 4u64 {
+                    if r.fd is .Some(extra) {
+                        et_sys.posix.close_quiet(extra)
+                    }
+                    fail LocalPacketError.ProtocolError
+                }
+                let code: i32 = decode_i32_le(r.tag)
+                if code == 0i32 {
+                    if r.fd is .Some(opened_fd) {
+                        return opened_fd
+                    }
+                    fail LocalPacketError.ProtocolError
+                }
+                if r.fd is .Some(extra) {
+                    et_sys.posix.close_quiet(extra)
+                }
+                fail LocalPacketError.Os { err: std.os.Errno { code } }
+            }
+            .Err(e) => {
+                if e.is_wouldblock() || e.errno_code == std.os.EINTR {
+                    continue
+                }
+                fail LocalPacketError.Sys { err: e }
+            }
+        }
+    }
+    fail LocalPacketError.TimedOut
+}
+
+// ── Secure Unix Listener, Peer Credentials, Wake Pair & Capability Sidecar ──
+
+priv fn parent_dir_of(path: str) -> Option<str> {
+    let bytes: [u8] = path
+    if bytes.len == 0u64 {
+        return .None
+    }
+    let idx: u64 = bytes.len
+    while idx > 0u64 {
+        idx -= 1u64
+        if bytes[idx] == 47u8 { // '/'
+            if idx == 0u64 {
+                return .Some("/")
+            }
+            let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(idx)
+            b.push_bytes(bytes[0u64..idx])
+            return .Some(b.into_str_lossy())
+        }
+    }
+    .None
+}
+
+/// Bind a Unix domain socket listener with atomic POSIX permission bits `mode`
+/// (e.g. `0o600` for owner-only or `0o666` for root router). Ensures the immediate
+/// parent directory exists with mode `0o700` when absent.
+pub fn bind_secure_unix_listener(
+    path: str,
+    backlog: i32,
+    mode: u32,
+) -> std.os.Fd needs { std.sys.Fs, std.sys.Unix } fails { std.sys.IoError } {
+    if parent_dir_of(path) is .Some(parent) {
+        let exists_res: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(parent)
+        let dir_exists: bool = match exists_res {
+            .Ok(v) => v,
+            .Err(_) => false,
+        }
+        if !dir_exists {
+            let mk_res: Result<(), std.sys.IoError> =
+                try std.sys.Fs.create_dir_mode(parent, 0o700u32)
+            match mk_res {
+                .Ok(_) => {},
+                .Err(e) => {
+                    if e.kind != std.sys.IoKind.Exists {
+                        fail e
+                    }
+                }
+            }
+        }
+    }
+    let eff_backlog: i32 = if backlog <= 0i32 { et_net.DEFAULT_LISTEN_BACKLOG } else { backlog }
+    std.sys.Unix.listen_with_mode(path, eff_backlog, mode)?
+}
+
+pub fn connect_unix(path: str) -> std.os.Fd needs { std.sys.Unix } fails { std.sys.IoError } {
+    std.sys.Unix.connect(path)?
+}
+
+pub fn accept_unix(listener_fd: i32) -> std.os.Fd needs { std.sys.Unix } fails { std.sys.IoError } {
+    let tmp: std.os.Fd = std.os.from_raw(listener_fd)
+    let res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Unix.accept(tmp)
+    let _raw: i32 = std.os.into_raw(move tmp)
+    match move res {
+        .Ok(fd) => move fd,
+        .Err(e) => fail e,
+    }
+}
+
+/// Inspect kernel-reported peer credentials (`SO_PEERCRED` / `getpeereid`) on a Unix socket.
+pub fn peer_credentials(
+    fd: i32,
+) -> PeerCreds needs { std.sys.Unix } fails { std.sys.IoError } {
+    let tmp: std.os.Fd = std.os.from_raw(fd)
+    let res: Result<std.os.UnixPeer, std.sys.IoError> = try std.sys.Unix.peer(tmp)
+    let _raw: i32 = std.os.into_raw(move tmp)
+    match res {
+        .Ok(peer) => PeerCreds {
+            uid: peer.uid(),
+            gid: peer.gid(),
+            pid: peer.pid(),
+        },
+        .Err(e) => fail e,
+    }
+}
+
+/// Verify that the connected Unix peer matches `expected_uid` and optional `expected_gid`.
+pub fn verify_peer_credentials(
+    fd: i32,
+    expected_uid: u32,
+    expected_gid: Option<u32>,
+) -> PeerCreds needs { std.sys.Unix } fails { LocalPacketError } {
+    let creds: PeerCreds = try {
+        peer_credentials(fd)?
+    } catch {
+        e => fail LocalPacketError.Io { kind: e.kind }
+    }
+    if creds.uid != expected_uid {
+        fail LocalPacketError.PeerRejected
+    }
+    if expected_gid is .Some(gid) {
+        if creds.gid != gid {
+            fail LocalPacketError.PeerRejected
+        }
+    }
+    creds
+}
+
+/// Bound terminal-to-server Unix socket send buffer to 64 KiB for flow control.
+pub fn minimize_terminal_output_buffering(
+    fd: i32,
+) needs { std.os.Libc } fails { std.os.Errno } {
+    et_net.set_sockopt_raw(
+        fd,
+        std.os.SOL_SOCKET,
+        std.os.SO_SNDBUF,
+        FLOW_CONTROL_SEND_BUFFER_BYTES,
+    )?
+}
+
+/// Create a connected non-blocking Unix socket pair `(reader, writer)` to wake poll loops.
+pub fn wake_pair() -> (std.os.Fd, std.os.Fd) needs { std.sys.Unix } fails { std.sys.IoError } {
+    std.sys.Unix.pair_nonblocking()?
+}
+
+pub fn capability_path(path: str) -> str {
+    let out: str = path.clone()
+    out.push(".cap")
+    out
+}
+
+priv fn parse_u64_ascii(bytes: [u8]) -> Option<u64> {
+    if bytes.len == 0u64 {
+        return .None
+    }
+    let val: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bytes.len {
+        let b: u8 = bytes[i]
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        let digit: u64 = (b - 48u8).to_u64()
+        if val > (std.u64.MAX - digit) / 10u64 {
+            return .None
+        }
+        val = val * 10u64 + digit
+        i += 1u64
+    }
+    .Some(val)
+}
+
+priv fn parse_capability_line(text: str) -> Option<(u64, u64)> {
+    let raw: [u8] = text
+    let n: u64 = raw.len
+    while n > 0u64 && (raw[n - 1u64] == 10u8 || raw[n - 1u64] == 13u8 || raw[n - 1u64] == 32u8) {
+        n -= 1u64
+    }
+    let prefix: [u8] = REGISTRATION_ACK_CAPABILITY
+    if n <= prefix.len + 1u64 {
+        return .None
+    }
+    if !std.slice.eq<u8>(raw[0u64..prefix.len], prefix) || raw[prefix.len] != 32u8 {
+        return .None
+    }
+    let pos: u64 = prefix.len + 1u64
+    let sp: u64 = pos
+    while sp < n && raw[sp] != 32u8 {
+        sp += 1u64
+    }
+    if sp >= n {
+        return .None
+    }
+    let .Some(dev) = parse_u64_ascii(raw[pos..sp]) else { return .None }
+    let .Some(ino) = parse_u64_ascii(raw[sp + 1u64..n]) else { return .None }
+    .Some((dev, ino))
+}
+
+/// Write the `.cap` sidecar binding `et-registration-ack-v1` to `path`'s current `(dev, inode)`.
+pub fn write_registration_ack_capability(
+    path: str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st: std.sys.Stat = std.sys.Fs.lstat(path)?
+    let line: str = "$REGISTRATION_ACK_CAPABILITY ${st.dev} ${st.inode}\n"
+    std.sys.Fs.write_atomic(capability_path(path), line)?
+}
+
+/// Check whether `path`'s `.cap` sidecar matches its current `(dev, inode)`.
+pub fn supports_registration_ack(path: str) -> bool needs { std.sys.Fs } {
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(path)
+    let .Ok(st) = st_res else { return false }
+    let txt_res: Result<str, std.sys.IoError> = try {
+        let raw: Vec<u8> = std.sys.Fs.read(capability_path(path))?
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+        b.push_bytes(raw)
+        b.into_str_lossy()
+    }
+    let .Ok(txt) = txt_res else { return false }
+    match parse_capability_line(txt) {
+        .Some((dev, ino)) => dev == st.dev && ino == st.inode,
+        .None => false,
+    }
+}
+
+/// Remove the `.cap` sidecar only if it still names `(device, inode)` (avoids clobbering
+/// a newer router generation).
+pub fn retire_registration_ack_capability(
+    path: str,
+    device: u64,
+    inode: u64,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cap: str = capability_path(path)
+    let raw_res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(cap)
+    let raw: Vec<u8> = match move raw_res {
+        .Ok(v) => move v,
+        .Err(e) => {
+            if e.kind == std.sys.IoKind.NotFound {
+                return
+            }
+            fail e
+        }
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    b.push_bytes(raw)
+    let txt: str = b.into_str_lossy()
+    if parse_capability_line(txt) is .Some((dev, ino)) {
+        if dev == device && ino == inode {
+            let rm_res: Result<(), std.sys.IoError> = try std.sys.Fs.remove(cap)
+            match rm_res {
+                .Ok(_) => {},
+                .Err(e) => {
+                    if e.kind != std.sys.IoKind.NotFound {
+                        fail e
+                    }
+                }
+            }
+        }
+    }
+}

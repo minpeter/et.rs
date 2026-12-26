@@ -1,0 +1,2332 @@
+/// Single-threaded non-blocking port forwarding engine (`-L`, `-R`, `-D`, `-X`/`-Y`, `-W`)
+/// built on `std.sys.Poll`, with `PortForwardWindow` flow-control pacing, inline-headroom
+/// zero-extra-copy `PortForwardData` encoding, fast zero-copy inbound data parsing,
+/// half-close support, and head-of-line-free per-socket teardown.
+namespace et_net.forward
+
+pub const MAX_DATA_PACKET: u64 = 65_536u64
+pub const FORWARD_READ_LEN: u64 = 65_472u64
+/// Headroom reserved before socket read data in the reusable scratch buffer so the
+/// `PortForwardData` protobuf prefix (`0x08 <bool> 0x10 <varint(id)> 0x1a <varint(len)>`)
+/// is written directly in place with zero extra 64 KiB allocation or copy.
+pub const DATA_HEADROOM: u64 = 24u64
+pub const WINDOW_BYTES: i64 = 4_194_304i64
+pub const WINDOW_PACKETS: i64 = 127i64
+pub const CREDIT_RETURN_THRESHOLD: i64 = 524_288i64
+pub const PACKET_CREDIT_RETURN_THRESHOLD: i64 = 15i64
+pub const DRAINED_CREDIT_BYTES: i64 = 16_384i64
+pub const DRAINED_CREDIT_PACKETS: i64 = 4i64
+pub const MAX_ACTIVE_SOCKETS: u64 = 1_024u64
+pub const MAX_UNASSIGNED_FDS: u64 = 64u64
+pub const MAX_PENDING_SOCKS: u64 = 64u64
+pub const SOCKS_HANDSHAKE_TIMEOUT_NS: u64 = 30_000_000_000u64
+pub const CONNECT_TIMEOUT_NS: u64 = 10_000_000_000u64
+
+pub enum ForwardError {
+    Io { err: std.sys.IoError },
+    Wire { err: et_core.wire.WireError },
+    Protocol { message: str },
+    InvalidEndpoint { message: str },
+    CapacityExceeded { message: str },
+    Unavailable,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum ForwardRole {
+    Source,
+    Destination,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct FlowWindow {
+    pub bytes: i64,
+    pub packets: i64,
+}
+
+@derive(std.Eq, std.Show)
+pub enum ForwardEndpoint {
+    Tcp { host: str, port: u16 },
+    Unix { path: str },
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct FastForwardData {
+    pub source_to_dest: bool,
+    pub socket_id: i32,
+    pub offset: u64,
+    pub len: u64,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ListenerInfo {
+    pub listener_id: u64,
+    pub port: Option<u16>,
+    pub unix_path: Option<str>,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct ForwardStats {
+    pub listeners: u64,
+    pub pending_socks: u64,
+    pub pending_connects: u64,
+    pub pending_sources: u64,
+    pub active_sources: u64,
+    pub active_destinations: u64,
+}
+
+// ── Flow Window & Endpoint Helpers ───────────────────────────────────────────
+
+/// Initial per-socket receive window advertised on destination requests/responses.
+pub fn advertised_window() -> et_core.proto.PortForwardWindow {
+    et_core.proto.PortForwardWindow {
+        bytes: .Some(WINDOW_BYTES),
+        packets: .Some(WINDOW_PACKETS.to_i32()),
+    }
+}
+
+/// Validate and bound a peer-supplied `PortForwardWindow`. Hostile (`<= 0`) or
+/// missing fields return `.None`; positive values are clamped to local ceilings.
+pub fn decode_window(raw: Option<et_core.proto.PortForwardWindow>) -> Option<FlowWindow> {
+    let .Some(win) = raw else { return .None }
+    let .Some(b) = win.bytes else { return .None }
+    let .Some(p32) = win.packets else { return .None }
+    let p: i64 = p32.to_i64()
+    if b <= 0i64 || p <= 0i64 {
+        return .None
+    }
+    let clamped_bytes: i64 = if b > WINDOW_BYTES { WINDOW_BYTES } else { b }
+    let clamped_packets: i64 = if p > WINDOW_PACKETS { WINDOW_PACKETS } else { p }
+    .Some(FlowWindow {
+        bytes: clamped_bytes,
+        packets: clamped_packets,
+    })
+}
+
+/// Decode a positive credit grant from a `PortForwardData.window` field (allows partial
+/// grants where only bytes or only packets may be > 0, rejecting negative values).
+priv fn decode_credit_grant(raw: Option<et_core.proto.PortForwardWindow>) -> Option<FlowWindow> {
+    let .Some(win) = raw else { return .None }
+    let b: i64 = match win.bytes {
+        .Some(v) => v,
+        .None => 0i64,
+    }
+    let p: i64 = match win.packets {
+        .Some(v) => v.to_i64(),
+        .None => 0i64,
+    }
+    if b < 0i64 || p < 0i64 || (b == 0i64 && p == 0i64) {
+        return .None
+    }
+    .Some(FlowWindow { bytes: b, packets: p })
+}
+
+/// Parse an ET `SocketEndpoint` protobuf into a typed TCP or Unix endpoint.
+/// When `allow_zero_port` is `true` (binding a listener), port `0` is permitted.
+pub fn parse_endpoint(
+    ep: et_core.proto.SocketEndpoint,
+    allow_zero_port: bool,
+) -> ForwardEndpoint fails { ForwardError } {
+    if ep.port is .Some(p) {
+        let min_port: i32 = if allow_zero_port { 0i32 } else { 1i32 }
+        if p < min_port || p > 65535i32 {
+            fail ForwardError.InvalidEndpoint { message: "TCP port out of range" }
+        }
+        let host: str = match ep.name {
+            .Some(h) => {
+                if h.is_empty() {
+                    "127.0.0.1"
+                } else {
+                    h.clone()
+                }
+            }
+            .None => "127.0.0.1",
+        }
+        return ForwardEndpoint.Tcp {
+            host,
+            port: p.to_u16(),
+        }
+    }
+    if ep.name is .Some(path) {
+        if !path.is_empty() {
+            return ForwardEndpoint.Unix { path: path.clone() }
+        }
+    }
+    fail ForwardError.InvalidEndpoint { message: "SocketEndpoint missing both port and path" }
+}
+
+// ── Inline-Headroom Zero-Copy PortForwardData Codec ──────────────────────────
+
+priv fn write_varint_into(mut dst: [u8], pos: u64, val: u64) -> u64 {
+    let v: u64 = val
+    let p: u64 = pos
+    while v >= 0x80u64 {
+        dst[p] = ((v & 0x7fu64) | 0x80u64).to_u8()
+        v >>= 7u64
+        p += 1u64
+    }
+    dst[p] = v.to_u8()
+    p + 1u64
+}
+
+/// Encode the protobuf header for a plain `PortForwardData` carrying only
+/// `(sourcetodestination, socketid, buffer)` directly into the headroom immediately
+/// preceding `scratch[DATA_HEADROOM .. DATA_HEADROOM + payload_len]`.
+///
+/// Returns `(start_offset, total_len)` so the ready wire payload is
+/// `scratch[start_offset .. start_offset + total_len]`, avoiding a separate 64 KiB
+/// read-buffer copy.
+pub fn encode_data_packet_inline(
+    mut scratch: Vec<u8>,
+    source_to_dest: bool,
+    socket_id: i32,
+    payload_len: u64,
+) -> (u64, u64) {
+    let hdr: [u8; 24] = [0u8; 24]
+    hdr[0] = 0x08u8
+    hdr[1] = if source_to_dest { 1u8 } else { 0u8 }
+    hdr[2] = 0x10u8
+    let p: u64 = write_varint_into(mut hdr, 3u64, socket_id.to_i64().to_u64())
+    hdr[p] = 0x1au8
+    let hdr_len: u64 = write_varint_into(mut hdr, p + 1u64, payload_len)
+    let start: u64 = DATA_HEADROOM - hdr_len
+    let i: u64 = 0u64
+    while i < hdr_len {
+        scratch[start + i] = hdr[i]
+        i += 1u64
+    }
+    (start, hdr_len + payload_len)
+}
+
+/// Encode a plain data-only `PortForwardData` protobuf directly in one allocation,
+/// matching the exact wire bytes of `et_core.proto.PortForwardData.encode`.
+pub fn encode_data_packet(
+    source_to_dest: bool,
+    socket_id: i32,
+    buffer: [u8],
+) -> Vec<u8> {
+    let hdr: [u8; 24] = [0u8; 24]
+    hdr[0] = 0x08u8
+    hdr[1] = if source_to_dest { 1u8 } else { 0u8 }
+    hdr[2] = 0x10u8
+    let p: u64 = write_varint_into(mut hdr, 3u64, socket_id.to_i64().to_u64())
+    hdr[p] = 0x1au8
+    let hdr_len: u64 = write_varint_into(mut hdr, p + 1u64, buffer.len)
+    let out: Vec<u8> = Vec.with_capacity<u8>(hdr_len + buffer.len)
+    out.push_bytes(hdr[0u64..hdr_len])
+    out.push_bytes(buffer)
+    out
+}
+
+priv fn decode_varint_u32_fast(slice: [u8], mut offset: u64) -> Option<u32> {
+    let result: u32 = 0u32
+    let shift: u32 = 0u32
+    let len: u64 = slice.len
+    while offset < len {
+        if shift >= 32u32 {
+            return .None
+        }
+        let byte: u8 = slice[offset]
+        offset += 1u64
+        let bits: u32 = (byte & 0x7fu8).to_u32()
+        if shift == 28u32 && bits > 0x0fu32 {
+            return .None
+        }
+        result = result | (bits << shift)
+        if (byte & 0x80u8) == 0u8 {
+            return .Some(result)
+        }
+        shift += 7u32
+    }
+    .None
+}
+
+priv fn decode_varint_u64_fast(slice: [u8], mut offset: u64) -> Option<u64> {
+    let result: u64 = 0u64
+    let shift: u64 = 0u64
+    let len: u64 = slice.len
+    while offset < len {
+        if shift >= 64u64 {
+            return .None
+        }
+        let byte: u8 = slice[offset]
+        offset += 1u64
+        let bits: u64 = (byte & 0x7fu8).to_u64()
+        if shift == 63u64 && bits > 1u64 {
+            return .None
+        }
+        result = result | (bits << shift)
+        if (byte & 0x80u8) == 0u8 {
+            return .Some(result)
+        }
+        shift += 7u64
+    }
+    .None
+}
+
+/// Zero-copy fast-path parser for plain `PortForwardData` packets containing only
+/// `(sourcetodestination, socketid, buffer)` in canonical tag order.
+/// Returns `.None` if any extra fields (`closed`, `half_close`, `error`, `window`)
+/// or non-canonical ordering are present, signaling the caller to fall back to
+/// `et_core.proto.PortForwardData.decode`.
+pub fn try_fast_parse_data(payload: [u8]) -> Option<FastForwardData> {
+    let plen: u64 = payload.len
+    if plen < 6u64 || payload[0] != 0x08u8 {
+        return .None
+    }
+    let source_to_dest: bool = match payload[1] {
+        0u8 => false,
+        1u8 => true,
+        _ => return .None,
+    }
+    if payload[2] != 0x10u8 {
+        return .None
+    }
+    let offset: u64 = 3u64
+    let .Some(id_u32) = decode_varint_u32_fast(payload, mut offset) else { return .None }
+    if offset >= plen || payload[offset] != 0x1au8 {
+        return .None
+    }
+    offset += 1u64
+    let .Some(buf_len) = decode_varint_u64_fast(payload, mut offset) else { return .None }
+    if buf_len > plen - offset {
+        return .None
+    }
+    if offset + buf_len != plen {
+        return .None
+    }
+    .Some(FastForwardData {
+        source_to_dest,
+        socket_id: id_u32.to_i32(),
+        offset,
+        len: buf_len,
+    })
+}
+
+// ── Internal State Records ───────────────────────────────────────────────────
+
+@derive(std.Eq, Copy)
+priv enum TokenKind {
+    Listener { listener_id: u64 },
+    PendingSocks { socks_id: u64 },
+    PendingConnect { connect_id: u64 },
+    Active { role: ForwardRole, socket_id: i32 },
+}
+
+priv struct ListenerEntry {
+    raw_fd: i32,
+    token: u64,
+    is_unix: bool,
+    unix_path: Option<str>,
+    port: Option<u16>,
+    source: ForwardEndpoint,
+    /// `.None` for dynamic SOCKS (`-D`), `.Some(dest)` for static forwarding (`-L`/`-R`).
+    destination: Option<et_core.proto.SocketEndpoint>,
+}
+
+priv struct PendingSocksEntry {
+    raw_fd: i32,
+    token: u64,
+    handshake: et_net.socks.SocksHandshake,
+    reply_offset: u64,
+    deadline_ns: u64,
+}
+
+priv struct PendingSourceEntry {
+    raw_fd: i32,
+    destination: et_core.proto.SocketEndpoint,
+    socks_version: Option<u8>,
+    early_data: Vec<u8>,
+    request_sent: bool,
+}
+
+priv struct PendingConnectEntry {
+    raw_fd: i32,
+    token: u64,
+    client_fd: i32,
+    socket_id: i32,
+    peer_window: Option<FlowWindow>,
+    x11_setup: Option<et_net.x11.X11Setup>,
+    is_unix: bool,
+    deadline_ns: u64,
+}
+
+priv struct ActiveSocket {
+    role: ForwardRole,
+    socket_id: i32,
+    raw_fd: i32,
+    token: u64,
+    read_closed: bool,
+    write_closed: bool,
+    peer_half_closed: bool,
+    x11_setup: Option<et_net.x11.X11Setup>,
+    agent_bind_replies: Option<et_net.ssh_agent_session_bind.AgentSessionBindReplies>,
+    peer_window: Option<FlowWindow>,
+    in_flight_bytes: i64,
+    in_flight_packets: i64,
+    credit_bytes: i64,
+    credit_packets: i64,
+    write_queue: std.VecDeque<Vec<u8>>,
+    write_offset: u64,
+    pending_write_bytes: u64,
+    watched_read: bool,
+    watched_write: bool,
+}
+
+/// Non-blocking single-threaded port forwarding engine (`-L`, `-R`, `-D`, `-X`/`-Y`, `-W`).
+/// Call `ForwardEngine.close(mut engine)` when shutting down to release the kernel poller
+/// and all open listener/forwarded descriptors.
+pub struct ForwardEngine {
+    priv poller: std.sys.Poller,
+    priv closed: bool,
+    priv peer_connected: bool,
+    priv next_token: u64,
+    priv next_listener_id: u64,
+    priv next_socks_id: u64,
+    priv next_connect_id: u64,
+    priv next_client_fd: i32,
+    priv next_socket_id: i32,
+    priv tokens: Map<u64, TokenKind>,
+    priv listeners: Map<u64, ListenerEntry>,
+    priv pending_socks: Map<u64, PendingSocksEntry>,
+    priv pending_sources: Map<i32, PendingSourceEntry>,
+    priv pending_connects: Map<u64, PendingConnectEntry>,
+    priv sources: Map<i32, ActiveSocket>,
+    priv destinations: Map<i32, ActiveSocket>,
+    priv x11_forward: Option<et_net.x11.X11Forward>,
+    priv agent_socket_path: str,
+    priv agent_session_binds: Vec<Vec<u8>>,
+    priv priority_outbound: std.VecDeque<et_core.packet.Packet>,
+    priv outbound: std.VecDeque<et_core.packet.Packet>,
+    priv events: Vec<std.sys.PollEvent>,
+    priv read_scratch: Vec<u8>,
+}
+
+// ── Low-Level Descriptor Helpers ─────────────────────────────────────────────
+
+priv fn close_raw_quiet(raw_fd: i32) needs { std.os.Libc } {
+    if raw_fd >= 0i32 {
+        std.os.close_quiet(move std.os.from_raw(raw_fd))
+    }
+}
+
+priv fn deregister_and_close(
+    mut poller: std.sys.Poller,
+    raw_fd: i32,
+) needs { std.sys.Poll, std.os.Libc } {
+    if raw_fd >= 0i32 {
+        let _ignored: Result<(), std.sys.IoError> = try std.sys.Poll.deregister(mut poller, raw_fd)
+        close_raw_quiet(raw_fd)
+    }
+}
+
+priv fn accept_nonblocking_raw(
+    listener_raw: i32,
+) -> Option<std.os.Fd> needs { std.sys.Net } fails { std.sys.IoError } {
+    let tmp: std.os.Fd = std.os.from_raw(listener_raw)
+    let res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept_nonblocking(tmp)
+    let _raw: i32 = std.os.into_raw(move tmp)
+    match move res {
+        .Ok(accepted) => .Some(move accepted),
+        .Err(err) => {
+            if err.kind is .WouldBlock {
+                return .None
+            }
+            fail err
+        }
+    }
+}
+
+priv fn connect_finish_raw(raw_fd: i32) needs { std.sys.Net } fails { std.sys.IoError } {
+    let tmp: std.os.Fd = std.os.from_raw(raw_fd)
+    let res: Result<(), std.sys.IoError> = try std.sys.Net.connect_finish(tmp)
+    let _raw: i32 = std.os.into_raw(move tmp)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e,
+    }
+}
+
+priv fn interest_for(read: bool, write: bool) -> Option<std.sys.Interest> {
+    if read && write {
+        .Some(std.sys.Interest.of(.Readable).with(.Writable))
+    } else if read {
+        .Some(std.sys.Interest.of(.Readable))
+    } else if write {
+        .Some(std.sys.Interest.of(.Writable))
+    } else {
+        .None
+    }
+}
+
+priv fn resolve_tcp_addr(
+    host: str,
+    port: u16,
+) -> std.sys.SocketAddr needs { std.sys.Dns } fails { ForwardError } {
+    let effective_host: str = if host == "localhost" || host == "LOCALHOST" {
+        "127.0.0.1"
+    } else {
+        host
+    }
+    let parsed: Result<std.sys.SocketAddr, std.Malformed> =
+        try std.sys.SocketAddr.parse_ip(effective_host, port)
+    if parsed is .Ok(addr) {
+        return addr
+    }
+    let resolved_res: Result<Vec<str>, std.sys.DnsError> = try std.sys.Dns.resolve(host)
+    let ips: Vec<str> = match move resolved_res {
+        .Ok(v) => move v,
+        .Err(_) => fail ForwardError.InvalidEndpoint { message: "DNS resolution failed" },
+    }
+    let i: u64 = 0u64
+    while i < ips.len() {
+        let cand: Result<std.sys.SocketAddr, std.Malformed> =
+            try std.sys.SocketAddr.parse_ip(ips[i], port)
+        if cand is .Ok(addr) {
+            return addr
+        }
+        i += 1u64
+    }
+    fail ForwardError.InvalidEndpoint { message: "No usable IP address resolved" }
+}
+
+priv fn emit_proto_packet(
+    mut queue: std.VecDeque<et_core.packet.Packet>,
+    header: et_core.proto.TerminalPacketType,
+    move payload: Vec<u8>,
+) {
+    queue.push_back(et_core.packet.Packet.new(header.to_u8(), move payload))
+}
+
+priv fn active_can_read(sock: ActiveSocket) -> bool {
+    if sock.read_closed {
+        return false
+    }
+    match sock.peer_window {
+        .Some(win) => sock.in_flight_bytes < win.bytes && sock.in_flight_packets < win.packets,
+        .None => true,
+    }
+}
+
+priv fn active_max_read(sock: ActiveSocket) -> u64 {
+    if sock.read_closed {
+        return 0u64
+    }
+    match sock.peer_window {
+        .Some(win) => {
+            if sock.in_flight_bytes >= win.bytes || sock.in_flight_packets >= win.packets {
+                return 0u64
+            }
+            let rem: i64 = win.bytes - sock.in_flight_bytes
+            let rem_u64: u64 = rem.to_u64()
+            if rem_u64 < FORWARD_READ_LEN { rem_u64 } else { FORWARD_READ_LEN }
+        }
+        .None => FORWARD_READ_LEN,
+    }
+}
+
+priv fn credit_batch(window: i64, cap: i64) -> i64 {
+    let eighth: i64 = window / 8i64
+    if eighth < 1i64 {
+        1i64
+    } else if eighth > cap {
+        cap
+    } else {
+        eighth
+    }
+}
+
+priv fn active_credit_due(sock: ActiveSocket) -> bool {
+    let .Some(win) = sock.peer_window else {
+        return false
+    }
+    if sock.credit_bytes <= 0i64 || sock.credit_packets <= 0i64 {
+        return false
+    }
+    if sock.credit_bytes >= credit_batch(win.bytes, CREDIT_RETURN_THRESHOLD)
+        || sock.credit_packets >= credit_batch(win.packets, PACKET_CREDIT_RETURN_THRESHOLD)
+    {
+        return true
+    }
+    if sock.write_queue.is_empty()
+        && (sock.credit_bytes >= DRAINED_CREDIT_BYTES
+            || sock.credit_packets >= DRAINED_CREDIT_PACKETS)
+    {
+        return true
+    }
+    false
+}
+
+priv fn sync_active_interest(
+    mut poller: std.sys.Poller,
+    mut sock: ActiveSocket,
+) needs { std.sys.Poll } {
+    let want_read: bool = active_can_read(sock)
+    let want_write: bool = !sock.write_queue.is_empty()
+    if want_read == sock.watched_read && want_write == sock.watched_write {
+        return
+    }
+    let was_registered: bool = sock.watched_read || sock.watched_write
+    match interest_for(want_read, want_write) {
+        .Some(interest) => {
+            let tok: std.sys.Token = std.sys.Token { raw: sock.token }
+            if was_registered {
+                let _r: Result<(), std.sys.IoError> =
+                    try std.sys.Poll.modify(mut poller, sock.raw_fd, tok, interest)
+            } else {
+                let _r: Result<(), std.sys.IoError> =
+                    try std.sys.Poll.register(mut poller, sock.raw_fd, tok, interest)
+            }
+        }
+        .None => {
+            if was_registered {
+                let _r: Result<(), std.sys.IoError> =
+                    try std.sys.Poll.deregister(mut poller, sock.raw_fd)
+            }
+        }
+    }
+    sock.watched_read = want_read
+    sock.watched_write = want_write
+}
+
+priv fn active_s2d(role: ForwardRole) -> bool {
+    role is .Source
+}
+
+// ── Engine Construction & Lifecycle ──────────────────────────────────────────
+
+/// Create a new non-blocking `ForwardEngine`.
+pub fn ForwardEngine.new() -> ForwardEngine needs { std.sys.Poll } fails { ForwardError } {
+    let poller_res: Result<std.sys.Poller, std.sys.IoError> = try std.sys.Poll.open()
+    let poller: std.sys.Poller = match move poller_res {
+        .Ok(p) => move p,
+        .Err(err) => fail ForwardError.Io { err },
+    }
+    ForwardEngine {
+        poller: move poller,
+        closed: false,
+        peer_connected: true,
+        next_token: 1u64,
+        next_listener_id: 1u64,
+        next_socks_id: 1u64,
+        next_connect_id: 1u64,
+        next_client_fd: 1i32,
+        next_socket_id: 1i32,
+        tokens: Map.new<u64, TokenKind>(),
+        listeners: Map.new<u64, ListenerEntry>(),
+        pending_socks: Map.new<u64, PendingSocksEntry>(),
+        pending_sources: Map.new<i32, PendingSourceEntry>(),
+        pending_connects: Map.new<u64, PendingConnectEntry>(),
+        sources: Map.new<i32, ActiveSocket>(),
+        destinations: Map.new<i32, ActiveSocket>(),
+        x11_forward: .None,
+        agent_socket_path: "",
+        agent_session_binds: Vec.new<Vec<u8>>(),
+        priority_outbound: std.VecDeque.new<et_core.packet.Packet>(),
+        outbound: std.VecDeque.new<et_core.packet.Packet>(),
+        events: Vec.with_capacity<std.sys.PollEvent>(64u64),
+        read_scratch: Vec.filled<u8>(DATA_HEADROOM + FORWARD_READ_LEN, 0u8),
+    }
+}
+
+/// Register an `X11Forward` config so inbound destination requests matching
+/// `forward.destination` connect to `forward.endpoint` and rewrite the setup cookie.
+pub fn ForwardEngine.set_x11_forward(
+    mut e: ForwardEngine,
+    forward: et_net.x11.X11Forward,
+) {
+    e.x11_forward = .Some(forward.clone())
+}
+
+/// Register recorded OpenSSH `session-bind@openssh.com` request bodies to replay at the
+/// start of every forwarded Unix connection targeting `agent_socket_path` (`#879`/`#881`).
+pub fn ForwardEngine.set_agent_session_binds(
+    mut e: ForwardEngine,
+    agent_socket_path: str,
+    binds: [Vec<u8>],
+) {
+    e.agent_socket_path = agent_socket_path.clone()
+    let copy: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(binds.len)
+    for i: u64 in 0u64..binds.len {
+        let item: Vec<u8> = Vec.with_capacity<u8>(binds[i].len())
+        item.push_bytes(binds[i])
+        copy.push(move item)
+    }
+    e.agent_session_binds = move copy
+}
+
+/// Returns `true` when an outbound forwarding packet carries no user payload bytes and
+/// no error — only a clean EOF/close notification or receive-window credit update (`9cc23cb`).
+pub fn is_benign_teardown_packet(packet: et_core.packet.Packet) -> bool {
+    if packet.header() != et_core.proto.TerminalPacketType.PortForwardData.to_u8() {
+        return false
+    }
+    let .Ok(data) = try et_core.proto.PortForwardData.decode(packet.payload()) else {
+        return false
+    }
+    let has_data: bool = match data.buffer {
+        .Some(b) => !b.is_empty(),
+        .None => false,
+    }
+    let has_error: bool = match data.error {
+        .Some(msg) => !msg.is_empty(),
+        .None => false,
+    }
+    !has_data
+        && !has_error
+        && (data.closed == .Some(true) || data.half_close == .Some(true) || data.window.is_some())
+}
+
+/// Notify the engine whether the encrypted ET transport to the remote peer is currently
+/// connected. When transitioning to connected, held destination requests are flushed (`#917`).
+pub fn ForwardEngine.set_peer_connected(mut e: ForwardEngine, connected: bool) {
+    e.peer_connected = connected
+    if !connected {
+        return
+    }
+    let ids: Vec<i32> = e.pending_sources.keys()
+    let i: u64 = 0u64
+    while i < ids.len() {
+        let cid: i32 = ids[i]
+        if e.pending_sources.remove(cid) is .Some(entry) {
+            if !entry.request_sent {
+                let req: et_core.proto.PortForwardDestinationRequest =
+                    et_core.proto.PortForwardDestinationRequest {
+                        destination: .Some(entry.destination.clone()),
+                        fd: .Some(cid),
+                        window: .Some(advertised_window()),
+                    }
+                emit_proto_packet(
+                    mut e.outbound,
+                    et_core.proto.TerminalPacketType.PortForwardDestinationRequest,
+                    req.encode(),
+                )
+                entry.request_sent = true
+            }
+            e.pending_sources.insert(cid, move entry)
+        }
+        i += 1u64
+    }
+}
+
+pub fn ForwardEngine.has_outbound(e: ForwardEngine) -> bool {
+    !e.priority_outbound.is_empty() || !e.outbound.is_empty()
+}
+
+pub fn ForwardEngine.outbound_len(e: ForwardEngine) -> u64 {
+    e.priority_outbound.len() + e.outbound.len()
+}
+
+/// Pop the next outbound ET packet, draining high-priority window credits and control
+/// replies ahead of ordinary data frames.
+pub fn ForwardEngine.pop_outbound(mut e: ForwardEngine) -> Option<et_core.packet.Packet> {
+    if e.priority_outbound.pop_front() is .Some(pkt) {
+        return .Some(move pkt)
+    }
+    e.outbound.pop_front()
+}
+
+pub fn ForwardEngine.stats(e: ForwardEngine) -> ForwardStats {
+    ForwardStats {
+        listeners: e.listeners.len(),
+        pending_socks: e.pending_socks.len(),
+        pending_connects: e.pending_connects.len(),
+        pending_sources: e.pending_sources.len(),
+        active_sources: e.sources.len(),
+        active_destinations: e.destinations.len(),
+    }
+}
+
+priv fn total_tracked_sockets(e: ForwardEngine) -> u64 {
+    e.pending_socks.len()
+        + e.pending_sources.len()
+        + e.pending_connects.len()
+        + e.sources.len()
+        + e.destinations.len()
+}
+
+priv fn alloc_token(mut e: ForwardEngine) -> u64 {
+    let tok: u64 = e.next_token
+    e.next_token += 1u64
+    tok
+}
+
+priv fn alloc_client_fd(mut e: ForwardEngine) -> i32 fails { ForwardError } {
+    if e.next_client_fd == std.i32.MAX {
+        fail ForwardError.Protocol { message: "client fd id exhausted" }
+    }
+    let id: i32 = e.next_client_fd
+    e.next_client_fd += 1i32
+    id
+}
+
+priv fn alloc_socket_id(mut e: ForwardEngine) -> i32 fails { ForwardError } {
+    if e.next_socket_id == std.i32.MAX {
+        fail ForwardError.Protocol { message: "forwarding socket id exhausted" }
+    }
+    let id: i32 = e.next_socket_id
+    e.next_socket_id += 1i32
+    id
+}
+
+// ── Listener & Direct Source Registration ────────────────────────────────────
+
+priv fn register_listener_internal(
+    mut e: ForwardEngine,
+    source: et_core.proto.SocketEndpoint,
+    move destination: Option<et_core.proto.SocketEndpoint>,
+) -> ListenerInfo needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.os.Libc } fails { ForwardError } {
+    if e.closed {
+        fail ForwardError.Unavailable
+    }
+    let ep: ForwardEndpoint = parse_endpoint(source, true)?
+    let raw_fd: i32 = -1i32
+    let is_unix: bool = false
+    let unix_path: Option<str> = .None
+    let bound_port: Option<u16> = .None
+    let stored_source: ForwardEndpoint = ep.clone()
+
+    match ep {
+        .Tcp { host, port } => {
+            let fd_res: Result<std.os.Fd, std.sys.IoError> =
+                try et_net.bind_tcp_host(.Some(host), port, et_net.DEFAULT_LISTEN_BACKLOG)
+            let fd: std.os.Fd = match move fd_res {
+                .Ok(f) => move f,
+                .Err(err) => fail ForwardError.Io { err },
+            }
+            let nb_res: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(fd, true)
+            if nb_res is .Err(err) {
+                std.sys.Net.close_quiet(move fd)
+                fail ForwardError.Io { err }
+            }
+            let port_res: Result<u16, std.sys.IoError> = try std.sys.Net.local_port(fd)
+            match port_res {
+                .Ok(p) => bound_port = .Some(p),
+                .Err(err) => {
+                    std.sys.Net.close_quiet(move fd)
+                    fail ForwardError.Io { err }
+                }
+            }
+            raw_fd = std.os.into_raw(move fd)
+        }
+        .Unix { path } => {
+            let fd_res: Result<std.os.Fd, std.sys.IoError> =
+                try std.sys.Unix.listen_with_mode(path, et_net.DEFAULT_LISTEN_BACKLOG, 0o600u32)
+            let fd: std.os.Fd = match move fd_res {
+                .Ok(f) => move f,
+                .Err(err) => fail ForwardError.Io { err },
+            }
+            let nb_res: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(fd, true)
+            if nb_res is .Err(err) {
+                std.sys.Net.close_quiet(move fd)
+                fail ForwardError.Io { err }
+            }
+            raw_fd = std.os.into_raw(move fd)
+            is_unix = true
+            unix_path = .Some(path)
+        }
+    }
+
+    let listener_id: u64 = e.next_listener_id
+    e.next_listener_id += 1u64
+    let token: u64 = alloc_token(mut e)
+    let reg_res: Result<(), std.sys.IoError> = try std.sys.Poll.register(
+        mut e.poller,
+        raw_fd,
+        std.sys.Token { raw: token },
+        std.sys.Interest.of(.Readable),
+    )
+    if reg_res is .Err(err) {
+        close_raw_quiet(raw_fd)
+        fail ForwardError.Io { err }
+    }
+    let info_unix: Option<str> = match unix_path {
+        .Some(p) => .Some(p.clone()),
+        .None => .None,
+    }
+    e.tokens.insert(token, TokenKind.Listener { listener_id })
+    e.listeners.insert(
+        listener_id,
+        ListenerEntry {
+            raw_fd,
+            token,
+            is_unix,
+            unix_path: move unix_path,
+            port: bound_port,
+            source: move stored_source,
+            destination: move destination,
+        },
+    )
+    ListenerInfo {
+        listener_id,
+        port: bound_port,
+        unix_path: move info_unix,
+    }
+}
+
+priv fn norm_tcp_host(host: str) -> str {
+    if host.is_empty() || host == "localhost" || host == "LOCALHOST" {
+        "127.0.0.1"
+    } else {
+        host.clone()
+    }
+}
+
+priv fn endpoints_match_for_cancel(a: ForwardEndpoint, b: ForwardEndpoint, bound_port: Option<u16>) -> bool {
+    match a {
+        .Tcp { host: ah, port: ap } => match b {
+            .Tcp { host: bh, port: bp } => {
+                let eff_ap: u16 = match bound_port {
+                    .Some(p) => if ap == 0u16 { p } else { ap },
+                    .None => ap,
+                }
+                norm_tcp_host(ah) == norm_tcp_host(bh) && eff_ap == bp
+            }
+            .Unix { .. } => false,
+        },
+        .Unix { path: ap } => match b {
+            .Unix { path: bp } => ap == bp,
+            .Tcp { .. } => false,
+        },
+    }
+}
+
+priv fn opt_proto_endpoints_match(
+    a: Option<et_core.proto.SocketEndpoint>,
+    b: Option<et_core.proto.SocketEndpoint>,
+) -> bool {
+    match a {
+        .None => b.is_none(),
+        .Some(ae) => match b {
+            .None => false,
+            .Some(be) => {
+                let pa: Result<ForwardEndpoint, ForwardError> = try parse_endpoint(ae, false)
+                let pb: Result<ForwardEndpoint, ForwardError> = try parse_endpoint(be, false)
+                match (move pa, move pb) {
+                    (.Ok(fa), .Ok(fb)) => endpoints_match_for_cancel(fa, fb, .None),
+                    _ => false,
+                }
+            }
+        },
+    }
+}
+
+/// Cancel a previously registered local/dynamic listener matching `(source, destination)`
+/// (used by ControlMaster `-O cancel` / `MUX_C_CLOSE_FWD`). Returns `true` if a listener
+/// was found and closed.
+pub fn ForwardEngine.cancel_listener(
+    mut e: ForwardEngine,
+    source: et_core.proto.SocketEndpoint,
+    destination: Option<et_core.proto.SocketEndpoint>,
+) -> bool needs { std.sys.Poll, std.os.Libc } {
+    let .Ok(want_src) = try parse_endpoint(source, true) else {
+        return false
+    }
+    let lids: Vec<u64> = e.listeners.keys()
+    let i: u64 = 0u64
+    let removed_any: bool = false
+    while i < lids.len() {
+        let lid: u64 = lids[i]
+        let matched: bool = match e.listeners.get_view(lid) {
+            .Some(l) => {
+                endpoints_match_for_cancel(l.source, want_src, l.port)
+                    && opt_proto_endpoints_match(l.destination, destination)
+            }
+            .None => false,
+        }
+        if matched {
+            if e.listeners.remove(lid) is .Some(l) {
+                let _t: Option<TokenKind> = e.tokens.remove(l.token)
+                deregister_and_close(mut e.poller, l.raw_fd)
+                if l.unix_path is .Some(p) {
+                    std.os.unlink_quiet(p)
+                }
+                removed_any = true
+            }
+        }
+        i += 1u64
+    }
+    removed_any
+}
+
+/// Bind a static forwarding listener (`-L` or `-R`) accepting connections on `source`
+/// and requesting remote dials to `destination`.
+pub fn ForwardEngine.add_listener(
+    mut e: ForwardEngine,
+    source: et_core.proto.SocketEndpoint,
+    destination: et_core.proto.SocketEndpoint,
+) -> ListenerInfo needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.os.Libc } fails { ForwardError } {
+    register_listener_internal(mut e, source, move .Some(destination.clone()))?
+}
+
+/// Bind a dynamic SOCKS4/4a/5 forwarding listener (`-D`) on `source`.
+pub fn ForwardEngine.add_socks_listener(
+    mut e: ForwardEngine,
+    source: et_core.proto.SocketEndpoint,
+) -> ListenerInfo needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.os.Libc } fails { ForwardError } {
+    register_listener_internal(mut e, source, move .None)?
+}
+
+/// Attach an already-open stream descriptor as a `ForwardRole.Source` (e.g., `et -W`
+/// stdio bridge) and initiate a destination request to `destination`.
+pub fn ForwardEngine.attach_source_fd(
+    mut e: ForwardEngine,
+    move fd: std.os.Fd,
+    destination: et_core.proto.SocketEndpoint,
+) -> i32 needs { std.sys.Net, std.os.Libc } fails { ForwardError } {
+    if e.closed {
+        std.sys.Net.close_quiet(move fd)
+        fail ForwardError.Unavailable
+    }
+    if e.pending_sources.len() >= MAX_UNASSIGNED_FDS
+        || total_tracked_sockets(e) >= MAX_ACTIVE_SOCKETS
+    {
+        std.sys.Net.close_quiet(move fd)
+        fail ForwardError.CapacityExceeded { message: "forwarding socket limit reached" }
+    }
+    let nb_res: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(fd, true)
+    if nb_res is .Err(err) {
+        std.sys.Net.close_quiet(move fd)
+        fail ForwardError.Io { err }
+    }
+    let raw_fd: i32 = std.os.into_raw(move fd)
+    let cid_res: Result<i32, ForwardError> = try alloc_client_fd(mut e)
+    let cid: i32 = match cid_res {
+        .Ok(id) => id,
+        .Err(err) => {
+            close_raw_quiet(raw_fd)
+            fail err
+        }
+    }
+    queue_pending_source(mut e, cid, raw_fd, move destination.clone(), .None, move Vec.new<u8>())
+    cid
+}
+
+/// Attach an already-connected destination stream descriptor (for example, a Unix domain
+/// socket opened inside the user's session via `TERMINAL_SOCKET_CONNECT` #934) and emit
+/// the matching `PortForwardDestinationResponse`.
+pub fn ForwardEngine.attach_destination_fd(
+    mut e: ForwardEngine,
+    client_fd: i32,
+    move fd: std.os.Fd,
+    peer_window: Option<FlowWindow>,
+) -> i32 needs { std.sys.Net, std.sys.Poll, std.os.Libc } fails { ForwardError } {
+    if e.closed {
+        std.sys.Net.close_quiet(move fd)
+        fail ForwardError.Unavailable
+    }
+    if total_tracked_sockets(e) >= MAX_ACTIVE_SOCKETS {
+        std.sys.Net.close_quiet(move fd)
+        emit_destination_error(mut e, client_fd, "Forwarding socket limit reached")
+        fail ForwardError.CapacityExceeded { message: "forwarding socket limit reached" }
+    }
+    let nb_res: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(fd, true)
+    if nb_res is .Err(err) {
+        std.sys.Net.close_quiet(move fd)
+        emit_destination_error(mut e, client_fd, "Failed to configure destination socket")
+        fail ForwardError.Io { err }
+    }
+    let raw_fd: i32 = std.os.into_raw(move fd)
+    let sid_res: Result<i32, ForwardError> = try alloc_socket_id(mut e)
+    let socket_id: i32 = match sid_res {
+        .Ok(id) => id,
+        .Err(err) => {
+            close_raw_quiet(raw_fd)
+            emit_destination_error(mut e, client_fd, "Forwarding socket id exhausted")
+            fail err
+        }
+    }
+    promote_active_socket(
+        mut e,
+        ForwardRole.Destination,
+        socket_id,
+        raw_fd,
+        peer_window,
+        .None,
+    )
+    emit_destination_ok(mut e, client_fd, socket_id, peer_window.is_some())
+    socket_id
+}
+
+/// Emit an error `PortForwardDestinationResponse` for a destination request handled
+/// outside `ForwardEngine` (such as an aborted `TERMINAL_SOCKET_CONNECT` #934 request).
+pub fn ForwardEngine.reject_destination_request(
+    mut e: ForwardEngine,
+    client_fd: i32,
+    message: str,
+) {
+    emit_destination_error(mut e, client_fd, message)
+}
+
+priv fn queue_pending_source(
+    mut e: ForwardEngine,
+    cid: i32,
+    raw_fd: i32,
+    move destination: et_core.proto.SocketEndpoint,
+    socks_version: Option<u8>,
+    move early_data: Vec<u8>,
+) {
+    let sent: bool = false
+    if e.peer_connected {
+        let req: et_core.proto.PortForwardDestinationRequest =
+            et_core.proto.PortForwardDestinationRequest {
+                destination: .Some(destination.clone()),
+                fd: .Some(cid),
+                window: .Some(advertised_window()),
+            }
+        emit_proto_packet(
+            mut e.outbound,
+            et_core.proto.TerminalPacketType.PortForwardDestinationRequest,
+            req.encode(),
+        )
+        sent = true
+    }
+    e.pending_sources.insert(
+        cid,
+        PendingSourceEntry {
+            raw_fd,
+            destination,
+            socks_version,
+            early_data: move early_data,
+            request_sent: sent,
+        },
+    )
+}
+
+// ── Active Socket Operations ─────────────────────────────────────────────────
+
+priv fn emit_credit_if_due(
+    mut e: ForwardEngine,
+    mut sock: ActiveSocket,
+) {
+    if !active_credit_due(sock) {
+        return
+    }
+    let msg: et_core.proto.PortForwardData = et_core.proto.PortForwardData {
+        sourcetodestination: .Some(active_s2d(sock.role)),
+        socketid: .Some(sock.socket_id),
+        window: .Some(et_core.proto.PortForwardWindow {
+            bytes: .Some(sock.credit_bytes),
+            packets: .Some(sock.credit_packets.to_i32()),
+        }),
+    }
+    sock.credit_bytes = 0i64
+    sock.credit_packets = 0i64
+    emit_proto_packet(
+        mut e.priority_outbound,
+        et_core.proto.TerminalPacketType.PortForwardData,
+        msg.encode(),
+    )
+}
+
+priv fn emit_closed_control(
+    mut e: ForwardEngine,
+    role: ForwardRole,
+    socket_id: i32,
+    move error: Option<str>,
+) {
+    let msg: et_core.proto.PortForwardData = et_core.proto.PortForwardData {
+        sourcetodestination: .Some(active_s2d(role)),
+        socketid: .Some(socket_id),
+        error: move error,
+        closed: .Some(true),
+    }
+    emit_proto_packet(
+        mut e.priority_outbound,
+        et_core.proto.TerminalPacketType.PortForwardData,
+        msg.encode(),
+    )
+}
+
+priv fn emit_half_close_control(
+    mut e: ForwardEngine,
+    role: ForwardRole,
+    socket_id: i32,
+) {
+    let msg: et_core.proto.PortForwardData = et_core.proto.PortForwardData {
+        sourcetodestination: .Some(active_s2d(role)),
+        socketid: .Some(socket_id),
+        closed: .Some(true),
+        half_close: .Some(true),
+    }
+    emit_proto_packet(
+        mut e.outbound,
+        et_core.proto.TerminalPacketType.PortForwardData,
+        msg.encode(),
+    )
+}
+
+priv fn destroy_active(
+    mut e: ForwardEngine,
+    move sock: ActiveSocket,
+    notify_peer: bool,
+    error: Option<str>,
+) needs { std.sys.Poll, std.os.Libc } {
+    let _tok: Option<TokenKind> = e.tokens.remove(sock.token)
+    deregister_and_close(mut e.poller, sock.raw_fd)
+    if notify_peer {
+        emit_closed_control(mut e, sock.role, sock.socket_id, error.clone())
+    }
+}
+
+priv fn take_active(
+    mut e: ForwardEngine,
+    role: ForwardRole,
+    socket_id: i32,
+) -> Option<ActiveSocket> {
+    match role {
+        .Source => e.sources.remove(socket_id),
+        .Destination => e.destinations.remove(socket_id),
+    }
+}
+
+priv fn put_active(
+    mut e: ForwardEngine,
+    move sock: ActiveSocket,
+) {
+    let id: i32 = sock.socket_id
+    match sock.role {
+        .Source => e.sources.insert(id, move sock),
+        .Destination => e.destinations.insert(id, move sock),
+    }
+}
+
+/// Attempt to drain `sock.write_queue` onto `sock.raw_fd` non-blockingly.
+/// Returns `true` if the socket remains healthy, or `false` on fatal write error.
+priv fn flush_active_writes(
+    mut e: ForwardEngine,
+    mut sock: ActiveSocket,
+) -> bool needs { std.os.Libc } {
+    while !sock.write_queue.is_empty() {
+        let .Some(front) = sock.write_queue.pop_front() else { break }
+        let flen: u64 = front.len()
+        if sock.write_offset >= flen {
+            sock.write_offset = 0u64
+            if sock.peer_window.is_some() {
+                sock.credit_packets += 1i64
+            }
+            continue
+        }
+        let send_res: Result<u64, std.os.Errno> =
+            try et_net.send_raw(sock.raw_fd, front.view_range(sock.write_offset, flen))
+        match send_res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    sock.write_queue.push_front(move front)
+                    return false
+                }
+                sock.write_offset += n
+                if n <= sock.pending_write_bytes {
+                    sock.pending_write_bytes -= n
+                } else {
+                    sock.pending_write_bytes = 0u64
+                }
+                if sock.peer_window.is_some() {
+                    sock.credit_bytes += n.to_i64()
+                }
+                if sock.write_offset >= flen {
+                    sock.write_offset = 0u64
+                    if sock.peer_window.is_some() {
+                        sock.credit_packets += 1i64
+                    }
+                } else {
+                    sock.write_queue.push_front(move front)
+                    break
+                }
+            }
+            .Err(err) => {
+                if et_net.errno_is_wouldblock(err) {
+                    sock.write_queue.push_front(move front)
+                    break
+                }
+                return false
+            }
+        }
+    }
+    if sock.write_queue.is_empty() && sock.peer_half_closed && !sock.write_closed {
+        let _sh: Result<(), std.os.Errno> = try et_net.shutdown_write_raw(sock.raw_fd)
+        sock.write_closed = true
+    }
+    emit_credit_if_due(mut e, mut sock)
+    true
+}
+
+/// Enqueue inbound payload bytes onto `sock` (applying X11 setup rewrite if configured)
+/// and attempt an immediate speculative non-blocking write when the queue is empty.
+/// Returns `true` if `sock` stays alive, `false` if it must be torn down.
+priv fn deliver_inbound_bytes(
+    mut e: ForwardEngine,
+    mut sock: ActiveSocket,
+    data: [u8],
+) -> bool needs { std.os.Libc } {
+    if sock.write_closed {
+        return true
+    }
+    let x11_opt: Option<et_net.x11.X11Setup> =
+        std.mem.take<Option<et_net.x11.X11Setup>>(mut sock.x11_setup)
+    let to_write: Vec<u8> = Vec.new<u8>()
+    let has_data: bool = false
+    match move x11_opt {
+        .Some(setup) => {
+            let rw_res: Result<Option<Vec<u8>>, et_net.x11.X11SetupRejected> =
+                try setup.rewrite(data)
+            match move rw_res {
+                .Ok(.Some(rewritten)) => {
+                    if !setup.is_complete() {
+                        sock.x11_setup = .Some(move setup)
+                    }
+                    to_write = move rewritten
+                    has_data = !to_write.is_empty()
+                }
+                .Ok(.None) => {
+                    sock.x11_setup = .Some(move setup)
+                    return true
+                }
+                .Err(_) => return false,
+            }
+        }
+        .None => {
+            if data.len == 0u64 {
+                return true
+            }
+            // Fast path: speculative direct write when queue is empty (0 allocation if fully accepted).
+            if sock.write_queue.is_empty() {
+                let send_res: Result<u64, std.os.Errno> = try et_net.send_raw(sock.raw_fd, data)
+                match send_res {
+                    .Ok(n) => {
+                        if n == 0u64 {
+                            return false
+                        }
+                        if sock.peer_window.is_some() {
+                            sock.credit_bytes += n.to_i64()
+                        }
+                        if n == data.len {
+                            if sock.peer_window.is_some() {
+                                sock.credit_packets += 1i64
+                                emit_credit_if_due(mut e, mut sock)
+                            }
+                            return true
+                        }
+                        let rem: Vec<u8> = Vec.with_capacity<u8>(data.len - n)
+                        rem.push_bytes(data[n..data.len])
+                        sock.pending_write_bytes += rem.len()
+                        sock.write_queue.push_back(move rem)
+                        if sock.peer_window.is_some() {
+                            emit_credit_if_due(mut e, mut sock)
+                        }
+                        return true
+                    }
+                    .Err(err) => {
+                        if !et_net.errno_is_wouldblock(err) {
+                            return false
+                        }
+                        // WouldBlock: fall through to queue copy below.
+                    }
+                }
+            }
+            let copy_buf: Vec<u8> = Vec.with_capacity<u8>(data.len)
+            copy_buf.push_bytes(data)
+            to_write = move copy_buf
+            has_data = true
+        }
+    }
+    if has_data {
+        sock.pending_write_bytes += to_write.len()
+        sock.write_queue.push_back(move to_write)
+        return flush_active_writes(mut e, mut sock)
+    }
+    true
+}
+
+/// Read available bytes from `sock.raw_fd` directly into `e.read_scratch[DATA_HEADROOM..]`
+/// respecting `sock.peer_window` and emit inline-encoded `PortForwardData` packets.
+/// Returns `true` if `sock` stays alive, `false` if it was closed/errored and must be torn down.
+priv fn pump_active_reads(
+    mut e: ForwardEngine,
+    mut sock: ActiveSocket,
+) -> bool needs { std.os.Libc } {
+    // Bound reads per poll turn so one busy socket cannot starve sibling sockets.
+    let reads_done: u64 = 0u64
+    while reads_done < 8u64 {
+        let max_read: u64 = active_max_read(sock)
+        if max_read == 0u64 {
+            break
+        }
+        let end_idx: u64 = DATA_HEADROOM + max_read
+        let scratch_view: [u8] = e.read_scratch.view_of_mut()
+        let recv_res: Result<u64, std.os.Errno> =
+            try et_net.recv_raw(sock.raw_fd, mut scratch_view[DATA_HEADROOM..end_idx])
+        match recv_res {
+            .Ok(0u64) => {
+                sock.read_closed = true
+                if sock.write_closed {
+                    return false
+                }
+                emit_half_close_control(mut e, sock.role, sock.socket_id)
+                return true
+            }
+            .Ok(n) => {
+                // Strip any pending SSH agent `session-bind@openssh.com` replies before forwarding.
+                let emit_inline: bool = true
+                let filtered_bytes: Vec<u8> = Vec.new<u8>()
+                let abr_opt: Option<et_net.ssh_agent_session_bind.AgentSessionBindReplies> =
+                    std.mem.take<Option<et_net.ssh_agent_session_bind.AgentSessionBindReplies>>(
+                        mut sock.agent_bind_replies,
+                    )
+                if move abr_opt is .Some(abr) {
+                    emit_inline = false
+                    let raw_slice: [u8] =
+                        e.read_scratch.view_range(DATA_HEADROOM, DATA_HEADROOM + n)
+                    match try abr.consume(raw_slice) {
+                        .Ok(rest) => {
+                            if !abr.is_complete() {
+                                sock.agent_bind_replies = .Some(move abr)
+                            }
+                            filtered_bytes = move rest
+                        }
+                        .Err(_) => return false,
+                    }
+                }
+                if emit_inline {
+                    let (start, total_len) = encode_data_packet_inline(
+                        mut e.read_scratch,
+                        active_s2d(sock.role),
+                        sock.socket_id,
+                        n,
+                    )
+                    let pkt_payload: Vec<u8> = Vec.with_capacity<u8>(total_len)
+                    pkt_payload.push_bytes(e.read_scratch.view_range(start, start + total_len))
+                    emit_proto_packet(
+                        mut e.outbound,
+                        et_core.proto.TerminalPacketType.PortForwardData,
+                        move pkt_payload,
+                    )
+                    if sock.peer_window is .Some(_) {
+                        sock.in_flight_bytes += n.to_i64()
+                        sock.in_flight_packets += 1i64
+                    }
+                } else if !filtered_bytes.is_empty() {
+                    let flen: u64 = filtered_bytes.len()
+                    let pkt_payload: Vec<u8> =
+                        encode_data_packet(active_s2d(sock.role), sock.socket_id, filtered_bytes)
+                    emit_proto_packet(
+                        mut e.outbound,
+                        et_core.proto.TerminalPacketType.PortForwardData,
+                        move pkt_payload,
+                    )
+                    if sock.peer_window is .Some(_) {
+                        sock.in_flight_bytes += flen.to_i64()
+                        sock.in_flight_packets += 1i64
+                    }
+                }
+                reads_done += 1u64
+                if n < max_read {
+                    break
+                }
+            }
+            .Err(err) => {
+                if et_net.errno_is_wouldblock(err) {
+                    break
+                }
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn promote_active_socket(
+    mut e: ForwardEngine,
+    role: ForwardRole,
+    socket_id: i32,
+    raw_fd: i32,
+    peer_window: Option<FlowWindow>,
+    move x11_setup: Option<et_net.x11.X11Setup>,
+) needs { std.sys.Poll } {
+    let token: u64 = alloc_token(mut e)
+    let sock: ActiveSocket = ActiveSocket {
+        role,
+        socket_id,
+        raw_fd,
+        token,
+        read_closed: false,
+        write_closed: false,
+        peer_half_closed: false,
+        x11_setup: move x11_setup,
+        agent_bind_replies: .None,
+        peer_window,
+        in_flight_bytes: 0i64,
+        in_flight_packets: 0i64,
+        credit_bytes: 0i64,
+        credit_packets: 0i64,
+        write_queue: std.VecDeque.new<Vec<u8>>(),
+        write_offset: 0u64,
+        pending_write_bytes: 0u64,
+        watched_read: false,
+        watched_write: false,
+    }
+    sync_active_interest(mut e.poller, mut sock)
+    e.tokens.insert(token, TokenKind.Active { role, socket_id })
+    put_active(mut e, move sock)
+}
+
+// ── Inbound Protocol Packet Handlers ─────────────────────────────────────────
+
+priv fn emit_destination_error(
+    mut e: ForwardEngine,
+    client_fd: i32,
+    message: str,
+) {
+    let resp: et_core.proto.PortForwardDestinationResponse =
+        et_core.proto.PortForwardDestinationResponse {
+            clientfd: .Some(client_fd),
+            error: .Some(message.clone()),
+        }
+    emit_proto_packet(
+        mut e.priority_outbound,
+        et_core.proto.TerminalPacketType.PortForwardDestinationResponse,
+        resp.encode(),
+    )
+}
+
+priv fn emit_destination_ok(
+    mut e: ForwardEngine,
+    client_fd: i32,
+    socket_id: i32,
+    windowed: bool,
+) {
+    let win: Option<et_core.proto.PortForwardWindow> = if windowed {
+        .Some(advertised_window())
+    } else {
+        .None
+    }
+    let resp: et_core.proto.PortForwardDestinationResponse =
+        et_core.proto.PortForwardDestinationResponse {
+            clientfd: .Some(client_fd),
+            socketid: .Some(socket_id),
+            window: move win,
+        }
+    emit_proto_packet(
+        mut e.priority_outbound,
+        et_core.proto.TerminalPacketType.PortForwardDestinationResponse,
+        resp.encode(),
+    )
+}
+
+priv fn handle_destination_request(
+    mut e: ForwardEngine,
+    payload: [u8],
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.os.Libc } fails { ForwardError } {
+    let req_res: Result<et_core.proto.PortForwardDestinationRequest, et_core.wire.WireError> =
+        try et_core.proto.PortForwardDestinationRequest.decode(payload)
+    let req: et_core.proto.PortForwardDestinationRequest = match move req_res {
+        .Ok(r) => move r,
+        .Err(err) => fail ForwardError.Wire { err },
+    }
+    let .Some(client_fd) = req.fd else {
+        fail ForwardError.Protocol { message: "PortForwardDestinationRequest missing fd" }
+    }
+    if total_tracked_sockets(e) >= MAX_ACTIVE_SOCKETS {
+        emit_destination_error(mut e, client_fd, "Forwarding socket limit reached")
+        return
+    }
+    let .Some(dest_ep) = req.destination else {
+        emit_destination_error(mut e, client_fd, "Missing forwarding destination")
+        return
+    }
+    let peer_window: Option<FlowWindow> = decode_window(req.window)
+
+    // Check if this request targets the active synthetic X11 tunnel (`et-x11:<32 alnum>`).
+    let target_ep: et_core.proto.SocketEndpoint = dest_ep.clone()
+    let x11_setup: Option<et_net.x11.X11Setup> = .None
+    if dest_ep.port is .None {
+        if dest_ep.name is .Some(dest_name) {
+            if et_net.x11.is_valid_x11_destination(dest_name) {
+                match e.x11_forward {
+                    .Some(fwd) => {
+                        if fwd.destination != dest_name
+                            || fwd.is_expired(std.perf.now_ns())
+                        {
+                            emit_destination_error(mut e, client_fd, "X11 forwarding rejected")
+                            return
+                        }
+                        target_ep = fwd.endpoint.clone()
+                        x11_setup = .Some(et_net.x11.X11Setup.new(fwd))
+                    }
+                    .None => {
+                        emit_destination_error(mut e, client_fd, "X11 forwarding not enabled")
+                        return
+                    }
+                }
+            }
+        }
+    }
+
+    let parsed_res: Result<ForwardEndpoint, ForwardError> = try parse_endpoint(target_ep, false)
+    let endpoint: ForwardEndpoint = match move parsed_res {
+        .Ok(ep) => move ep,
+        .Err(_) => {
+            emit_destination_error(mut e, client_fd, "Invalid forwarding destination")
+            return
+        }
+    }
+    let socket_id: i32 = alloc_socket_id(mut e)?
+
+    match endpoint {
+        .Tcp { host, port } => {
+            let addr_res: Result<std.sys.SocketAddr, ForwardError> =
+                try resolve_tcp_addr(host, port)
+            let addr: std.sys.SocketAddr = match addr_res {
+                .Ok(a) => a,
+                .Err(_) => {
+                    emit_destination_error(mut e, client_fd, "Failed to resolve destination host")
+                    return
+                }
+            }
+            let start_res: Result<std.os.TcpConnectStart, std.sys.IoError> =
+                try std.sys.Net.connect_start(addr)
+            match move start_res {
+                .Ok(.Connected { fd }) => {
+                    let raw_fd: i32 = std.os.into_raw(move fd)
+                    promote_active_socket(
+                        mut e,
+                        ForwardRole.Destination,
+                        socket_id,
+                        raw_fd,
+                        peer_window,
+                        move x11_setup,
+                    )
+                    emit_destination_ok(mut e, client_fd, socket_id, peer_window.is_some())
+                }
+                .Ok(.InProgress { fd }) => {
+                    let raw_fd: i32 = std.os.into_raw(move fd)
+                    let token: u64 = alloc_token(mut e)
+                    let connect_id: u64 = e.next_connect_id
+                    e.next_connect_id += 1u64
+                    let reg_res: Result<(), std.sys.IoError> = try std.sys.Poll.register(
+                        mut e.poller,
+                        raw_fd,
+                        std.sys.Token { raw: token },
+                        std.sys.Interest.of(.Writable),
+                    )
+                    if reg_res is .Err(_) {
+                        close_raw_quiet(raw_fd)
+                        emit_destination_error(mut e, client_fd, "Failed to watch connect socket")
+                        return
+                    }
+                    e.tokens.insert(token, TokenKind.PendingConnect { connect_id })
+                    e.pending_connects.insert(
+                        connect_id,
+                        PendingConnectEntry {
+                            raw_fd,
+                            token,
+                            client_fd,
+                            socket_id,
+                            peer_window,
+                            x11_setup: move x11_setup,
+                            is_unix: false,
+                            deadline_ns: et_net.deadline_after(
+                                std.perf.now_ns(),
+                                CONNECT_TIMEOUT_NS,
+                            ),
+                        },
+                    )
+                }
+                .Err(_) => {
+                    emit_destination_error(mut e, client_fd, "Failed to connect to TCP destination")
+                }
+            }
+        }
+        .Unix { path } => {
+            let u_res: Result<std.os.Fd, std.os.Errno> =
+                try std.os.unix_connect_nonblocking(path)
+            match move u_res {
+                .Ok(fd) => {
+                    let raw_fd: i32 = std.os.into_raw(move fd)
+                    let pending_binds: Option<Vec<Vec<u8>>> =
+                        et_net.ssh_agent_session_bind.binds_for_destination(
+                            e.agent_socket_path,
+                            e.agent_session_binds,
+                            false,
+                            .Some(path.clone()),
+                        )
+                    promote_active_socket(
+                        mut e,
+                        ForwardRole.Destination,
+                        socket_id,
+                        raw_fd,
+                        peer_window,
+                        move x11_setup,
+                    )
+                    if move pending_binds is .Some(binds) {
+                        if take_active(mut e, ForwardRole.Destination, socket_id) is .Some(sock) {
+                            let framed_all: Vec<u8> = Vec.new<u8>()
+                            let bind_ok: bool = for bi: u64 in 0u64..binds.len() {
+                                match try et_net.ssh_agent_session_bind.frame_agent_message(binds[bi]) {
+                                    .Ok(fr) => framed_all.push_bytes(fr),
+                                    .Err(_) => break false,
+                                }
+                            } else {
+                                true
+                            }
+                            if bind_ok && !framed_all.is_empty() {
+                                sock.agent_bind_replies = .Some(
+                                    et_net.ssh_agent_session_bind.AgentSessionBindReplies.new(
+                                        binds.len(),
+                                        path.clone(),
+                                    ),
+                                )
+                                sock.pending_write_bytes += framed_all.len()
+                                sock.write_queue.push_back(move framed_all)
+                                if !flush_active_writes(mut e, mut sock) {
+                                    destroy_active(mut e, move sock, false, .None)
+                                    emit_destination_error(
+                                        mut e,
+                                        client_fd,
+                                        "Failed to send SSH agent session binding",
+                                    )
+                                    return
+                                }
+                                sync_active_interest(mut e.poller, mut sock)
+                                put_active(mut e, move sock)
+                            } else {
+                                put_active(mut e, move sock)
+                            }
+                        }
+                    }
+                    emit_destination_ok(mut e, client_fd, socket_id, peer_window.is_some())
+                }
+                .Err(_) => {
+                    emit_destination_error(mut e, client_fd, "Failed to connect to Unix destination")
+                }
+            }
+        }
+    }
+}
+
+priv fn handle_destination_response(
+    mut e: ForwardEngine,
+    payload: [u8],
+) needs { std.sys.Poll, std.os.Libc } fails { ForwardError } {
+    let resp_res: Result<et_core.proto.PortForwardDestinationResponse, et_core.wire.WireError> =
+        try et_core.proto.PortForwardDestinationResponse.decode(payload)
+    let resp: et_core.proto.PortForwardDestinationResponse = match move resp_res {
+        .Ok(r) => move r,
+        .Err(err) => fail ForwardError.Wire { err },
+    }
+    let .Some(cid) = resp.clientfd else {
+        fail ForwardError.Protocol { message: "PortForwardDestinationResponse missing clientfd" }
+    }
+    let .Some(pending) = e.pending_sources.remove(cid) else {
+        return
+    }
+    let failed: bool = resp.error is .Some(_) || resp.socketid is .None
+    if failed {
+        if pending.socks_version is .Some(ver) {
+            let reply: Vec<u8> = et_net.socks.socks_connect_reply(ver, false)
+            let _ign: Result<u64, std.os.Errno> = try et_net.send_raw(pending.raw_fd, reply)
+        }
+        close_raw_quiet(pending.raw_fd)
+        return
+    }
+    let .Some(socket_id) = resp.socketid else {
+        close_raw_quiet(pending.raw_fd)
+        return
+    }
+    let peer_window: Option<FlowWindow> = decode_window(resp.window)
+    promote_active_socket(
+        mut e,
+        ForwardRole.Source,
+        socket_id,
+        pending.raw_fd,
+        peer_window,
+        .None,
+    )
+    if pending.socks_version is .Some(ver) {
+        let reply: Vec<u8> = et_net.socks.socks_connect_reply(ver, true)
+        if take_active(mut e, ForwardRole.Source, socket_id) is .Some(sock) {
+            // Queue the SOCKS reply directly to the client without accruing remote window credit.
+            let rem_offset: u64 = 0u64
+            if sock.write_queue.is_empty() {
+                let wr: Result<u64, std.os.Errno> = try et_net.send_raw(sock.raw_fd, reply)
+                match wr {
+                    .Ok(n) => rem_offset = n,
+                    .Err(err) => {
+                        if !et_net.errno_is_wouldblock(err) {
+                            destroy_active(mut e, move sock, true, .None)
+                            return
+                        }
+                    }
+                }
+            }
+            if rem_offset < reply.len() {
+                let tail: Vec<u8> = Vec.with_capacity<u8>(reply.len() - rem_offset)
+                tail.push_bytes(reply.view_range(rem_offset, reply.len()))
+                sock.pending_write_bytes += tail.len()
+                sock.write_queue.push_back(move tail)
+            }
+            sync_active_interest(mut e.poller, mut sock)
+            put_active(mut e, move sock)
+        }
+    }
+    // Forward any pipelined SOCKS `early_data` (already capped at `MAX_DATA_PACKET`).
+    if !pending.early_data.is_empty() {
+        let ed_len: u64 = pending.early_data.len()
+        let encoded: Vec<u8> = encode_data_packet(true, socket_id, pending.early_data)
+        emit_proto_packet(
+            mut e.outbound,
+            et_core.proto.TerminalPacketType.PortForwardData,
+            move encoded,
+        )
+        if take_active(mut e, ForwardRole.Source, socket_id) is .Some(sock) {
+            if sock.peer_window is .Some(_) {
+                sock.in_flight_bytes += ed_len.to_i64()
+                sock.in_flight_packets += 1i64
+            }
+            sync_active_interest(mut e.poller, mut sock)
+            put_active(mut e, move sock)
+        }
+    }
+}
+
+priv fn handle_data_packet(
+    mut e: ForwardEngine,
+    payload: [u8],
+) needs { std.sys.Poll, std.os.Libc } fails { ForwardError } {
+    // Hot path: zero-copy parse for canonical data-only frames.
+    if try_fast_parse_data(payload) is .Some(fast) {
+        let target_role: ForwardRole = if fast.source_to_dest {
+            ForwardRole.Destination
+        } else {
+            ForwardRole.Source
+        }
+        let .Some(sock) = take_active(mut e, target_role, fast.socket_id) else {
+            return
+        }
+        let slice: [u8] = payload[fast.offset..fast.offset + fast.len]
+        if deliver_inbound_bytes(mut e, mut sock, slice) {
+            sync_active_interest(mut e.poller, mut sock)
+            put_active(mut e, move sock)
+        } else {
+            destroy_active(mut e, move sock, true, .None)
+        }
+        return
+    }
+
+    let msg_res: Result<et_core.proto.PortForwardData, et_core.wire.WireError> =
+        try et_core.proto.PortForwardData.decode(payload)
+    let msg: et_core.proto.PortForwardData = match move msg_res {
+        .Ok(m) => move m,
+        .Err(err) => fail ForwardError.Wire { err },
+    }
+    let .Some(s2d) = msg.sourcetodestination else { return }
+    let .Some(socket_id) = msg.socketid else { return }
+    let target_role: ForwardRole = if s2d {
+        ForwardRole.Destination
+    } else {
+        ForwardRole.Source
+    }
+    let .Some(sock) = take_active(mut e, target_role, socket_id) else {
+        return
+    }
+
+    // Apply window credit grant first so the peer's read gate reopens immediately.
+    if decode_credit_grant(msg.window) is .Some(grant) {
+        if sock.peer_window is .Some(_) {
+            if grant.bytes >= sock.in_flight_bytes {
+                sock.in_flight_bytes = 0i64
+            } else {
+                sock.in_flight_bytes -= grant.bytes
+            }
+            if grant.packets >= sock.in_flight_packets {
+                sock.in_flight_packets = 0i64
+            } else {
+                sock.in_flight_packets -= grant.packets
+            }
+        }
+    }
+
+    if msg.buffer is .Some(buf) {
+        if !deliver_inbound_bytes(mut e, mut sock, buf) {
+            destroy_active(mut e, move sock, true, .None)
+            return
+        }
+    }
+
+    let peer_closed: bool = match msg.closed {
+        .Some(c) => c,
+        .None => false,
+    }
+    let peer_half: bool = match msg.half_close {
+        .Some(h) => h,
+        .None => false,
+    }
+    if msg.error is .Some(_) {
+        destroy_active(mut e, move sock, false, .None)
+        return
+    }
+    if peer_half {
+        sock.peer_half_closed = true
+        if sock.write_queue.is_empty() && !sock.write_closed {
+            let _sh: Result<(), std.os.Errno> = try et_net.shutdown_write_raw(sock.raw_fd)
+            sock.write_closed = true
+        }
+        if sock.write_closed && sock.read_closed {
+            destroy_active(mut e, move sock, false, .None)
+            return
+        }
+    } else if peer_closed {
+        // Peer already knows it closed; tear down locally without echoing another close.
+        destroy_active(mut e, move sock, false, .None)
+        return
+    }
+    sync_active_interest(mut e.poller, mut sock)
+    put_active(mut e, move sock)
+}
+
+/// Process one inbound ET port-forwarding packet (`PortForwardDestinationRequest`,
+/// `PortForwardDestinationResponse`, or `PortForwardData`). Returns `true` if handled,
+/// `false` if the packet belongs to another subsystem.
+pub fn ForwardEngine.handle_packet(
+    mut e: ForwardEngine,
+    packet: et_core.packet.Packet,
+) -> bool needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.os.Libc } fails { ForwardError } {
+    if e.closed {
+        fail ForwardError.Unavailable
+    }
+    match et_core.proto.TerminalPacketType.from_u8(packet.header()) {
+        .Some(.PortForwardDestinationRequest) => {
+            handle_destination_request(mut e, packet.payload())?
+            true
+        }
+        .Some(.PortForwardDestinationResponse) => {
+            handle_destination_response(mut e, packet.payload())?
+            true
+        }
+        .Some(.PortForwardData) => {
+            handle_data_packet(mut e, packet.payload())?
+            true
+        }
+        _ => false,
+    }
+}
+
+// ── Poll Event Handlers ──────────────────────────────────────────────────────
+
+priv fn handle_listener_event(
+    mut e: ForwardEngine,
+    listener_id: u64,
+) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    let .Some(listener) = e.listeners.remove(listener_id) else { return }
+    let accepted_count: u64 = 0u64
+    while accepted_count < 32u64 {
+        let acc_res: Result<Option<std.os.Fd>, std.sys.IoError> =
+            try accept_nonblocking_raw(listener.raw_fd)
+        let client_fd: std.os.Fd = match move acc_res {
+            .Ok(.Some(fd)) => move fd,
+            .Ok(.None) => break,
+            .Err(_) => break,
+        }
+        accepted_count += 1u64
+        if total_tracked_sockets(e) >= MAX_ACTIVE_SOCKETS {
+            std.sys.Net.close_quiet(move client_fd)
+            continue
+        }
+        match listener.destination {
+            .Some(dest) => {
+                if e.pending_sources.len() >= MAX_UNASSIGNED_FDS {
+                    std.sys.Net.close_quiet(move client_fd)
+                    continue
+                }
+                let raw: i32 = std.os.into_raw(move client_fd)
+                let cid_res: Result<i32, ForwardError> = try alloc_client_fd(mut e)
+                match cid_res {
+                    .Ok(cid) => {
+                        queue_pending_source(
+                            mut e,
+                            cid,
+                            raw,
+                            move dest.clone(),
+                            .None,
+                            move Vec.new<u8>(),
+                        )
+                    }
+                    .Err(_) => close_raw_quiet(raw),
+                }
+            }
+            .None => {
+                // Dynamic SOCKS listener (`-D`).
+                if e.pending_socks.len() >= MAX_PENDING_SOCKS {
+                    std.sys.Net.close_quiet(move client_fd)
+                    continue
+                }
+                let raw: i32 = std.os.into_raw(move client_fd)
+                let socks_id: u64 = e.next_socks_id
+                e.next_socks_id += 1u64
+                let token: u64 = alloc_token(mut e)
+                let reg_res: Result<(), std.sys.IoError> = try std.sys.Poll.register(
+                    mut e.poller,
+                    raw,
+                    std.sys.Token { raw: token },
+                    std.sys.Interest.of(.Readable),
+                )
+                if reg_res is .Err(_) {
+                    close_raw_quiet(raw)
+                    continue
+                }
+                e.tokens.insert(token, TokenKind.PendingSocks { socks_id })
+                e.pending_socks.insert(
+                    socks_id,
+                    PendingSocksEntry {
+                        raw_fd: raw,
+                        token,
+                        handshake: et_net.socks.SocksHandshake.new(),
+                        reply_offset: 0u64,
+                        deadline_ns: et_net.deadline_after(
+                            std.perf.now_ns(),
+                            SOCKS_HANDSHAKE_TIMEOUT_NS,
+                        ),
+                    },
+                )
+            }
+        }
+    }
+    e.listeners.insert(listener_id, move listener)
+}
+
+priv fn flush_socks_reply(mut entry: PendingSocksEntry) -> bool needs { std.os.Libc } {
+    let rlen: u64 = entry.handshake.reply.len()
+    while entry.reply_offset < rlen {
+        let wr: Result<u64, std.os.Errno> = try et_net.send_raw(
+            entry.raw_fd,
+            entry.handshake.reply.view_range(entry.reply_offset, rlen),
+        )
+        match wr {
+            .Ok(0u64) => return false,
+            .Ok(n) => entry.reply_offset += n,
+            .Err(err) => {
+                if et_net.errno_is_wouldblock(err) {
+                    return true
+                }
+                return false
+            }
+        }
+    }
+    entry.handshake.reply.clear()
+    entry.reply_offset = 0u64
+    true
+}
+
+priv fn handle_pending_socks_event(
+    mut e: ForwardEngine,
+    socks_id: u64,
+    ev: std.sys.PollEvent,
+) needs { std.sys.Poll, std.os.Libc } {
+    let .Some(entry) = e.pending_socks.remove(socks_id) else { return }
+    if ev.error {
+        let _t: Option<TokenKind> = e.tokens.remove(entry.token)
+        deregister_and_close(mut e.poller, entry.raw_fd)
+        return
+    }
+    if ev.writable && entry.reply_offset < entry.handshake.reply.len() {
+        if !flush_socks_reply(mut entry) {
+            let _t: Option<TokenKind> = e.tokens.remove(entry.token)
+            deregister_and_close(mut e.poller, entry.raw_fd)
+            return
+        }
+    }
+    if ev.readable || ev.hangup {
+        let buf: [u8; 4096] = [0u8; 4096]
+        let recv_res: Result<u64, std.os.Errno> = try et_net.recv_raw(entry.raw_fd, mut buf)
+        match recv_res {
+            .Ok(0u64) => {
+                let _t: Option<TokenKind> = e.tokens.remove(entry.token)
+                deregister_and_close(mut e.poller, entry.raw_fd)
+                return
+            }
+            .Ok(n) => {
+                entry.handshake.push(buf[0u64..n])
+                let status: et_net.socks.SocksParseStatus =
+                    et_net.socks.feed_socks_handshake(mut entry.handshake)
+                match status {
+                    .NeedMore => {
+                        if !entry.handshake.reply.is_empty() {
+                            if !flush_socks_reply(mut entry) {
+                                let _t: Option<TokenKind> = e.tokens.remove(entry.token)
+                                deregister_and_close(mut e.poller, entry.raw_fd)
+                                return
+                            }
+                        }
+                    }
+                    .Complete => {
+                        let _t: Option<TokenKind> = e.tokens.remove(entry.token)
+                        let _d: Result<(), std.sys.IoError> =
+                            try std.sys.Poll.deregister(mut e.poller, entry.raw_fd)
+                        if e.pending_sources.len() >= MAX_UNASSIGNED_FDS {
+                            let rej: Vec<u8> =
+                                et_net.socks.socks_connect_reply(entry.handshake.version, false)
+                            let _ign: Result<u64, std.os.Errno> =
+                                try et_net.send_raw(entry.raw_fd, rej)
+                            close_raw_quiet(entry.raw_fd)
+                            return
+                        }
+                        let cid_res: Result<i32, ForwardError> = try alloc_client_fd(mut e)
+                        match cid_res {
+                            .Ok(cid) => {
+                                let dest: et_core.proto.SocketEndpoint =
+                                    entry.handshake.destination.clone()
+                                let ver: u8 = entry.handshake.version
+                                let early: Vec<u8> =
+                                    std.mem.take<Vec<u8>>(mut entry.handshake.early_data)
+                                queue_pending_source(
+                                    mut e,
+                                    cid,
+                                    entry.raw_fd,
+                                    move dest,
+                                    .Some(ver),
+                                    move early,
+                                )
+                            }
+                            .Err(_) => close_raw_quiet(entry.raw_fd),
+                        }
+                        return
+                    }
+                    .Error => {
+                        if !entry.handshake.reply.is_empty() {
+                            let _ign: bool = flush_socks_reply(mut entry)
+                        }
+                        let _t: Option<TokenKind> = e.tokens.remove(entry.token)
+                        deregister_and_close(mut e.poller, entry.raw_fd)
+                        return
+                    }
+                }
+            }
+            .Err(err) => {
+                if !et_net.errno_is_wouldblock(err) {
+                    let _t: Option<TokenKind> = e.tokens.remove(entry.token)
+                    deregister_and_close(mut e.poller, entry.raw_fd)
+                    return
+                }
+            }
+        }
+    }
+    let want_write: bool = entry.reply_offset < entry.handshake.reply.len()
+    let interest: std.sys.Interest = if want_write {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    let _m: Result<(), std.sys.IoError> = try std.sys.Poll.modify(
+        mut e.poller,
+        entry.raw_fd,
+        std.sys.Token { raw: entry.token },
+        interest,
+    )
+    e.pending_socks.insert(socks_id, move entry)
+}
+
+priv fn handle_pending_connect_event(
+    mut e: ForwardEngine,
+    connect_id: u64,
+    ev: std.sys.PollEvent,
+) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    let .Some(entry) = e.pending_connects.remove(connect_id) else { return }
+    let _t: Option<TokenKind> = e.tokens.remove(entry.token)
+    let _d: Result<(), std.sys.IoError> = try std.sys.Poll.deregister(mut e.poller, entry.raw_fd)
+    if ev.error {
+        close_raw_quiet(entry.raw_fd)
+        emit_destination_error(mut e, entry.client_fd, "Destination connect failed")
+        return
+    }
+    if !entry.is_unix {
+        let fin_res: Result<(), std.sys.IoError> = try connect_finish_raw(entry.raw_fd)
+        if fin_res is .Err(_) {
+            close_raw_quiet(entry.raw_fd)
+            emit_destination_error(mut e, entry.client_fd, "Destination connect failed")
+            return
+        }
+    }
+    promote_active_socket(
+        mut e,
+        ForwardRole.Destination,
+        entry.socket_id,
+        entry.raw_fd,
+        entry.peer_window,
+        move entry.x11_setup,
+    )
+    emit_destination_ok(mut e, entry.client_fd, entry.socket_id, entry.peer_window.is_some())
+}
+
+priv fn handle_active_event(
+    mut e: ForwardEngine,
+    role: ForwardRole,
+    socket_id: i32,
+    ev: std.sys.PollEvent,
+) needs { std.sys.Poll, std.os.Libc } {
+    let .Some(sock) = take_active(mut e, role, socket_id) else { return }
+    if ev.error {
+        destroy_active(mut e, move sock, true, .None)
+        return
+    }
+    if ev.writable && !sock.write_queue.is_empty() {
+        if !flush_active_writes(mut e, mut sock) {
+            destroy_active(mut e, move sock, true, .None)
+            return
+        }
+    }
+    if ev.readable || ev.hangup {
+        if !pump_active_reads(mut e, mut sock) {
+            destroy_active(mut e, move sock, true, .None)
+            return
+        }
+    }
+    if sock.read_closed && sock.write_closed {
+        destroy_active(mut e, move sock, false, .None)
+        return
+    }
+    sync_active_interest(mut e.poller, mut sock)
+    put_active(mut e, move sock)
+}
+
+priv fn expire_pending_deadlines(
+    mut e: ForwardEngine,
+) needs { std.sys.Poll, std.os.Libc } {
+    let now: u64 = std.perf.now_ns()
+    if !e.pending_socks.is_empty() {
+        let sids: Vec<u64> = e.pending_socks.keys()
+        let i: u64 = 0u64
+        while i < sids.len() {
+            let sid: u64 = sids[i]
+            if e.pending_socks.remove(sid) is .Some(entry) {
+                if now >= entry.deadline_ns {
+                    let _t: Option<TokenKind> = e.tokens.remove(entry.token)
+                    deregister_and_close(mut e.poller, entry.raw_fd)
+                } else {
+                    e.pending_socks.insert(sid, move entry)
+                }
+            }
+            i += 1u64
+        }
+    }
+    if !e.pending_connects.is_empty() {
+        let cids: Vec<u64> = e.pending_connects.keys()
+        let j: u64 = 0u64
+        while j < cids.len() {
+            let cid: u64 = cids[j]
+            if e.pending_connects.remove(cid) is .Some(entry) {
+                if now >= entry.deadline_ns {
+                    let _t: Option<TokenKind> = e.tokens.remove(entry.token)
+                    deregister_and_close(mut e.poller, entry.raw_fd)
+                    emit_destination_error(mut e, entry.client_fd, "Destination connect timed out")
+                } else {
+                    e.pending_connects.insert(cid, move entry)
+                }
+            }
+            j += 1u64
+        }
+    }
+}
+
+/// Drive one iteration of the non-blocking `std.sys.Poll` forwarding loop, waiting up to
+/// `timeout_ns` (`.Some(0u64)` for immediate non-blocking poll). Returns the number of
+/// kernel readiness events processed.
+pub fn ForwardEngine.poll_once(
+    mut e: ForwardEngine,
+    timeout_ns: Option<u64>,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.os.Libc } fails { ForwardError } {
+    if e.closed {
+        fail ForwardError.Unavailable
+    }
+    let wait_res: Result<u64, std.sys.IoError> =
+        try std.sys.Poll.wait(mut e.poller, mut e.events, timeout_ns)
+    let count: u64 = match wait_res {
+        .Ok(n) => n,
+        .Err(err) => fail ForwardError.Io { err },
+    }
+    let idx: u64 = 0u64
+    while idx < count {
+        let ev: std.sys.PollEvent = e.events[idx]
+        idx += 1u64
+        let kind_res: Result<TokenKind, std.NotFound> = try e.tokens.get(ev.token.raw)
+        match kind_res {
+            .Ok(.Listener { listener_id }) => {
+                handle_listener_event(mut e, listener_id)
+            }
+            .Ok(.PendingSocks { socks_id }) => {
+                handle_pending_socks_event(mut e, socks_id, ev)
+            }
+            .Ok(.PendingConnect { connect_id }) => {
+                handle_pending_connect_event(mut e, connect_id, ev)
+            }
+            .Ok(.Active { role, socket_id }) => {
+                handle_active_event(mut e, role, socket_id, ev)
+            }
+            .Err(_) => {}
+        }
+    }
+    expire_pending_deadlines(mut e)
+    count
+}
+
+/// Tear down all listeners, pending handshakes/connects, active forwarded sockets,
+/// and the underlying `std.sys.Poller`. Idempotent.
+pub fn ForwardEngine.close(
+    mut e: ForwardEngine,
+) needs { std.sys.Poll, std.os.Libc } {
+    if e.closed {
+        return
+    }
+    e.closed = true
+    let lids: Vec<u64> = e.listeners.keys()
+    let i: u64 = 0u64
+    while i < lids.len() {
+        if e.listeners.remove(lids[i]) is .Some(l) {
+            deregister_and_close(mut e.poller, l.raw_fd)
+            if l.unix_path is .Some(p) {
+                std.os.unlink_quiet(p)
+            }
+        }
+        i += 1u64
+    }
+    let sids: Vec<u64> = e.pending_socks.keys()
+    i = 0u64
+    while i < sids.len() {
+        if e.pending_socks.remove(sids[i]) is .Some(s) {
+            deregister_and_close(mut e.poller, s.raw_fd)
+        }
+        i += 1u64
+    }
+    let pids: Vec<i32> = e.pending_sources.keys()
+    i = 0u64
+    while i < pids.len() {
+        if e.pending_sources.remove(pids[i]) is .Some(p) {
+            close_raw_quiet(p.raw_fd)
+        }
+        i += 1u64
+    }
+    let cids: Vec<u64> = e.pending_connects.keys()
+    i = 0u64
+    while i < cids.len() {
+        if e.pending_connects.remove(cids[i]) is .Some(c) {
+            deregister_and_close(mut e.poller, c.raw_fd)
+        }
+        i += 1u64
+    }
+    let src_ids: Vec<i32> = e.sources.keys()
+    i = 0u64
+    while i < src_ids.len() {
+        if e.sources.remove(src_ids[i]) is .Some(s) {
+            deregister_and_close(mut e.poller, s.raw_fd)
+        }
+        i += 1u64
+    }
+    let dst_ids: Vec<i32> = e.destinations.keys()
+    i = 0u64
+    while i < dst_ids.len() {
+        if e.destinations.remove(dst_ids[i]) is .Some(d) {
+            deregister_and_close(mut e.poller, d.raw_fd)
+        }
+        i += 1u64
+    }
+    e.tokens.clear()
+    let _c: Result<(), std.sys.IoError> = try std.sys.Poll.close(mut e.poller)
+}

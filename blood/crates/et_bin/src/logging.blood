@@ -1,0 +1,130 @@
+/// Structured logging wiring for `--logdir`, `--logtostdout`, `--silent`, and `--verbose` / `-v`.
+namespace et_bin.logging
+
+pub struct Logger {
+    pub file_fd: i32,
+    pub log_to_stdout: bool,
+    pub silent: bool,
+    pub verbose: u8,
+    pub role: str,
+}
+
+pub fn Logger.disabled() -> Logger {
+    Logger {
+        file_fd: -1i32,
+        log_to_stdout: false,
+        silent: true,
+        verbose: 0u8,
+        role: "et",
+    }
+}
+
+priv fn ensure_dir_chain(path: str) needs { et_bin.sys.EtBinSys } {
+    if path.is_empty() || path == "/" {
+        return
+    }
+    if (try et_bin.sys.lstat_info(path)).is_ok() {
+        return
+    }
+    let parts: Vec<str> = path.split("/")
+    let cur: str = if path.starts_with("/") { "/" } else { "" }
+    for i: u64 in 0u64..parts.len() {
+        let seg: str = parts[i]
+        if seg.is_empty() {
+            continue
+        }
+        if cur.is_empty() || cur == "/" {
+            cur = "${cur}${seg}"
+        } else {
+            cur = "${cur}/${seg}"
+        }
+        let _m: Result<(), et_bin.sys.BinSysError> = try et_bin.sys.mkdir_mode(cur, 0o700u32)
+    }
+}
+
+pub struct LogConfig {
+    pub logdir: Option<str>,
+    pub logtostdout: bool,
+    pub silent: bool,
+    pub verbose: u8,
+}
+
+/// Initialize logger honoring `--silent`, `--logdir` / `ET_LOGDIR`, `--logtostdout`,
+/// and `--verbose` / `ET_VERBOSE` / `ET_DEBUG`.
+pub fn Logger.init(
+    role: str,
+    cfg: LogConfig,
+) -> Logger needs { std.sys.Env, et_bin.sys.EtBinSys } {
+    let eff_verbose: u8 = cfg.verbose
+    if eff_verbose == 0u8 {
+        if std.sys.Env.var("ET_VERBOSE") is .Some(v) {
+            if et_cli.parse_u32_exact(et_cli.trim_ascii(v)) is .Some(n) {
+                eff_verbose = if n > 9u32 { 9u8 } else { n.to_u8() }
+            }
+        } else if std.sys.Env.var("ET_DEBUG") is .Some(d) {
+            if !d.is_empty() && d != "0" && d != "false" {
+                eff_verbose = 1u8
+            }
+        }
+    }
+    let eff_dir: Option<str> = match cfg.logdir {
+        .Some(d) => if d.is_empty() { .None } else { .Some(d.clone()) },
+        .None => match std.sys.Env.var("ET_LOGDIR") {
+            .Some(d) => if d.is_empty() { .None } else { .Some(d) },
+            .None => .None,
+        },
+    }
+    if cfg.silent {
+        return Logger {
+            file_fd: -1i32,
+            log_to_stdout: false,
+            silent: true,
+            verbose: eff_verbose,
+            role: role.clone(),
+        }
+    }
+    let fd: i32 = -1i32
+    if eff_dir is .Some(dir) {
+        ensure_dir_chain(dir)
+        let pid: i32 = et_bin.sys.getpid()
+        let path: str = "$dir/${role}-${pid}.log"
+        if (try et_bin.sys.open_append_mode(path, 0o600u32)) is .Ok(opened) {
+            fd = opened
+        }
+    }
+    Logger {
+        file_fd: fd,
+        log_to_stdout: cfg.logtostdout,
+        silent: false,
+        verbose: eff_verbose,
+        role: role.clone(),
+    }
+}
+
+pub fn Logger.log(logger: Logger, min_level: u8, message: str) needs { et_bin.sys.EtBinSys, et_sys.posix.EtSys } {
+    if logger.silent {
+        return
+    }
+    if logger.verbose < min_level && logger.file_fd < 0i32 && !logger.log_to_stdout {
+        return
+    }
+    if min_level > 0u8 && logger.verbose < min_level {
+        return
+    }
+    let ts: str = et_bin.sys.iso_timestamp()
+    let line: str = "[$ts] [${logger.role}] $message\n"
+    let raw: Vec<u8> = std.bytes.of_str(line)
+    if logger.file_fd >= 0i32 {
+        let _w: Result<(), et_sys.posix.SysError> = try et_bin.sys.write_all_fd(logger.file_fd, raw)
+    }
+    if logger.log_to_stdout {
+        let _w2: Result<(), et_sys.posix.SysError> = try et_bin.sys.write_all_fd(1i32, raw)
+    }
+}
+
+pub fn Logger.close(mut logger: Logger) needs { et_sys.posix.EtSys } {
+    if logger.file_fd >= 0i32 {
+        et_sys.posix.close_quiet(logger.file_fd)
+        logger.file_fd = -1i32
+    }
+}

@@ -1,0 +1,568 @@
+/// Saved-session store (`~/.et/sessions/`), auto-generated `YYYYMMDD-xxxx` names,
+/// OSC 0/2 terminal title parser & tracker, case-insensitive substring resolution,
+/// and `--list` table formatter (Slice F parity with `et.rs`).
+namespace et_bin.session_store
+
+priv const MAX_TITLE_BYTES: u64 = 256u64
+priv const TITLE_WRITE_THROTTLE_NS: u64 = 2_000_000_000u64
+
+@derive(std.Eq, std.Json)
+pub struct SavedSession {
+    pub name: str,
+    pub host: str,
+    pub port: u16,
+    pub username: Option<str> = .None,
+    pub ssh_port: Option<u16> = .None,
+    pub jumphost: Option<str> = .None,
+    pub jport: Option<u16> = .None,
+    pub id: str,
+    pub passkey: str,
+    pub created_at: i64 = 0i64,
+    pub saved_at: i64 = 0i64,
+    pub title: Option<str> = .None,
+}
+
+@derive(std.Eq, std.Show)
+pub enum ResolveError {
+    NotFound { pub query: str },
+    Ambiguous { pub query: str, pub matches: Vec<str> },
+}
+
+pub fn ResolveError.message(e: ResolveError) -> str {
+    match e {
+        .NotFound { query } => "no saved session matching '$query'",
+        .Ambiguous { query, matches } => {
+            let joined: str = std.text.join(matches, ", ")
+            "ambiguous session '$query'; matches: $joined"
+        }
+    }
+}
+
+pub fn default_store_dir() -> str needs { std.sys.Env } {
+    let home: str = match std.sys.Env.var("HOME") {
+        .Some(h) => if h.is_empty() { "/tmp" } else { h },
+        .None => "/tmp",
+    }
+    "$home/.et/sessions"
+}
+
+priv fn is_valid_name_char(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 45u8
+        || b == 95u8
+        || b == 46u8
+}
+
+pub fn validate_session_name(name: str) fails { et_bin.sys.MsgError } {
+    if name.is_empty() || name.len() > 64u64 {
+        fail et_bin.sys.msg_err("session name must be 1..=64 ASCII [A-Za-z0-9._-] characters")
+    }
+    if name == "." || name == ".." {
+        fail et_bin.sys.msg_err("invalid session name: $name")
+    }
+    for i: u64 in 0u64..name.len() {
+        if !is_valid_name_char(name.byte(i)) {
+            fail et_bin.sys.msg_err("session name contains invalid character: $name")
+        }
+    }
+}
+
+priv fn pad2(v: u64) -> str {
+    if v < 10u64 { "0${v}" } else { "${v}" }
+}
+
+priv fn pad4(v: u64) -> str {
+    if v < 10u64 {
+        "000${v}"
+    } else if v < 100u64 {
+        "00${v}"
+    } else if v < 1000u64 {
+        "0${v}"
+    } else {
+        "${v}"
+    }
+}
+
+/// Convert Unix epoch seconds to UTC `(year, month, day)` (Howard Hinnant civil algorithm).
+priv fn utc_ymd(unix_secs: i64) -> (u64, u64, u64) {
+    let s: i64 = if unix_secs < 0i64 { 0i64 } else { unix_secs }
+    let z: i64 = (s / 86400i64) + 719468i64
+    let era: i64 = (if z >= 0i64 { z } else { z - 146096i64 }) / 146097i64
+    let doe: i64 = z - era * 146097i64
+    let yoe: i64 = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y: i64 = yoe + era * 400i64
+    let doy: i64 = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp: i64 = (5i64 * doy + 2i64) / 153i64
+    let d: i64 = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m: i64 = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let year: i64 = if m <= 2i64 { y + 1i64 } else { y }
+    (year.to_u64(), m.to_u64(), d.to_u64())
+}
+
+/// Generate a default session name in `YYYYMMDD-xxxx` format.
+pub fn generate_default_name(unix_secs: i64) -> str needs { std.sys.Random } {
+    let (y, m, d): (u64, u64, u64) = utc_ymd(unix_secs)
+    let alphabet: str = "0123456789abcdefghijklmnopqrstuvwxyz"
+    let suffix: str = ""
+    let rnd: Vec<u8> = match try et_core.crypto.random_bytes(4u64) {
+        .Ok(b) => move b,
+        .Err(_) => {
+            let fallback: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+            move fallback
+        }
+    }
+    for i: u64 in 0u64..4u64 {
+        let idx: u64 = rnd[i].to_u64() % alphabet.len()
+        let ch: u8 = alphabet.byte(idx)
+        if ch < 128u8 {
+            suffix.push_byte(ch)
+        }
+    }
+    "${pad4(y)}${pad2(m)}${pad2(d)}-$suffix"
+}
+
+priv fn ensure_store_dir(dir: str) needs { std.sys.Fs, et_bin.sys.EtBinSys } fails { et_bin.sys.MsgError } {
+    let exists: bool = match try std.sys.Fs.exists(dir) {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+    if !exists {
+        if (try std.sys.Fs.make_dir_all(dir)).is_err() {
+            fail et_bin.sys.msg_err("could not create session directory: $dir")
+        }
+    }
+    let _c: Result<(), et_bin.sys.BinSysError> = try et_bin.sys.chmod_path(dir, 0o700u32)
+}
+
+priv fn session_file_path(dir: str, name: str) -> str {
+    "$dir/$name.json"
+}
+
+pub fn save_in_dir(
+    dir: str,
+    session: SavedSession,
+) needs { std.sys.Fs, et_bin.sys.EtBinSys } fails { et_bin.sys.MsgError } {
+    validate_session_name(session.name)?
+    ensure_store_dir(dir)?
+    let path: str = session_file_path(dir, session.name)
+    let encoded: str = std.json.encode<SavedSession>(session)
+    let bytes: Vec<u8> = std.bytes.of_str(encoded)
+    if (try et_bin.sys.write_file_mode(path, bytes, 0o600u32)).is_err() {
+        fail et_bin.sys.msg_err("could not write session file: $path")
+    }
+}
+
+pub fn load_in_dir(
+    dir: str,
+    name: str,
+) -> Option<SavedSession> needs { std.sys.Fs, et_bin.sys.EtBinSys } {
+    if (try validate_session_name(name)).is_err() {
+        return .None
+    }
+    let path: str = session_file_path(dir, name)
+    let raw: Vec<u8> = match try std.sys.Fs.read(path) {
+        .Ok(b) => move b,
+        .Err(_) => return .None,
+    }
+    let text: str = et_bin.sys.bytes_to_str_lossy(raw)
+    match try std.json.decode<SavedSession>(text) {
+        .Ok(s) => .Some(move s),
+        .Err(_) => .None,
+    }
+}
+
+pub fn list_in_dir(dir: str) -> Vec<SavedSession> needs { std.sys.Fs, et_bin.sys.EtBinSys } {
+    let out: Vec<SavedSession> = Vec.new<SavedSession>()
+    let entries: Vec<std.sys.DirEntry> = match try std.sys.Fs.list(dir) {
+        .Ok(e) => move e,
+        .Err(_) => return out,
+    }
+    for i: u64 in 0u64..entries.len() {
+        let name: str = entries[i].name.clone()
+        if !name.ends_with(".json") {
+            continue
+        }
+        let stem: str = name[0u64..name.len() - 5u64].clone()
+        if load_in_dir(dir, stem) is .Some(sess) {
+            out.push(move sess)
+        }
+    }
+    // Insertion sort by saved_at descending (ties by name ascending).
+    let n: u64 = out.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j: u64 = i
+        while j > 0u64 {
+            let prev: SavedSession = out[j - 1u64].clone()
+            let cur: SavedSession = out[j].clone()
+            let swap: bool = if cur.saved_at != prev.saved_at {
+                cur.saved_at > prev.saved_at
+            } else {
+                cur.name < prev.name
+            }
+            if swap {
+                out[j - 1u64] = move cur
+                out[j] = move prev
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn remove_if_matches_in_dir(
+    dir: str,
+    name: str,
+    expected_id: str,
+) -> bool needs { std.sys.Fs, et_bin.sys.EtBinSys } {
+    let .Some(existing) = load_in_dir(dir, name) else { return false }
+    if existing.id != expected_id {
+        return false
+    }
+    et_bin.sys.unlink_path(session_file_path(dir, name))
+    true
+}
+
+pub fn touch_in_dir(
+    dir: str,
+    name: str,
+    expected_id: str,
+    now_secs: i64,
+) needs { std.sys.Fs, et_bin.sys.EtBinSys } {
+    let .Some(existing) = load_in_dir(dir, name) else { return }
+    if existing.id != expected_id {
+        return
+    }
+    existing.saved_at = now_secs
+    let _r: Result<(), et_bin.sys.MsgError> = try save_in_dir(dir, existing)
+}
+
+@derive(std.Eq, std.Show)
+pub struct TitleUpdate {
+    pub name: str,
+    pub expected_id: str,
+    pub title: str,
+}
+
+pub fn update_title_in_dir(
+    dir: str,
+    update: TitleUpdate,
+    now_secs: i64,
+) needs { std.sys.Fs, et_bin.sys.EtBinSys } {
+    let .Some(existing) = load_in_dir(dir, update.name) else { return }
+    if existing.id != update.expected_id {
+        return
+    }
+    existing.title = .Some(update.title.clone())
+    existing.saved_at = now_secs
+    let _r: Result<(), et_bin.sys.MsgError> = try save_in_dir(dir, existing)
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let out: Vec<u8> = Vec.with_capacity<u8>(s.len())
+    for i: u64 in 0u64..s.len() {
+        out.push(std.text.ascii_lower(s.byte(i)))
+    }
+    et_bin.sys.bytes_to_str_lossy(out)
+}
+
+/// Resolve a query against saved sessions:
+/// 1) Exact name match (case-sensitive, then case-insensitive)
+/// 2) Unique case-insensitive substring match against name, host, or title
+pub fn resolve_in_dir(
+    dir: str,
+    query: str,
+) -> SavedSession needs { std.sys.Fs, et_bin.sys.EtBinSys } fails { ResolveError } {
+    let sessions: Vec<SavedSession> = list_in_dir(dir)
+    for i: u64 in 0u64..sessions.len() {
+        if sessions[i].name == query {
+            return sessions[i].clone()
+        }
+    }
+    let q_low: str = to_ascii_lower(query)
+    for i: u64 in 0u64..sessions.len() {
+        if to_ascii_lower(sessions[i].name) == q_low {
+            return sessions[i].clone()
+        }
+    }
+    let matched_idx: Vec<u64> = Vec.new<u64>()
+    let matched_names: Vec<str> = Vec.new<str>()
+    for i: u64 in 0u64..sessions.len() {
+        let s: SavedSession = sessions[i].clone()
+        let in_name: bool = to_ascii_lower(s.name).contains(q_low)
+        let in_host: bool = to_ascii_lower(s.host).contains(q_low)
+        let in_title: bool = match s.title {
+            .Some(t) => to_ascii_lower(t).contains(q_low),
+            .None => false,
+        }
+        if in_name || in_host || in_title {
+            matched_idx.push(i)
+            matched_names.push(s.name)
+        }
+    }
+    if matched_idx.len() == 1u64 {
+        return sessions[matched_idx[0u64]].clone()
+    }
+    if matched_idx.len() == 0u64 {
+        fail ResolveError.NotFound { query: query.clone() }
+    }
+    fail ResolveError.Ambiguous { query: query.clone(), matches: move matched_names }
+}
+
+priv fn format_age(now_secs: i64, then_secs: i64) -> str {
+    if then_secs <= 0i64 || now_secs < then_secs {
+        return "just now"
+    }
+    let diff: i64 = now_secs - then_secs
+    if diff < 60i64 {
+        "${diff}s ago"
+    } else if diff < 3600i64 {
+        "${diff / 60i64}m ago"
+    } else if diff < 86400i64 {
+        "${diff / 3600i64}h ago"
+    } else {
+        "${diff / 86400i64}d ago"
+    }
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    let out: str = s.clone()
+    while out.len() < width {
+        out.push_byte(32u8)
+    }
+    out
+}
+
+pub fn format_session_table(sessions: [SavedSession], now_secs: i64) -> str {
+    if sessions.len == 0u64 {
+        return "No saved sessions.\n"
+    }
+    let w_name: u64 = 4u64
+    let w_target: u64 = 6u64
+    let w_seen: u64 = 9u64
+    let targets: Vec<str> = Vec.with_capacity<str>(sessions.len)
+    let ages: Vec<str> = Vec.with_capacity<str>(sessions.len)
+    for i: u64 in 0u64..sessions.len {
+        let s: SavedSession = sessions[i].clone()
+        let tgt: str = match s.username {
+            .Some(u) => "$u@${s.host}:${s.port}",
+            .None => "${s.host}:${s.port}",
+        }
+        let age: str = format_age(now_secs, s.saved_at)
+        if s.name.len() > w_name { w_name = s.name.len() }
+        if tgt.len() > w_target { w_target = tgt.len() }
+        if age.len() > w_seen { w_seen = age.len() }
+        targets.push(tgt)
+        ages.push(age)
+    }
+    let out: str = "${pad_right("NAME", w_name)}  ${pad_right("TARGET", w_target)}  ${pad_right("LAST SEEN", w_seen)}  TITLE\n"
+    for i: u64 in 0u64..sessions.len {
+        let s: SavedSession = sessions[i].clone()
+        let title: str = match s.title {
+            .Some(t) => t,
+            .None => "-",
+        }
+        out.push("${pad_right(s.name, w_name)}  ${pad_right(targets[i], w_target)}  ${pad_right(ages[i], w_seen)}  $title\n")
+    }
+    out
+}
+
+// ── OSC 0/2 Window Title Parser & Tracker ────────────────────────────────────
+
+@derive(Copy, std.Eq)
+priv enum OscState {
+    Ground,
+    Esc,
+    OscCode,
+    OscSemi,
+    OscTitle,
+    OscTitleEsc,
+    OscIgnore,
+    OscIgnoreEsc,
+}
+
+pub struct TitleParser {
+    priv state: OscState,
+    priv buf: Vec<u8>,
+    priv last_title: Option<str>,
+}
+
+pub fn TitleParser.new() -> TitleParser {
+    TitleParser {
+        state: .Ground,
+        buf: Vec.new<u8>(),
+        last_title: .None,
+    }
+}
+
+/// Feed terminal output bytes and return the newest complete OSC 0/2 title if one finished.
+pub fn TitleParser.feed(mut p: TitleParser, bytes: [u8]) -> Option<str> {
+    let completed: Option<str> = .None
+    for i: u64 in 0u64..bytes.len {
+        let b: u8 = bytes[i]
+        match p.state {
+            .Ground => {
+                if b == 0x1bu8 {
+                    p.state = .Esc
+                }
+            }
+            .Esc => {
+                if b == 93u8 { // ']'
+                    p.state = .OscCode
+                } else if b == 0x1bu8 {
+                    p.state = .Esc
+                } else {
+                    p.state = .Ground
+                }
+            }
+            .OscCode => {
+                if b == 48u8 || b == 50u8 { // '0' or '2'
+                    p.state = .OscSemi
+                } else if b == 7u8 {
+                    p.state = .Ground
+                } else if b == 0x1bu8 {
+                    p.state = .OscIgnoreEsc
+                } else {
+                    p.state = .OscIgnore
+                }
+            }
+            .OscSemi => {
+                if b == 59u8 { // ';'
+                    p.buf.clear()
+                    p.state = .OscTitle
+                } else if b == 7u8 {
+                    p.state = .Ground
+                } else if b == 0x1bu8 {
+                    p.state = .OscIgnoreEsc
+                } else {
+                    p.state = .OscIgnore
+                }
+            }
+            .OscTitle => {
+                if b == 7u8 {
+                    let t: str = et_cli.trim_ascii(et_bin.sys.bytes_to_str_lossy(p.buf))
+                    if !t.is_empty() {
+                        p.last_title = .Some(t.clone())
+                        completed = .Some(t)
+                    }
+                    p.buf.clear()
+                    p.state = .Ground
+                } else if b == 0x1bu8 {
+                    p.state = .OscTitleEsc
+                } else if b >= 0x20u8 && b != 0x7fu8 {
+                    if p.buf.len() < MAX_TITLE_BYTES {
+                        p.buf.push(b)
+                    }
+                }
+            }
+            .OscTitleEsc => {
+                if b == 92u8 { // '\' (ST)
+                    let t: str = et_cli.trim_ascii(et_bin.sys.bytes_to_str_lossy(p.buf))
+                    if !t.is_empty() {
+                        p.last_title = .Some(t.clone())
+                        completed = .Some(t)
+                    }
+                    p.buf.clear()
+                    p.state = .Ground
+                } else {
+                    p.buf.clear()
+                    p.state = .Ground
+                }
+            }
+            .OscIgnore => {
+                if b == 7u8 {
+                    p.state = .Ground
+                } else if b == 0x1bu8 {
+                    p.state = .OscIgnoreEsc
+                }
+            }
+            .OscIgnoreEsc => {
+                if b == 92u8 {
+                    p.state = .Ground
+                } else {
+                    p.state = .OscIgnore
+                }
+            }
+        }
+    }
+    completed
+}
+
+pub struct TitleTracker {
+    priv dir: str,
+    priv name: str,
+    priv id: str,
+    priv parser: TitleParser,
+    priv persisted: Option<str>,
+    priv pending: Option<str>,
+    priv last_write_ns: u64,
+}
+
+pub fn TitleTracker.new(dir: str, name: str, id: str) -> TitleTracker {
+    TitleTracker {
+        dir: dir.clone(),
+        name: name.clone(),
+        id: id.clone(),
+        parser: TitleParser.new(),
+        persisted: .None,
+        pending: .None,
+        last_write_ns: 0u64,
+    }
+}
+
+pub fn TitleTracker.observe(
+    mut t: TitleTracker,
+    output: [u8],
+    now_ns: u64,
+    now_secs: i64,
+) needs { std.sys.Fs, et_bin.sys.EtBinSys } {
+    if t.parser.feed(output) is .Some(title) {
+        if t.persisted != .Some(title.clone()) {
+            t.pending = .Some(title)
+        }
+    }
+    let due_title: Option<str> = match t.pending {
+        .Some(p_title) => {
+            if t.last_write_ns == 0u64 || (now_ns >= t.last_write_ns && now_ns - t.last_write_ns >= TITLE_WRITE_THROTTLE_NS) {
+                .Some(p_title.clone())
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+    if due_title is .Some(p_title) {
+        update_title_in_dir(
+            t.dir,
+            TitleUpdate { name: t.name.clone(), expected_id: t.id.clone(), title: p_title.clone() },
+            now_secs,
+        )
+        t.persisted = .Some(p_title)
+        t.pending = .None
+        t.last_write_ns = now_ns
+    }
+}
+
+pub fn TitleTracker.flush(
+    mut t: TitleTracker,
+    now_secs: i64,
+) needs { std.sys.Fs, et_bin.sys.EtBinSys } {
+    let due_title: Option<str> = match t.pending {
+        .Some(p_title) => .Some(p_title.clone()),
+        .None => .None,
+    }
+    if due_title is .Some(p_title) {
+        update_title_in_dir(
+            t.dir,
+            TitleUpdate { name: t.name.clone(), expected_id: t.id.clone(), title: p_title.clone() },
+            now_secs,
+        )
+        t.persisted = .Some(p_title)
+        t.pending = .None
+    }
+}

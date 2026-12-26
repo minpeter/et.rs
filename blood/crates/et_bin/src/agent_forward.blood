@@ -1,0 +1,282 @@
+/// Upstream #828: stable, session-local SSH agent forwarding proxy symlink.
+///
+/// Reverse agent tunnels target `$TMPDIR/et-agent-<id>/agent.sock` (inside a private
+/// user-owned `0700` directory). The symlink is atomically retargeted via temp symlink
+/// + `rename` on initial connect, reconnect, and `--attach`, and retained across client
+/// exit once established so `--attach` reuses the server's original reverse tunnel.
+namespace et_bin.agent_forward
+
+priv const LINK_NAME: str = "agent.sock"
+priv const UNIX_PATH_MAX: u64 = 108u64
+
+@derive(std.Eq, Copy)
+pub enum Policy {
+    Initial,
+    Attach,
+}
+
+pub struct AgentForward {
+    pub active: bool,
+    pub dir_path: str,
+    pub socket_path: str,
+    pub pinned: Option<str>,
+    pub policy: Policy,
+    pub established: bool,
+}
+
+pub fn AgentForward.inactive() -> AgentForward {
+    AgentForward {
+        active: false,
+        dir_path: "",
+        socket_path: "",
+        pinned: .None,
+        policy: .Initial,
+        established: true,
+    }
+}
+
+priv fn temp_root() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("TMPDIR") is .Some(t) {
+        if !t.is_empty() {
+            if t.ends_with("/") && t.len() > 1u64 {
+                return t[0u64..t.len() - 1u64].clone()
+            }
+            return t
+        }
+    }
+    "/tmp"
+}
+
+priv fn is_valid_session_id(id: str) -> bool {
+    if id.len() != 16u64 {
+        return false
+    }
+    for i: u64 in 0u64..16u64 {
+        let b: u8 = id.byte(i)
+        let ok: bool = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn normalize_path(path: str) -> str {
+    let parts: Vec<str> = path.split("/")
+    let stack: Vec<str> = Vec.new<str>()
+    let is_abs: bool = path.starts_with("/")
+    for i: u64 in 0u64..parts.len() {
+        let seg: str = parts[i].clone()
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            if stack.len() > 0u64 {
+                stack.truncate(stack.len() - 1u64)
+            }
+        } else {
+            stack.push(seg)
+        }
+    }
+    let joined: str = std.text.join(stack, "/")
+    if is_abs { "/$joined" } else { joined }
+}
+
+priv fn verify_or_create_dir(dir_path: str, create: bool) -> bool needs {
+    et_bin.sys.EtBinSys,
+} fails { et_bin.sys.MsgError } {
+    if create {
+        let _mk: Result<(), et_bin.sys.BinSysError> = try et_bin.sys.mkdir_mode(dir_path, 0o700u32)
+    }
+    let st: et_bin.sys.LstatInfo = match try et_bin.sys.lstat_info(dir_path) {
+        .Ok(info) => info,
+        .Err(e) => {
+            if !create && e.errno_code == 2i32 {
+                return false
+            }
+            fail et_bin.sys.msg_err("could not retarget SSH agent forwarding: cannot inspect proxy directory (errno ${e.errno_code})")
+        }
+    }
+    let my_uid: u32 = et_bin.sys.geteuid()
+    if st.file_type != et_bin.sys.STAT_DIR || st.uid != my_uid || (st.mode & 0o777u32) != 0o700u32 {
+        fail et_bin.sys.msg_err("could not retarget SSH agent forwarding: agent proxy directory must be owned by this user with mode 0700")
+    }
+    true
+}
+
+priv fn check_existing_link(link_path: str) -> bool needs {
+    et_bin.sys.EtBinSys,
+} fails { et_bin.sys.MsgError } {
+    match try et_bin.sys.lstat_info(link_path) {
+        .Ok(st) => {
+            if st.file_type == et_bin.sys.STAT_SYMLINK && st.uid == et_bin.sys.geteuid() {
+                true
+            } else {
+                fail et_bin.sys.msg_err("could not retarget SSH agent forwarding: agent proxy is not an owned symlink")
+            }
+        }
+        .Err(e) => {
+            if e.errno_code == 2i32 {
+                false
+            } else {
+                fail et_bin.sys.msg_err("could not retarget SSH agent forwarding: lstat failed (errno ${e.errno_code})")
+            }
+        }
+    }
+}
+
+/// Resolve and validate the initial agent socket source when `-A` is enabled.
+/// Matches `et.rs`: explicit `--ssh-socket` / `IdentityAgent` wins over `$SSH_AUTH_SOCK`;
+/// fails with the upstream diagnostic if neither is set.
+pub fn resolve_initial_source(pinned: Option<str>) -> str needs {
+    std.sys.Env,
+} fails { et_bin.sys.MsgError } {
+    if pinned is .Some(p) {
+        if !p.is_empty() {
+            return p.clone()
+        }
+    }
+    if std.sys.Env.var("SSH_AUTH_SOCK") is .Some(env_sock) {
+        if !env_sock.is_empty() {
+            return env_sock
+        }
+    }
+    fail et_bin.sys.msg_err("Missing environment variable SSH_AUTH_SOCK.  Are you sure you ran ssh-agent first?")
+}
+
+/// Prepare a stable agent proxy symlink for a new session with `-A` enabled.
+pub fn AgentForward.prepare(
+    id: str,
+    pinned: Option<str>,
+) -> AgentForward needs {
+    std.sys.Env,
+    std.sys.Random,
+    et_bin.sys.EtBinSys,
+} fails { et_bin.sys.MsgError } {
+    if !is_valid_session_id(id) {
+        fail et_bin.sys.msg_err("could not retarget SSH agent forwarding: invalid agent session ID")
+    }
+    // Verify at least one source exists before creating proxy state.
+    let _src: str = resolve_initial_source(pinned)?
+    let dir_path: str = "${temp_root()}/et-agent-$id"
+    let socket_path: str = "$dir_path/$LINK_NAME"
+    if socket_path.len() >= UNIX_PATH_MAX {
+        fail et_bin.sys.msg_err("could not retarget SSH agent forwarding: agent proxy path is too long for a Unix socket")
+    }
+    let _ok: bool = verify_or_create_dir(dir_path, true)?
+    let af: AgentForward = AgentForward {
+        active: true,
+        dir_path,
+        socket_path,
+        pinned: pinned.clone(),
+        policy: .Initial,
+        established: false,
+    }
+    af.refresh()?
+    af
+}
+
+/// Open an existing (or newly created) agent proxy when `--attach`ing a saved session.
+/// Deliberately follows the attaching process's `$SSH_AUTH_SOCK`, failing closed if unset.
+pub fn AgentForward.attach(id: str) -> AgentForward needs {
+    std.sys.Env,
+    std.sys.Random,
+    et_bin.sys.EtBinSys,
+} fails { et_bin.sys.MsgError } {
+    if !is_valid_session_id(id) {
+        return AgentForward.inactive()
+    }
+    let env_present: bool = match std.sys.Env.var("SSH_AUTH_SOCK") {
+        .Some(v) => !v.is_empty(),
+        .None => false,
+    }
+    let dir_path: str = "${temp_root()}/et-agent-$id"
+    let socket_path: str = "$dir_path/$LINK_NAME"
+    if socket_path.len() >= UNIX_PATH_MAX {
+        fail et_bin.sys.msg_err("could not retarget SSH agent forwarding: agent proxy path is too long for a Unix socket")
+    }
+    let exists: bool = verify_or_create_dir(dir_path, env_present)?
+    if !exists {
+        return AgentForward.inactive()
+    }
+    let af: AgentForward = AgentForward {
+        active: true,
+        dir_path,
+        socket_path,
+        pinned: .None,
+        policy: .Attach,
+        established: true,
+    }
+    af.refresh()?
+    af
+}
+
+/// Atomically retarget `agent.sock` to the active agent socket (or unlink it if unset).
+pub fn AgentForward.refresh(af: AgentForward) needs {
+    std.sys.Env,
+    std.sys.Random,
+    et_bin.sys.EtBinSys,
+} fails { et_bin.sys.MsgError } {
+    if !af.active {
+        return
+    }
+    let _ok: bool = verify_or_create_dir(af.dir_path, true)?
+    let link_exists: bool = check_existing_link(af.socket_path)?
+    let env_val: Option<str> = match std.sys.Env.var("SSH_AUTH_SOCK") {
+        .Some(v) => if v.is_empty() { .None } else { .Some(v) },
+        .None => .None,
+    }
+    let target_opt: Option<str> = match af.pinned {
+        .Some(p) => if p.is_empty() { env_val } else { .Some(p.clone()) },
+        .None => env_val,
+    }
+    let .Some(target) = target_opt else {
+        if link_exists {
+            et_bin.sys.unlink_path(af.socket_path)
+        }
+        return
+    }
+    let invalid: bool = !target.starts_with("/")
+        || normalize_path(target) == normalize_path(af.socket_path)
+    if invalid {
+        if link_exists {
+            et_bin.sys.unlink_path(af.socket_path)
+        }
+        if af.policy == .Attach {
+            return
+        }
+        fail et_bin.sys.msg_err("could not retarget SSH agent forwarding: agent socket must be an absolute path other than the proxy")
+    }
+    let suffix: str = match try et_core.keys.gen_id_passkey() {
+        .Ok(pair) => pair.id,
+        .Err(_) => "${et_bin.sys.getpid()}",
+    }
+    let tmp_path: str = "${af.dir_path}/agent.sock.tmp.$suffix"
+    if (try et_bin.sys.symlink_path(target, tmp_path)).is_err() {
+        fail et_bin.sys.msg_err("could not retarget SSH agent forwarding: symlink failed")
+    }
+    if (try et_bin.sys.rename_path(tmp_path, af.socket_path)).is_err() {
+        et_bin.sys.unlink_path(tmp_path)
+        fail et_bin.sys.msg_err("could not retarget SSH agent forwarding: rename failed")
+    }
+}
+
+/// Mark the proxy as established so `cleanup_if_unestablished` retains it for `--attach`.
+pub fn AgentForward.mark_established(mut af: AgentForward) {
+    af.established = true
+}
+
+/// Remove the proxy directory only if the initial handshake never established a session.
+pub fn AgentForward.cleanup_if_unestablished(af: AgentForward) needs { et_bin.sys.EtBinSys } {
+    if !af.active || af.established {
+        return
+    }
+    if (try verify_or_create_dir(af.dir_path, false)) is .Ok(true) {
+        if (try check_existing_link(af.socket_path)) is .Ok(true) {
+            et_bin.sys.unlink_path(af.socket_path)
+        }
+        et_bin.sys.rmdir_path(af.dir_path)
+    }
+}

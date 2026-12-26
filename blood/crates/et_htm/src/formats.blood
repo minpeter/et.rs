@@ -1,0 +1,277 @@
+/// Canonical tmux format expander with bounded recursive conditionals
+/// (`et-htm/src/formats.rs` parity).
+namespace et_htm.formats
+
+pub const MAX_FORMAT_DEPTH: u64 = 64u64
+pub const MAX_REPLY_LEN: u64 = 131072u64 // MAX_QUEUE / 2
+
+pub fn append(mut out: str, value: str) fails { et_htm.state.HtmError } {
+    let rem: u64 = if MAX_REPLY_LEN > out.len() { MAX_REPLY_LEN - out.len() } else { 0u64 }
+    if value.len() > rem {
+        fail et_htm.state.htm_err("format exceeds reply size limit")
+    }
+    out.push(value)
+}
+
+pub fn expand(
+    state: et_htm.state.MultiplexerState,
+    template: str,
+    session: u32,
+    window: Option<u32>,
+    pane: Option<u32>,
+) -> str needs { et_htm.sys.HtmSys } fails { et_htm.state.HtmError } {
+    expand_at(state, template, session, window, pane, 0u64)?
+}
+
+priv fn find_hash_brace(s: str, from: u64) -> Option<u64> {
+    let n: u64 = s.len()
+    if n < 2u64 {
+        return .None
+    }
+    let i: u64 = from
+    while i + 1u64 < n {
+        if s.byte(i) == 35u8 && s.byte(i + 1u64) == 123u8 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn expand_at(
+    state: et_htm.state.MultiplexerState,
+    template: str,
+    session: u32,
+    window: Option<u32>,
+    pane: Option<u32>,
+    depth: u64,
+) -> str needs { et_htm.sys.HtmSys } fails { et_htm.state.HtmError } {
+    if depth >= MAX_FORMAT_DEPTH {
+        fail et_htm.state.htm_err("format nesting limit reached")
+    }
+    let out: str = ""
+    let pos: u64 = 0u64
+    let n: u64 = template.len()
+    while pos < n {
+        let .Some(start) = find_hash_brace(template, pos) else {
+            append(mut out, template[pos..n].clone())?
+            return out
+        }
+        append(mut out, template[pos..start].clone())?
+        let inner_start: u64 = start + 2u64
+        let nesting: u64 = 1u64
+        let end_opt: Option<u64> = .None
+        let k: u64 = inner_start
+        while k < n {
+            let b: u8 = template.byte(k)
+            if b == 123u8 {
+                nesting += 1u64
+            } else if b == 125u8 {
+                nesting -= 1u64
+                if nesting == 0u64 {
+                    end_opt = .Some(k)
+                    break
+                }
+            }
+            k += 1u64
+        }
+        let .Some(end_idx) = end_opt else {
+            append(mut out, template[start..n].clone())?
+            return out
+        }
+
+        let raw_inner: str = template[inner_start..end_idx].clone()
+        let key: str = if raw_inner.len() >= 2u64
+            && raw_inner.byte(0u64) == 113u8
+            && raw_inner.byte(1u64) == 58u8
+        {
+            raw_inner[2u64..raw_inner.len()].clone()
+        } else {
+            raw_inner
+        }
+
+        if key.len() > 0u64 && key.byte(0u64) == 63u8 {
+            // Conditional: `#{?cond,yes,no}`
+            let cond_body: str = key[1u64..key.len()].clone()
+            let parts: Vec<str> = Vec.new<str>()
+            let c_nest: u64 = 0u64
+            let seg_start: u64 = 0u64
+            let cn: u64 = cond_body.len()
+            for ci: u64 in 0u64..cn {
+                let cb: u8 = cond_body.byte(ci)
+                if cb == 123u8 {
+                    c_nest += 1u64
+                } else if cb == 125u8 && c_nest > 0u64 {
+                    c_nest -= 1u64
+                } else if cb == 44u8 && c_nest == 0u64 {
+                    parts.push(cond_body[seg_start..ci].clone())
+                    seg_start = ci + 1u64
+                }
+            }
+            parts.push(cond_body[seg_start..cn].clone())
+
+            let cond_expr: str = parts[0u64].clone()
+            let cond_val: str = if find_hash_brace(cond_expr, 0u64) is .Some(_) {
+                expand_at(state, cond_expr, session, window, pane, depth + 1u64)?
+            } else {
+                expand_one(state, cond_expr, session, window, pane)
+            }
+            let truthy: bool = cond_val.len() > 0u64 && cond_val != "0"
+            let branch_idx: u64 = if truthy { 1u64 } else { 2u64 }
+            let chosen: str = if branch_idx < parts.len() { parts[branch_idx].clone() } else { "" }
+            let expanded_branch: str = expand_at(state, chosen, session, window, pane, depth + 1u64)?
+            append(mut out, expanded_branch)?
+        } else {
+            append(mut out, expand_one(state, key, session, window, pane))?
+        }
+        pos = end_idx + 1u64
+    }
+    out
+}
+
+priv fn expand_one(
+    state: et_htm.state.MultiplexerState,
+    key: str,
+    session: u32,
+    window: Option<u32>,
+    pane: Option<u32>,
+) -> str needs { et_htm.sys.HtmSys } {
+    let sess_idx: Option<u64> = state.session_index(session)
+    if key.len() > 0u64 && key.byte(0u64) == 64u8 && sess_idx is .Some(_) {
+        return match state.get_option(32u8, session, key) {
+            .Some(v) => v,
+            .None => "",
+        }
+    }
+    if key == "version" { return "3.5a" }
+    if key == "socket_path" { return "htm" }
+    if key == "pid" { return "0" }
+    if key == "pane-border-status" || key == "pane_border_status" { return "off" }
+
+    if sess_idx is .Some(si) {
+        if key == "session_id" { return "$$$session" }
+        if key == "session_name" { return state.sessions[si].name.clone() }
+    }
+
+    if window is .Some(wid) {
+        if state.window_index(wid) is .Some(wi) {
+            let flags: str = state.window_flags_raw(wid)
+            if key == "window_id" { return "@$wid" }
+            if key == "window_name" { return state.windows[wi].name.clone() }
+            if key == "window_index" {
+                let ord: u64 = state.windows[wi].order
+                return "$ord"
+            }
+            if key == "window_layout" { return state.layout(wid, false) }
+            if key == "window_visible_layout" { return state.layout(wid, true) }
+            if key == "window_flags" {
+                return if flags.len() == 0u64 { "-" } else { flags }
+            }
+            if key == "window_raw_flags" { return flags }
+            if key == "window_width" {
+                let c: u16 = state.windows[wi].rect.cols
+                return "$c"
+            }
+            if key == "window_height" {
+                let r: u16 = state.windows[wi].rect.rows
+                return "$r"
+            }
+            if key == "window_active" {
+                let act: bool = match sess_idx {
+                    .Some(si) => state.sessions[si].active == wid,
+                    .None => false,
+                }
+                return if act { "1" } else { "0" }
+            }
+            if key == "history_limit" { return "2000" }
+        }
+    }
+
+    if pane is .Some(pid) {
+        if state.pane_index(pid) is .Some(pi) {
+            if key == "pane_id" { return "%$pid" }
+            if key == "pane_width" {
+                let c: u16 = state.panes[pi].rect.cols
+                return "$c"
+            }
+            if key == "pane_height" {
+                let r: u16 = state.panes[pi].rect.rows
+                return "$r"
+            }
+            if key == "pane_left" {
+                let x: u16 = state.panes[pi].rect.x
+                return "$x"
+            }
+            if key == "pane_top" {
+                let y: u16 = state.panes[pi].rect.y
+                return "$y"
+            }
+            if key == "pane_index" { return "0" }
+            if key == "pane_title" { return state.panes[pi].title.clone() }
+            if key == "pane_current_path" { return state.panes[pi].terminal.cwd() }
+            if key == "pane_current_command" { return state.panes[pi].terminal.foreground_command() }
+            if key == "pane_dead" {
+                return if state.panes[pi].terminal.is_running() { "0" } else { "1" }
+            }
+            if key == "pane_pid" {
+                let p: u32 = match state.panes[pi].terminal.process_id() {
+                    .Some(v) => v,
+                    .None => 0u32,
+                }
+                return "$p"
+            }
+            if key == "pane_active" {
+                let act: bool = try {
+                    let wid: u32 = state.window_of(pid)?
+                    match state.window_index(wid) {
+                        .Some(wi) => state.windows[wi].active == pid,
+                        .None => false,
+                    }
+                } catch {
+                    et_htm.state.HtmError { .. } => false,
+                }
+                return if act { "1" } else { "0" }
+            }
+            if key == "cursor_x" {
+                let (cx, _): (u16, u16) = state.panes[pi].screen.cursor()
+                return "$cx"
+            }
+            if key == "cursor_y" {
+                let (_, cy): (u16, u16) = state.panes[pi].screen.cursor()
+                return "$cy"
+            }
+            if key == "cursor_flag" {
+                return if state.panes[pi].screen.cursor_visible() { "1" } else { "0" }
+            }
+            if key == "alternate_on" {
+                return if state.panes[pi].screen.alternate() { "1" } else { "0" }
+            }
+            if key == "scroll_region_lower" {
+                let r: u16 = state.panes[pi].rect.rows
+                let lower: u16 = if r > 0u16 { r - 1u16 } else { 0u16 }
+                return "$lower"
+            }
+            if key == "alternate_saved_x"
+                || key == "alternate_saved_y"
+                || key == "insert_flag"
+                || key == "wrap_flag"
+                || key == "keypad_flag"
+                || key == "keypad_cursor_flag"
+                || key == "origin_flag"
+                || key == "focus_flag"
+                || key == "bracketed_paste"
+                || key == "scroll_region_upper"
+                || key == "mouse_standard_flag"
+                || key == "mouse_button_flag"
+                || key == "mouse_any_flag"
+                || key == "mouse_utf8_flag"
+                || key == "mouse_sgr_flag"
+                || key == "cursor_shape"
+                || key == "cursor_blinking"
+            {
+                return "0"
+            }
+        }
+    }
+    ""
+}

@@ -1,0 +1,234 @@
+/// Thin audited libsodium FFI bindings and safe wrappers for EternalTerminal.
+namespace et_sys.sodium
+
+pub const KEY_LEN: u64 = 32u64
+pub const NONCE_LEN: u64 = 24u64
+pub const MAC_LEN: u64 = 16u64
+pub const HASH_LEN: u64 = 32u64
+
+@derive(std.Eq, std.Show, Copy)
+pub enum SodiumError {
+    InitFailed,
+    BadKeyLen,
+    BadNonceLen,
+    BadOutputLen,
+    ShortCiphertext,
+    BadMac,
+    EncryptFailed,
+    HashFailed,
+}
+
+pub shareable extern service Sodium {
+    fn init() -> i32 = "sodium_init"
+    fn secretbox_easy(
+        @ptr mut out: [u8],
+        @ptr msg: [u8],
+        mlen: u64,
+        @ptr nonce: [u8],
+        @ptr key: [u8],
+    ) -> i32 = "crypto_secretbox_easy"
+    fn secretbox_open_easy(
+        @ptr mut out: [u8],
+        @ptr ct: [u8],
+        clen: u64,
+        @ptr nonce: [u8],
+        @ptr key: [u8],
+    ) -> i32 = "crypto_secretbox_open_easy"
+    fn generichash(
+        @ptr mut out: [u8],
+        outlen: u64,
+        @ptr msg: [u8],
+        mlen: u64,
+        @ptr key: [u8],
+        keylen: u64,
+    ) -> i32 = "crypto_generichash"
+    fn memcmp(
+        @ptr a: [u8],
+        @ptr b: [u8],
+        len: u64,
+    ) -> i32 = "sodium_memcmp"
+    fn secretbox_easy_at(
+        @ptr mut out: [u8],
+        out_offset: u64,
+        @ptr msg: [u8],
+        mlen: u64,
+        @ptr nonce: [u8],
+        @ptr key: [u8],
+    ) -> i32 = "et_sys_secretbox_easy_at"
+    fn secretbox_open_safe(
+        @ptr mut out: [u8],
+        @ptr ct: [u8],
+        clen: u64,
+        @ptr nonce: [u8],
+        @ptr key: [u8],
+    ) -> i32 = "et_sys_secretbox_open_easy"
+    fn secretbox_open_in_place(
+        @ptr mut buf: [u8],
+        clen: u64,
+        @ptr nonce: [u8],
+        @ptr key: [u8],
+    ) -> i32 = "et_sys_secretbox_open_in_place"
+    fn generichash_safe(
+        @ptr mut out: [u8],
+        outlen: u64,
+        @ptr msg: [u8],
+        mlen: u64,
+        @ptr key: [u8],
+        keylen: u64,
+    ) -> i32 = "et_sys_generichash"
+    fn sha256_safe(
+        @ptr mut out: [u8],
+        @ptr msg: [u8],
+        mlen: u64,
+    ) -> i32 = "et_sys_sha256"
+}
+
+/// Initialize libsodium (idempotent; safe to call multiple times).
+pub fn init() needs { Sodium } fails { SodiumError } {
+    if Sodium.init() < 0i32 {
+        fail SodiumError.InitFailed
+    }
+}
+
+/// Encrypt `plaintext` with XSalsa20-Poly1305 into a new `Vec<u8>` of length `plaintext.len + MAC_LEN`.
+pub fn secretbox_easy(
+    plaintext: [u8],
+    nonce: [u8],
+    key: [u8],
+) -> Vec<u8> needs { Sodium } fails { SodiumError } {
+    if key.len != KEY_LEN { fail SodiumError.BadKeyLen }
+    if nonce.len != NONCE_LEN { fail SodiumError.BadNonceLen }
+    let out_len: u64 = plaintext.len + MAC_LEN
+    let out: Vec<u8> = Vec.filled<u8>(out_len, 0u8)
+    let rc: i32 = Sodium.secretbox_easy_at(mut out, 0u64, plaintext, plaintext.len, nonce, key)
+    if rc != 0i32 { fail SodiumError.EncryptFailed }
+    out
+}
+
+/// Encrypt `plaintext` directly into `out[0..plaintext.len + MAC_LEN]` without allocating.
+pub fn secretbox_into(
+    mut out: [u8],
+    plaintext: [u8],
+    nonce: [u8],
+    key: [u8],
+) -> u64 needs { Sodium } fails { SodiumError } {
+    if key.len != KEY_LEN { fail SodiumError.BadKeyLen }
+    if nonce.len != NONCE_LEN { fail SodiumError.BadNonceLen }
+    let needed: u64 = plaintext.len + MAC_LEN
+    if out.len < needed { fail SodiumError.BadOutputLen }
+    let rc: i32 = Sodium.secretbox_easy_at(mut out, 0u64, plaintext, plaintext.len, nonce, key)
+    if rc != 0i32 { fail SodiumError.EncryptFailed }
+    needed
+}
+
+/// Build `[prefix][MAC + ciphertext]` in a single allocation without copying the ciphertext.
+pub fn secretbox_with_prefix(
+    prefix: [u8],
+    plaintext: [u8],
+    nonce: [u8],
+    key: [u8],
+) -> Vec<u8> needs { Sodium } fails { SodiumError } {
+    if key.len != KEY_LEN { fail SodiumError.BadKeyLen }
+    if nonce.len != NONCE_LEN { fail SodiumError.BadNonceLen }
+    let total: u64 = prefix.len + plaintext.len + MAC_LEN
+    let out: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    if prefix.len > 0u64 {
+        let head: [u8] = out.slice_mut(0u64, prefix.len)
+        let _copied = std.slice.copy_bytes(mut head, prefix)
+    }
+    let rc: i32 = Sodium.secretbox_easy_at(mut out, prefix.len, plaintext, plaintext.len, nonce, key)
+    if rc != 0i32 { fail SodiumError.EncryptFailed }
+    out
+}
+
+/// Decrypt `ciphertext` with XSalsa20-Poly1305 into a newly allocated plaintext `Vec<u8>`.
+pub fn secretbox_open_easy(
+    ciphertext: [u8],
+    nonce: [u8],
+    key: [u8],
+) -> Vec<u8> needs { Sodium } fails { SodiumError } {
+    if key.len != KEY_LEN { fail SodiumError.BadKeyLen }
+    if nonce.len != NONCE_LEN { fail SodiumError.BadNonceLen }
+    if ciphertext.len < MAC_LEN { fail SodiumError.ShortCiphertext }
+    let pt_len: u64 = ciphertext.len - MAC_LEN
+    if pt_len == 0u64 {
+        let dummy: [u8; 1] = [0u8]
+        let rc: i32 = Sodium.secretbox_open_safe(mut dummy, ciphertext, ciphertext.len, nonce, key)
+        if rc != 0i32 { fail SodiumError.BadMac }
+        return Vec.new<u8>()
+    }
+    let out: Vec<u8> = Vec.filled<u8>(pt_len, 0u8)
+    let rc: i32 = Sodium.secretbox_open_safe(mut out, ciphertext, ciphertext.len, nonce, key)
+    if rc != 0i32 { fail SodiumError.BadMac }
+    out
+}
+
+/// Decrypt `ciphertext` directly into `out[0..ciphertext.len - MAC_LEN]`, returning plaintext len.
+pub fn secretbox_open_into(
+    mut out: [u8],
+    ciphertext: [u8],
+    nonce: [u8],
+    key: [u8],
+) -> u64 needs { Sodium } fails { SodiumError } {
+    if key.len != KEY_LEN { fail SodiumError.BadKeyLen }
+    if nonce.len != NONCE_LEN { fail SodiumError.BadNonceLen }
+    if ciphertext.len < MAC_LEN { fail SodiumError.ShortCiphertext }
+    let pt_len: u64 = ciphertext.len - MAC_LEN
+    if out.len < pt_len { fail SodiumError.BadOutputLen }
+    if pt_len == 0u64 {
+        let dummy: [u8; 1] = [0u8]
+        let rc: i32 = Sodium.secretbox_open_safe(mut dummy, ciphertext, ciphertext.len, nonce, key)
+        if rc != 0i32 { fail SodiumError.BadMac }
+        return 0u64
+    }
+    let rc: i32 = Sodium.secretbox_open_safe(mut out, ciphertext, ciphertext.len, nonce, key)
+    if rc != 0i32 { fail SodiumError.BadMac }
+    pt_len
+}
+
+/// Decrypt `buf` in place (libsodium supports overlapping `m == c`), returning plaintext length.
+pub fn secretbox_open_in_place(
+    mut buf: [u8],
+    nonce: [u8],
+    key: [u8],
+) -> u64 needs { Sodium } fails { SodiumError } {
+    if key.len != KEY_LEN { fail SodiumError.BadKeyLen }
+    if nonce.len != NONCE_LEN { fail SodiumError.BadNonceLen }
+    let clen: u64 = buf.len
+    if clen < MAC_LEN { fail SodiumError.ShortCiphertext }
+    let rc: i32 = Sodium.secretbox_open_in_place(mut buf, clen, nonce, key)
+    if rc != 0i32 { fail SodiumError.BadMac }
+    clen - MAC_LEN
+}
+
+/// Keyed BLAKE2b-256 (`crypto_generichash`), matching libsodium and ET auth proofs.
+pub fn generichash(
+    key: [u8],
+    message: [u8],
+) -> Vec<u8> needs { Sodium } fails { SodiumError } {
+    let out: Vec<u8> = Vec.filled<u8>(HASH_LEN, 0u8)
+    let rc: i32 = Sodium.generichash_safe(mut out, HASH_LEN, message, message.len, key, key.len)
+    if rc != 0i32 { fail SodiumError.HashFailed }
+    out
+}
+
+/// SHA-256 (`crypto_hash_sha256` from libsodium), used for OpenSSH host-key fingerprints.
+pub fn sha256(
+    message: [u8],
+) -> [u8; 32] needs { Sodium } fails { SodiumError } {
+    let out: [u8; 32] = [0u8; 32]
+    let rc: i32 = Sodium.sha256_safe(mut out, message, message.len)
+    if rc != 0i32 { fail SodiumError.HashFailed }
+    out
+}
+
+/// Constant-time byte-slice equality backed by `sodium_memcmp`.
+pub fn memcmp_eq(a: [u8], b: [u8]) -> bool needs { Sodium } {
+    if a.len != b.len {
+        return false
+    }
+    if a.len == 0u64 {
+        return true
+    }
+    Sodium.memcmp(a, b, a.len) == 0i32
+}

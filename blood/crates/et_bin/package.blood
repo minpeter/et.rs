@@ -1,0 +1,43 @@
+Package {
+    name: "et_bin"
+    entry: "et_bin.main"
+    ffi: Ffi {
+        symbols: ["et_bin_*"]
+        common: Link {
+            c_sources: ["c/et_bin_sys.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+        }
+    }
+    deps: [
+        Dep {
+            name: "et_sys"
+            source: .Path { path: "../et_sys" }
+            allow_ffi: true
+        }
+        Dep {
+            name: "et_core"
+            source: .Path { path: "../et_core" }
+            allow_ffi: true
+        }
+        Dep {
+            name: "et_cli"
+            source: .Path { path: "../et_cli" }
+            allow_ffi: true
+        }
+        Dep {
+            name: "et_htm"
+            source: .Path { path: "../et_htm" }
+            allow_ffi: true
+        }
+        Dep {
+            name: "et_net"
+            source: .Path { path: "../et_net" }
+            allow_ffi: true
+        }
+        Dep {
+            name: "et_server"
+            source: .Path { path: "../et_server" }
+            allow_ffi: true
+        }
+    ]
+}

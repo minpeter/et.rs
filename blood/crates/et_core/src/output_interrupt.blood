@@ -1,0 +1,533 @@
+/// Interrupt recognition and loss-aware filtering of unsent terminal bytes,
+/// including EternalTerminal #895, #899, #900, and #930 (stale tmux -CC latch guard).
+namespace et_core.output_interrupt
+
+pub const FLUSH_THRESHOLD: u64 = 64u64 * 1024u64
+
+priv const TMUX_DCS: [u8; 7] = [0x1bu8, 80u8, 49u8, 48u8, 48u8, 48u8, 112u8] // "\x1bP1000p"
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8
+}
+
+priv fn is_ascii_lower(b: u8) -> bool {
+    b >= 97u8 && b <= 122u8
+}
+
+priv fn to_ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn eq_ignore_ascii_case(a: [u8], b: str) -> bool {
+    let bs: [u8] = b
+    if a.len != bs.len { return false }
+    let i: u64 = 0u64
+    while i < a.len {
+        if to_ascii_lower(a[i]) != to_ascii_lower(bs[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn slice_eq_str(a: [u8], b: str) -> bool {
+    let bs: [u8] = b
+    std.slice.eq<u8>(a, bs)
+}
+
+priv fn starts_with_bytes(hay: [u8], prefix: [u8]) -> bool {
+    if hay.len < prefix.len { return false }
+    std.slice.eq<u8>(hay[0u64..prefix.len], prefix)
+}
+
+priv fn strip_dcs(token: [u8]) -> [u8] {
+    if starts_with_bytes(token, TMUX_DCS) {
+        return token[7u64..token.len]
+    }
+    token
+}
+
+priv fn parse_hex_byte(s: [u8]) -> Option<u8> {
+    if s.len == 0u64 || s.len > 2u64 { return .None }
+    let acc: u8 = 0u8
+    let i: u64 = 0u64
+    while i < s.len {
+        let b: u8 = s[i]
+        let nib: u8 = if b >= 48u8 && b <= 57u8 {
+            b - 48u8
+        } else if b >= 65u8 && b <= 70u8 {
+            b - 55u8
+        } else if b >= 97u8 && b <= 102u8 {
+            b - 87u8
+        } else {
+            return .None
+        }
+        acc = (acc << 4u8) | nib
+        i += 1u64
+    }
+    .Some(acc)
+}
+
+priv fn is_interrupt_byte(b: u8) -> bool {
+    b == 3u8 || b == 26u8 || b == 28u8
+}
+
+priv fn next_ws_token(bytes: [u8], mut pos: u64) -> Option<(u64, u64)> {
+    while pos < bytes.len && is_ascii_ws(bytes[pos]) {
+        pos += 1u64
+    }
+    if pos >= bytes.len { return .None }
+    let start: u64 = pos
+    while pos < bytes.len && !is_ascii_ws(bytes[pos]) {
+        pos += 1u64
+    }
+    .Some((start, pos))
+}
+
+priv fn command_requests_interrupt(bytes: [u8]) -> bool {
+    let pos: u64 = 0u64
+    let .Some((s0, e0)) = next_ws_token(bytes, mut pos) else {
+        return false
+    }
+    let first: [u8] = bytes[s0..e0]
+    if !slice_eq_str(first, "send-keys") && !slice_eq_str(first, "send") {
+        return false
+    }
+    let hex: bool = false
+    let literal: bool = false
+    while next_ws_token(bytes, mut pos) is .Some((s, e)) {
+        let tok: [u8] = bytes[s..e]
+        if tok.len >= 1u64 && tok[0] == 45u8 { // '-'
+            let flags: [u8] = tok[1u64..tok.len]
+            let takes_arg: bool = false
+            let i: u64 = 0u64
+            while i < flags.len {
+                let f: u8 = flags[i]
+                if f == 72u8 { // 'H'
+                    hex = true
+                    literal = false
+                } else if f == 108u8 { // 'l'
+                    literal = true
+                    hex = false
+                }
+                if f == 116u8 || f == 99u8 || f == 78u8 { // 't' | 'c' | 'N'
+                    takes_arg = true
+                }
+                i += 1u64
+            }
+            if takes_arg {
+                let _skipped = next_ws_token(bytes, mut pos)
+            }
+            continue
+        }
+        if literal {
+            continue
+        }
+        let has_0x: bool = tok.len >= 2u64
+            && tok[0] == 48u8
+            && (tok[1] == 120u8 || tok[1] == 88u8)
+        if hex || has_0x {
+            let num: [u8] = if has_0x { tok[2u64..tok.len] } else { tok }
+            if parse_hex_byte(num) is .Some(v) && is_interrupt_byte(v) {
+                return true
+            }
+        } else if eq_ignore_ascii_case(tok, "C-c")
+            || eq_ignore_ascii_case(tok, "^C")
+            || eq_ignore_ascii_case(tok, "C-z")
+            || eq_ignore_ascii_case(tok, "^Z")
+            || eq_ignore_ascii_case(tok, "C-\\")
+            || eq_ignore_ascii_case(tok, "C-|")
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Client input recognizer that handles split tmux control-mode commands across packets.
+pub struct InterruptInput {
+    priv carry: Vec<u8>,
+    priv overlong: bool,
+}
+
+pub fn InterruptInput.new() -> InterruptInput {
+    InterruptInput {
+        carry: Vec.new<u8>(),
+        overlong: false,
+    }
+}
+
+pub fn InterruptInput.feed(mut inp: InterruptInput, bytes: [u8]) -> bool {
+    let interrupt: bool = false
+    let i: u64 = 0u64
+    while i < bytes.len {
+        let b: u8 = bytes[i]
+        if is_interrupt_byte(b) {
+            interrupt = true
+        }
+        if b == 10u8 || b == 13u8 {
+            if !inp.overlong && command_requests_interrupt(inp.carry) {
+                interrupt = true
+            }
+            inp.carry.clear()
+            inp.overlong = false
+        } else if !inp.overlong {
+            if inp.carry.len() == 4096u64 {
+                inp.carry.clear()
+                inp.overlong = true
+            } else {
+                inp.carry.push(b)
+            }
+        }
+        i += 1u64
+    }
+    interrupt || (!inp.overlong && command_requests_interrupt(inp.carry))
+}
+
+priv fn is_tmux_control_token(raw_token: [u8]) -> bool {
+    let token: [u8] = strip_dcs(raw_token)
+    if token.len < 2u64 || token[0] != 37u8 { // '%'
+        return false
+    }
+    slice_eq_str(token, "%begin")
+        || slice_eq_str(token, "%end")
+        || slice_eq_str(token, "%error")
+        || slice_eq_str(token, "%output")
+        || slice_eq_str(token, "%extended-output")
+        || slice_eq_str(token, "%exit")
+        || slice_eq_str(token, "%layout-change")
+        || slice_eq_str(token, "%window-add")
+        || slice_eq_str(token, "%window-close")
+        || slice_eq_str(token, "%window-renamed")
+        || slice_eq_str(token, "%pane-mode-changed")
+        || slice_eq_str(token, "%window-pane-changed")
+        || slice_eq_str(token, "%unlinked-window-add")
+        || slice_eq_str(token, "%unlinked-window-close")
+        || slice_eq_str(token, "%unlinked-window-renamed")
+        || slice_eq_str(token, "%session-changed")
+        || slice_eq_str(token, "%session-renamed")
+        || slice_eq_str(token, "%session-window-changed")
+        || slice_eq_str(token, "%sessions-changed")
+        || slice_eq_str(token, "%client-detached")
+        || slice_eq_str(token, "%client-session-changed")
+        || slice_eq_str(token, "%subscription-changed")
+        || slice_eq_str(token, "%message")
+        || slice_eq_str(token, "%config-error")
+        || slice_eq_str(token, "%continue")
+        || slice_eq_str(token, "%pause")
+        || slice_eq_str(token, "%paste-buffer-changed")
+        || slice_eq_str(token, "%paste-buffer-deleted")
+}
+
+priv fn arms_control_mode(raw_token: [u8]) -> bool {
+    let token: [u8] = strip_dcs(raw_token)
+    !slice_eq_str(token, "%exit") && is_tmux_control_token(token)
+}
+
+priv fn line_first_token(line: [u8]) -> [u8] {
+    let end: u64 = 0u64
+    while end < line.len && !is_ascii_ws(line[end]) {
+        end += 1u64
+    }
+    strip_dcs(line[0u64..end])
+}
+
+/// EternalTerminal #930: true if every line of `data` is a `%` control line (skipping a
+/// leading partial line that does not start with `%`, and allowing response bodies between
+/// `%begin` and `%end`/`%error`). Plain text or blank lines outside a `%begin` block indicate
+/// a stale tmux `-CC` latch over ordinary shell output and must NOT be reordered.
+pub fn tmux_cc_lines_are_control(data: [u8]) -> bool {
+    let start: u64 = 0u64
+    if data.len > 0u64 && data[0] != 37u8 && !starts_with_bytes(data, TMUX_DCS) {
+        let nl: u64 = 0u64
+        while nl < data.len && data[nl] != 10u8 {
+            nl += 1u64
+        }
+        if nl >= data.len {
+            return true
+        }
+        start = nl + 1u64
+    }
+    let in_block: bool = false
+    while start < data.len {
+        let nl: u64 = start
+        while nl < data.len && data[nl] != 10u8 {
+            nl += 1u64
+        }
+        let line: [u8] = data[start..nl]
+        let tok: [u8] = line_first_token(line)
+        if in_block {
+            if slice_eq_str(tok, "%end") || slice_eq_str(tok, "%error") {
+                in_block = false
+            }
+        } else {
+            let trimmed: [u8] = strip_dcs(line)
+            if trimmed.len == 0u64 || trimmed[0] != 37u8 {
+                return false
+            }
+            if slice_eq_str(tok, "%begin") {
+                in_block = true
+            }
+        }
+        if nl >= data.len {
+            break
+        }
+        start = nl + 1u64
+    }
+    true
+}
+
+pub struct FilteredOutput {
+    pub kept: Vec<u8>,
+    pub dropped: u64,
+    pub skip_until_newline: bool,
+    priv droppable: Vec<u8>,
+}
+
+/// State of the terminal output prefix already handed to the transport/console writer.
+pub struct TerminalStream {
+    priv token: Vec<u8>,
+    priv token_done: bool,
+    priv midline: bool,
+    priv control: bool,
+    priv block: bool,
+    priv escape: bool,
+}
+
+pub fn TerminalStream.new() -> TerminalStream {
+    TerminalStream {
+        token: Vec.new<u8>(),
+        token_done: false,
+        midline: false,
+        control: false,
+        block: false,
+        escape: false,
+    }
+}
+
+pub fn TerminalStream.in_control_mode(s: TerminalStream) -> bool {
+    s.control
+}
+
+priv fn TerminalStream.token_may_be_control(s: TerminalStream) -> bool {
+    let tlen: u64 = s.token.len()
+    if tlen == 0u64 {
+        return false
+    }
+    let tv: [u8] = s.token.view_of()
+    if tlen <= 7u64 && std.slice.eq<u8>(TMUX_DCS[0u64..tlen], tv) {
+        return true
+    }
+    let stripped: [u8] = strip_dcs(tv)
+    if stripped.len == 1u64 && stripped[0] == 37u8 {
+        return true
+    }
+    stripped.len >= 2u64 && stripped[0] == 37u8 && is_ascii_lower(stripped[1])
+}
+
+pub fn TerminalStream.may_contain_control(s: TerminalStream, bytes: [u8]) -> bool {
+    if s.control || (!s.token_done && s.token_may_be_control()) {
+        return true
+    }
+    let tail_start: u64 = if bytes.len > 3u64 { bytes.len - 3u64 } else { 0u64 }
+    let t: u64 = tail_start
+    while t < bytes.len {
+        let b: u8 = bytes[t]
+        if b == 37u8 || b == 0x1bu8 {
+            return true
+        }
+        t += 1u64
+    }
+    let i: u64 = 0u64
+    while i < bytes.len {
+        let b: u8 = bytes[i]
+        if b == 37u8 && i + 1u64 < bytes.len && is_ascii_lower(bytes[i + 1u64]) {
+            return true
+        }
+        if b == 0x1bu8 && i + 1u64 < bytes.len && bytes[i + 1u64] == 80u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn TerminalStream.observe(mut s: TerminalStream, bytes: [u8]) {
+    let i: u64 = 0u64
+    while i < bytes.len {
+        let b: u8 = bytes[i]
+        i += 1u64
+        if s.control && !s.block && s.escape && b == 92u8 { // '\\'
+            s.control = false
+            s.token.clear()
+            s.token_done = false
+            s.midline = false
+            s.escape = false
+            continue
+        }
+        s.escape = b == 0x1bu8
+        if b == 10u8 { // '\n'
+            let tok: [u8] = strip_dcs(s.token.view_of())
+            if arms_control_mode(tok) {
+                s.control = true
+            }
+            if slice_eq_str(tok, "%begin") {
+                s.block = true
+            } else if slice_eq_str(tok, "%end") || slice_eq_str(tok, "%error") {
+                s.block = false
+            }
+            s.token.clear()
+            s.token_done = false
+            s.midline = false
+        } else {
+            s.midline = true
+            if is_ascii_ws(b) {
+                if !s.token_done && arms_control_mode(s.token.view_of()) {
+                    s.control = true
+                }
+                s.token_done = true
+            }
+            if !s.token_done && s.token.len() < 32u64 {
+                s.token.push(b)
+                if std.slice.eq<u8>(s.token.view_of(), TMUX_DCS) {
+                    s.control = true
+                    s.token.clear()
+                    s.midline = false
+                }
+            }
+        }
+    }
+}
+
+priv fn TerminalStream.partition(
+    s: TerminalStream,
+    bytes: [u8],
+    retain_droppable: bool,
+) -> FilteredOutput {
+    let state: TerminalStream = s.clone()
+    let kept: Vec<u8> = Vec.new<u8>()
+    let droppable: Vec<u8> = Vec.new<u8>()
+    let skip_until_newline: bool = false
+
+    let index: u64 = 0u64
+    if state.control
+        && state.midline
+        && bytes.len > 0u64
+        && bytes[0] != 37u8
+        && bytes[0] != 10u8
+    {
+        while index < bytes.len && bytes[index] != 37u8 && bytes[index] != 10u8 {
+            let nl: u64 = index
+            while nl < bytes.len && bytes[nl] != 10u8 {
+                nl += 1u64
+            }
+            let end: u64 = if nl < bytes.len { nl + 1u64 } else { bytes.len }
+            kept.push_bytes(bytes[index..end])
+            state.observe(bytes[index..end])
+            index = end
+        }
+    }
+
+    let pos: u64 = index
+    while pos < bytes.len {
+        let nl: u64 = pos
+        while nl < bytes.len && bytes[nl] != 10u8 {
+            nl += 1u64
+        }
+        let end: u64 = if nl < bytes.len { nl + 1u64 } else { bytes.len }
+        let line: [u8] = bytes[pos..end]
+        pos = end
+
+        let token: [u8] = line_first_token(line)
+        let pane: bool = slice_eq_str(token, "%output") || slice_eq_str(token, "%extended-output")
+        let control_token: bool = is_tmux_control_token(token)
+            || (state.control && token.len > 0u64 && token[0] == 37u8)
+        let dcs_terminator: bool = state.control
+            && !state.block
+            && ((token.len >= 2u64 && token[0] == 0x1bu8 && token[1] == 92u8)
+                || (state.escape && line.len >= 1u64 && line[0] == 92u8))
+        let keep: bool = state.block
+            || (state.control && state.midline)
+            || (control_token && !pane)
+            || dcs_terminator
+            || (state.control && token.len == 0u64)
+
+        if keep {
+            kept.push_bytes(line)
+        } else {
+            if retain_droppable {
+                droppable.push_bytes(line)
+            }
+            if pane && (line.len == 0u64 || line[line.len - 1u64] != 10u8) {
+                skip_until_newline = true
+            }
+        }
+        state.observe(line)
+    }
+
+    let dropped: u64 = bytes.len - kept.len()
+    FilteredOutput {
+        kept: move kept,
+        dropped,
+        skip_until_newline,
+        droppable: move droppable,
+    }
+}
+
+pub fn TerminalStream.filter(s: TerminalStream, bytes: [u8]) -> FilteredOutput {
+    s.partition(bytes, false)
+}
+
+/// Promote tmux control/response lines ahead of queued pane floods without losing bytes.
+/// Guarded by `tmux_cc_lines_are_control` (#930) so a stale latch never reorders plain text.
+pub fn TerminalStream.promote_control(s: TerminalStream, bytes: [u8]) -> Option<Vec<u8>> {
+    let saw_ctrl: bool = s.control
+    if !saw_ctrl {
+        let p: u64 = 0u64
+        while p < bytes.len {
+            let nl: u64 = p
+            while nl < bytes.len && bytes[nl] != 10u8 {
+                nl += 1u64
+            }
+            if is_tmux_control_token(line_first_token(bytes[p..nl])) {
+                saw_ctrl = true
+                break
+            }
+            p = if nl < bytes.len { nl + 1u64 } else { bytes.len }
+        }
+    }
+    if !saw_ctrl {
+        return .None
+    }
+    // #930 stale tmux -CC latch guard: keep plain output in order.
+    if !s.block && !tmux_cc_lines_are_control(bytes) {
+        return .None
+    }
+
+    let observed: TerminalStream = s.clone()
+    let offset: u64 = 0u64
+    let complete: u64 = 0u64
+    while offset < bytes.len {
+        let nl: u64 = offset
+        while nl < bytes.len && bytes[nl] != 10u8 {
+            nl += 1u64
+        }
+        let end: u64 = if nl < bytes.len { nl + 1u64 } else { bytes.len }
+        let line: [u8] = bytes[offset..end]
+        observed.observe(line)
+        offset = end
+        if line.len > 0u64 && line[line.len - 1u64] == 10u8 && !observed.block {
+            complete = offset
+        }
+    }
+
+    let result: FilteredOutput = s.partition(bytes[0u64..complete], true)
+    if result.kept.is_empty() || result.droppable.is_empty() {
+        return .None
+    }
+    let out: Vec<u8> = result.kept
+    out.push_bytes(result.droppable)
+    out.push_bytes(bytes[complete..bytes.len])
+    .Some(move out)
+}

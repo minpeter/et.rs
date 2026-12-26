@@ -1,0 +1,338 @@
+/// Unit tests for `et_htm.framing`, `et_htm.layout`, `et_htm.screen`, and `et_htm.control.encode_keys_mode`.
+namespace et_htm.framing_layout_screen_tests
+
+priv fn bytes_to_str_unchecked(b: Vec<u8>) -> str {
+    try {
+        std.bytes.to_str(b)?
+    } catch {
+        std.Malformed { .. } => "<invalid-utf8>",
+    }
+}
+
+test "framing lines crlf fragmentation and command limits" {
+    let lines: et_htm.framing.Lines = et_htm.framing.Lines.new()
+
+    // Fragmented CRLF across feed calls + empty line
+    let r1: Result<Vec<str>, et_htm.framing.FramingError> = try lines.feed(std.bytes.of_str("list-sessions\r"))
+    assert r1.is_ok()
+    let v1: Vec<str> = try { r1? } catch { e => { assert e.message().len() > 0u64; Vec.new<str>() } }
+    assert v1.len() == 1u64
+    assert v1[0u64] == "list-sessions"
+
+    // Leading LF after CR is swallowed, followed by an empty LF line and a command
+    let r2: Result<Vec<str>, et_htm.framing.FramingError> = try lines.feed(std.bytes.of_str("\n\ndisplay -p ok\n"))
+    assert r2.is_ok()
+    let v2: Vec<str> = try { r2? } catch { e => { assert e.message().len() > 0u64; Vec.new<str>() } }
+    assert v2.len() == 2u64
+    assert v2[0u64] == ""
+    assert v2[1u64] == "display -p ok"
+
+    // Exact MAX_COMMAND accepted
+    let exact: Vec<u8> = Vec.filled<u8>(et_htm.framing.MAX_COMMAND, 97u8)
+    exact.push(10u8)
+    let r_exact: Result<Vec<str>, et_htm.framing.FramingError> = try lines.feed(exact)
+    assert r_exact.is_ok()
+    let v_exact: Vec<str> = try { r_exact? } catch { e => { assert e.message().len() > 0u64; Vec.new<str>() } }
+    assert v_exact.len() == 1u64
+    assert v_exact[0u64].len() == et_htm.framing.MAX_COMMAND
+
+    // MAX_COMMAND + 1 rejected with CommandTooLong
+    let too_long: Vec<u8> = Vec.filled<u8>(et_htm.framing.MAX_COMMAND + 1u64, 98u8)
+    let r_long: Result<Vec<str>, et_htm.framing.FramingError> = try lines.feed(too_long)
+    assert r_long == .Err(et_htm.framing.FramingError.CommandTooLong)
+
+    // Invalid UTF-8 rejected with InvalidUtf8 and buffer reset
+    let lines2: et_htm.framing.Lines = et_htm.framing.Lines.new()
+    let bad: Vec<u8> = [255u8, 10u8]
+    let r_bad: Result<Vec<str>, et_htm.framing.FramingError> = try lines2.feed(bad)
+    assert r_bad == .Err(et_htm.framing.FramingError.InvalidUtf8)
+    let r_rec: Result<Vec<str>, et_htm.framing.FramingError> = try lines2.feed(std.bytes.of_str("ok\n"))
+    assert r_rec.is_ok()
+}
+
+test "framing parse quoting double unescape and command lists" {
+    // Double-unescape command list matching canonical tmux/et.rs
+    let cmds: Vec<Vec<str>> = et_htm.framing.parse("setb a\\\\ b; display -p \"x;y\" 'z\\q'")
+    assert cmds.len() == 2u64
+    assert cmds[0u64].len() == 2u64
+    assert cmds[0u64][0u64] == "setb"
+    assert cmds[0u64][1u64] == "a b"
+    assert cmds[1u64].len() == 4u64
+    assert cmds[1u64][0u64] == "display"
+    assert cmds[1u64][1u64] == "-p"
+    assert cmds[1u64][2u64] == "x;y"
+    assert cmds[1u64][3u64] == "z\\q"
+
+    // Empty separator-only command list falls back cleanly
+    let empty_sep: Vec<Vec<str>> = et_htm.framing.parse(";;")
+    assert empty_sep.len() == 1u64
+    assert empty_sep[0u64].len() == 1u64
+    assert empty_sep[0u64][0u64] == ";;"
+
+    // Blank line yields a single empty word list
+    let blank: Vec<Vec<str>> = et_htm.framing.parse("   ")
+    assert blank.len() == 1u64
+    assert blank[0u64].len() == 0u64
+}
+
+test "framing escape octal and reply_at formatting" {
+    let raw: Vec<u8> = [0u8, 10u8, 27u8, 31u8, 32u8, 92u8, 65u8, 255u8]
+    let esc: Vec<u8> = et_htm.framing.escape(raw)
+    let want: Vec<u8> = std.bytes.of_str("\\000\\012\\033\\037 \\134A")
+    want.push(255u8)
+    assert esc == want
+
+    let ok_no_nl: Vec<u8> = et_htm.framing.reply_at(1700000000i64, 7u64, 1u8, .Some(std.bytes.of_str("hello")), .None)
+    assert bytes_to_str_unchecked(ok_no_nl) == "%begin 1700000000 7 1\nhello\n%end 1700000000 7 1\n"
+
+    let ok_empty: Vec<u8> = et_htm.framing.reply_at(1700000000i64, 1u64, 0u8, .Some(Vec.new<u8>()), .None)
+    assert bytes_to_str_unchecked(ok_empty) == "%begin 1700000000 1 0\n%end 1700000000 1 0\n"
+
+    let err_rep: Vec<u8> = et_htm.framing.reply_at(1700000000i64, 9u64, 1u8, .None, .Some("bad\nerr"))
+    assert bytes_to_str_unchecked(err_rep) == "%begin 1700000000 9 1\nbad\\012err\n%error 1700000000 9 1\n"
+}
+
+test "layout checksum golden vectors" {
+    assert et_htm.layout.checksum("80x24,0,0{40x24,0,0,0,39x24,41,0,1}") == "8205"
+    assert et_htm.layout.checksum("80x24,0,0,0") == "b25d"
+    assert et_htm.layout.checksum("80x24,0,0{43x24,0,0,0,36x24,44,0,1}") == "9fa5"
+    assert et_htm.layout.checksum("124x40,0,0{70x40,0,0,0,124x40,0,0,1}") == "e5ff"
+}
+
+priv fn rects_from_pairs(pairs: Vec<(u32, et_htm.layout.Rect)>) -> std.BTreeMap<u32, et_htm.layout.Rect> {
+    let m: std.BTreeMap<u32, et_htm.layout.Rect> = std.BTreeMap.new<u32, et_htm.layout.Rect>()
+    for i: u64 in 0u64..pairs.len() {
+        let (id, r): (u32, et_htm.layout.Rect) = pairs[i]
+        m.insert(id, r)
+    }
+    m
+}
+
+test "layout splits directional absolute resize swap remove and select" {
+    let root: et_htm.layout.Layout = et_htm.layout.Layout.Pane { id: 0u32 }
+    root.insert(0u32, 1u32, .Horizontal, .Append)
+    assert root.panes() == [0u32, 1u32]
+
+    let full: et_htm.layout.Rect = et_htm.layout.Rect { x: 0u16, y: 0u16, cols: 80u16, rows: 24u16 }
+    let pairs: Vec<(u32, et_htm.layout.Rect)> = Vec.new<(u32, et_htm.layout.Rect)>()
+    let desc: str = root.geometry(full, mut pairs)
+    assert desc == "80x24,0,0{40x24,0,0,0,39x24,41,0,1}"
+    assert et_htm.layout.checksum(desc) == "8205"
+
+    // Directional grow pane 0 right by 3 cells -> 43 + 36
+    let rects: std.BTreeMap<u32, et_htm.layout.Rect> = rects_from_pairs(pairs)
+    assert root.directional(0u32, .Right, 3i32, rects)
+    let pairs2: Vec<(u32, et_htm.layout.Rect)> = Vec.new<(u32, et_htm.layout.Rect)>()
+    let desc2: str = root.geometry(full, mut pairs2)
+    assert desc2 == "80x24,0,0{43x24,0,0,0,36x24,44,0,1}"
+    assert et_htm.layout.checksum(desc2) == "9fa5"
+
+    // Wrong axis returns false / .None
+    let rects2: std.BTreeMap<u32, et_htm.layout.Rect> = rects_from_pairs(pairs2)
+    assert !root.directional(0u32, .Down, 2i32, rects2)
+    assert root.absolute(0u32, .Vertical, 10u16, rects2) == .None
+
+    // Absolute resize pane 0 to 50 cols
+    assert root.absolute(0u32, .Horizontal, 50u16, rects2) == .Some(true)
+    let pairs3: Vec<(u32, et_htm.layout.Rect)> = Vec.new<(u32, et_htm.layout.Rect)>()
+    let desc3: str = root.geometry(full, mut pairs3)
+    assert desc3 == "80x24,0,0{50x24,0,0,0,29x24,51,0,1}"
+
+    // Insert Before & After in same horizontal container (n-ary)
+    root.insert(1u32, 2u32, .Horizontal, .Before)
+    assert root.panes() == [0u32, 2u32, 1u32]
+    root.swap(0u32, 1u32)
+    assert root.panes() == [1u32, 2u32, 0u32]
+
+    // Select even-vertical switches container to vertical `[...]`
+    root.select("even-vertical")
+    let pairs4: Vec<(u32, et_htm.layout.Rect)> = Vec.new<(u32, et_htm.layout.Rect)>()
+    let desc4: str = root.geometry(full, mut pairs4)
+    assert std.text.contains(desc4, "[")
+    assert root.panes() == [1u32, 2u32, 0u32]
+
+    // Remove collapses down to single Pane, then .None
+    let rem1: Option<et_htm.layout.Layout> = root.remove(2u32)
+    assert rem1 is .Some(_)
+    let r1_node: et_htm.layout.Layout = match rem1 { .Some(n) => n.clone_tree(), .None => et_htm.layout.Layout.Pane { id: 99u32 } }
+    let rem2: Option<et_htm.layout.Layout> = r1_node.remove(1u32)
+    let r2_node: et_htm.layout.Layout = match rem2 { .Some(n) => n.clone_tree(), .None => et_htm.layout.Layout.Pane { id: 99u32 } }
+    assert r2_node.panes() == [0u32]
+    assert r2_node.remove(0u32) is .None
+}
+
+test "screen canonical capture cell serialization and legacy title filter" {
+    let scr: et_htm.screen.PaneScreen = et_htm.screen.PaneScreen.new(8u16, 1u16)
+
+    scr.feed(std.bytes.of_str("\x1b[31mR\x1b[0m"))
+    let styled_cap: et_htm.screen.Capture = et_htm.screen.Capture {
+        styled: true,
+        alternate: false,
+        start: 0i32,
+        end: 0i32,
+        join: false,
+        trailing: false,
+    }
+    let sbytes: Vec<u8> = try {
+        scr.capture(styled_cap)?
+    } catch {
+        e => {
+            assert e.message().len() > 0u64
+            Vec.new<u8>()
+        },
+    }
+    assert bytes_to_str_unchecked(sbytes) == "\x1b[0;31mR\x1b[0m\x1b[0m\n"
+
+    // Legacy ESC k ... BEL filter
+    scr.feed(std.bytes.of_str("\x1bkdiscard\x07X"))
+    let plain_cap: et_htm.screen.Capture = et_htm.screen.Capture {
+        styled: false,
+        alternate: false,
+        start: 0i32,
+        end: 0i32,
+        join: false,
+        trailing: false,
+    }
+    let p1: Vec<u8> = try {
+        scr.capture(plain_cap)?
+    } catch {
+        e => {
+            assert e.message().len() > 0u64
+            Vec.new<u8>()
+        },
+    }
+    assert bytes_to_str_unchecked(p1) == "RX\n"
+
+    // Legacy double-ESC ESC k ... ESC ESC \ leaves ESC pending so 'Y' is consumed as ESC final
+    scr.feed(std.bytes.of_str("\x1b\x1bkdiscard\x1b\x1b\\Y"))
+    let p2: Vec<u8> = try {
+        scr.capture(plain_cap)?
+    } catch {
+        e => {
+            assert e.message().len() > 0u64
+            Vec.new<u8>()
+        },
+    }
+    assert bytes_to_str_unchecked(p2) == "RX\n"
+}
+
+test "screen scrollback alt screen wrap title and capture overflow recovery" {
+    let scr: et_htm.screen.PaneScreen = et_htm.screen.PaneScreen.new(4u16, 2u16)
+
+    // Wrap 6 chars across 2 rows of width 4, then scroll one line into history
+    scr.feed(std.bytes.of_str("ABCDEF\r\nG\r\nH"))
+    assert scr.history_len() >= 1u64
+
+    // OSC 2 title update
+    scr.feed(std.bytes.of_str("\x1b]2;pane-hello\x07"))
+    assert scr.title() == "pane-hello"
+
+    // Join continuation lines across history + grid
+    let join_cap: et_htm.screen.Capture = et_htm.screen.Capture {
+        styled: false,
+        alternate: false,
+        start: -10i32,
+        end: 1i32,
+        join: true,
+        trailing: false,
+    }
+    let joined: Vec<u8> = try {
+        scr.capture(join_cap)?
+    } catch {
+        e => {
+            assert e.message().len() > 0u64
+            Vec.new<u8>()
+        },
+    }
+    assert bytes_to_str_unchecked(joined) == "ABCDEF\nG\nH\n"
+
+    // Alternate screen isolation
+    assert !scr.alternate()
+    let alt_off: Vec<u8> = try {
+        scr.capture(et_htm.screen.Capture {
+            styled: false,
+            alternate: true,
+            start: 0i32,
+            end: 1i32,
+            join: false,
+            trailing: false,
+        })?
+    } catch {
+        e => {
+            assert e.message().len() > 0u64
+            std.bytes.of_str("err")
+        },
+    }
+    assert alt_off.len() == 0u64
+
+    scr.feed(std.bytes.of_str("\x1b[?1049hALT"))
+    assert scr.alternate()
+    let alt_on: Vec<u8> = try {
+        scr.capture(et_htm.screen.Capture {
+            styled: false,
+            alternate: true,
+            start: 0i32,
+            end: 0i32,
+            join: false,
+            trailing: false,
+        })?
+    } catch {
+        e => {
+            assert e.message().len() > 0u64
+            Vec.new<u8>()
+        },
+    }
+    assert bytes_to_str_unchecked(alt_on) == "ALT\n\n"
+
+    scr.feed(std.bytes.of_str("\x1b[?1049l"))
+    assert !scr.alternate()
+
+    // Capture overflow (>131072 bytes) fails cleanly without poisoning subsequent captures:
+    // 256 cols x 200 grid rows + 400 history rows = 600 rows; start=-600 captures all 600 rows (154,200B > 131,072B).
+    let big: et_htm.screen.PaneScreen = et_htm.screen.PaneScreen.new(256u16, 200u16)
+    let row_chunk: str = ""
+    for _: u64 in 0u64..256u64 {
+        row_chunk.push("X")
+    }
+    let row_bytes: Vec<u8> = std.bytes.of_str(row_chunk)
+    for _: u64 in 0u64..600u64 {
+        big.feed(row_bytes)
+    }
+    let over_res: Result<Vec<u8>, et_htm.screen.ScreenError> = try big.capture(et_htm.screen.Capture {
+        styled: false,
+        alternate: false,
+        start: -600i32,
+        end: 199i32,
+        join: false,
+        trailing: true,
+    })
+    assert over_res == .Err(et_htm.screen.ScreenError.CaptureOverflow)
+
+    // Subsequent small capture succeeds (screen not poisoned)
+    let small_res: Result<Vec<u8>, et_htm.screen.ScreenError> = try big.capture(et_htm.screen.Capture {
+        styled: false,
+        alternate: false,
+        start: 0i32,
+        end: 0i32,
+        join: false,
+        trailing: false,
+    })
+    assert small_res.is_ok()
+}
+
+test "control encode keys named hex and literal modes" {
+    let named: Vec<u8> = et_htm.control.encode_keys_mode(
+        ["Enter", "Escape", "Space", "Tab", "BSpace", "C-a", "C-z", "0x1b", "hi"],
+        .Named,
+    )
+    assert named == [13u8, 27u8, 32u8, 9u8, 127u8, 1u8, 26u8, 27u8, 104u8, 105u8]
+
+    let hex: Vec<u8> = et_htm.control.encode_keys_mode(
+        ["41", "-1", "0xzz", "0xffffffffffffffffffff", "zz"],
+        .Hex,
+    )
+    assert hex == [65u8, 255u8, 0u8, 255u8, 0u8]
+
+    let lit: Vec<u8> = et_htm.control.encode_keys_mode(["Enter", "C-a"], .Literal)
+    assert bytes_to_str_unchecked(lit) == "EnterC-a"
+}

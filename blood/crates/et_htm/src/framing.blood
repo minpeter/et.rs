@@ -1,0 +1,236 @@
+/// Bounded tmux control command framing (`et-htm/src/framing.rs` parity).
+/// IPC carries no terminal DCS markers.
+namespace et_htm.framing
+
+pub const MAX_COMMAND: u64 = 65536u64
+pub const MAX_QUEUE: u64 = 262144u64
+
+@derive(std.Eq, std.Show, Copy)
+pub enum FramingError {
+    InvalidUtf8,
+    CommandTooLong,
+}
+
+pub fn FramingError.message(e: FramingError) -> str {
+    match e {
+        .InvalidUtf8 => "command is not UTF-8",
+        .CommandTooLong => "command too long",
+    }
+}
+
+pub struct Lines {
+    priv pending: Vec<u8>,
+    priv cr: bool,
+}
+
+pub fn Lines.new() -> Lines {
+    Lines { pending: Vec.new<u8>(), cr: false }
+}
+
+pub fn Lines.feed(mut this: Lines, bytes: [u8]) -> Vec<str> fails { FramingError } {
+    let lines: Vec<str> = Vec.new<str>()
+    for i: u64 in 0u64..bytes.len {
+        let byte: u8 = bytes[i]
+        if byte == 10u8 && this.cr {
+            this.cr = false
+            continue
+        }
+        this.cr = byte == 13u8
+        if byte == 13u8 || byte == 10u8 {
+            let line_str: str = try {
+                std.bytes.to_str(this.pending)?
+            } catch {
+                std.Malformed { .. } => {
+                    this.pending.clear()
+                    fail FramingError.InvalidUtf8
+                },
+            }
+            this.pending.clear()
+            lines.push(line_str)
+        } else {
+            if this.pending.len() == MAX_COMMAND {
+                fail FramingError.CommandTooLong
+            }
+            this.pending.push(byte)
+        }
+    }
+    lines
+}
+
+priv fn trim_ascii_str(s: str) -> str {
+    let n: u64 = s.len()
+    let start: u64 = 0u64
+    while start < n && is_ascii_ws(s.byte(start)) {
+        start += 1u64
+    }
+    let end: u64 = n
+    while end > start && is_ascii_ws(s.byte(end - 1u64)) {
+        end -= 1u64
+    }
+    s[start..end].clone()
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8
+}
+
+/// Match canonical's separate command-list and argument unescaping passes.
+pub fn parse(line: str) -> Vec<Vec<str>> {
+    let commands: Vec<str> = Vec.new<str>()
+    let word: str = ""
+    let quote: u8 = 0u8
+    let escaped: bool = false
+    let separated: bool = false
+
+    let i: u64 = 0u64
+    let n: u64 = line.len()
+    while i < n {
+        let dec: std.text.Decoded = std.text.decode_char(line, i)
+        let next_i: u64 = i + dec.len
+        let slice: str = line[i..next_i].clone()
+        let is_ascii: bool = dec.len == 1u64
+        let ch: u8 = if is_ascii { line.byte(i) } else { 0u8 }
+
+        if escaped {
+            word.push(slice)
+            escaped = false
+        } else if is_ascii && ch == 92u8 && quote != 39u8 {
+            escaped = true
+        } else if is_ascii && quote != 0u8 && ch == quote {
+            quote = 0u8
+            word.push(slice)
+        } else if quote != 0u8 {
+            word.push(slice)
+        } else if is_ascii && (ch == 39u8 || ch == 34u8) {
+            quote = ch
+            word.push(slice)
+        } else if is_ascii && ch == 59u8 {
+            separated = true
+            let trimmed: str = trim_ascii_str(word)
+            if trimmed.len() > 0u64 {
+                commands.push(trimmed)
+            }
+            word = ""
+        } else {
+            word.push(slice)
+        }
+        i = next_i
+    }
+
+    if !separated {
+        commands = Vec.new<str>()
+        commands.push(line.clone())
+    } else {
+        let trimmed: str = trim_ascii_str(word)
+        if trimmed.len() > 0u64 {
+            commands.push(trimmed)
+        }
+    }
+    if commands.len() == 0u64 {
+        commands.push(line.clone())
+    }
+
+    let out: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(commands.len())
+    for ci: u64 in 0u64..commands.len() {
+        let command: str = commands[ci].clone()
+        let words: Vec<str> = Vec.new<str>()
+        let arg: str = ""
+        let aq: u8 = 0u8
+        let aesc: bool = false
+        let j: u64 = 0u64
+        let cn: u64 = command.len()
+        while j < cn {
+            let dec: std.text.Decoded = std.text.decode_char(command, j)
+            let next_j: u64 = j + dec.len
+            let slice: str = command[j..next_j].clone()
+            let is_ascii: bool = dec.len == 1u64
+            let ch: u8 = if is_ascii { command.byte(j) } else { 0u8 }
+
+            if aesc {
+                arg.push(slice)
+                aesc = false
+            } else if is_ascii && ch == 92u8 && aq != 39u8 {
+                aesc = true
+            } else if is_ascii && aq != 0u8 && ch == aq {
+                aq = 0u8
+            } else if aq != 0u8 {
+                arg.push(slice)
+            } else if is_ascii && (ch == 39u8 || ch == 34u8) {
+                aq = ch
+            } else if is_ascii && is_ascii_ws(ch) {
+                if arg.len() > 0u64 {
+                    words.push(arg)
+                    arg = ""
+                }
+            } else {
+                arg.push(slice)
+            }
+            j = next_j
+        }
+        if arg.len() > 0u64 {
+            words.push(arg)
+        }
+        out.push(move words)
+    }
+    out
+}
+
+/// Escape bytes `< 32` and `\\` using tmux control-mode octal `\\NNN` escapes.
+pub fn escape(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(bytes.len)
+    for i: u64 in 0u64..bytes.len {
+        let byte: u8 = bytes[i]
+        if byte < 32u8 || byte == 92u8 {
+            out.push(92u8)
+            out.push(48u8 + (byte >> 6u8))
+            out.push(48u8 + ((byte >> 3u8) & 7u8))
+            out.push(48u8 + (byte & 7u8))
+        } else {
+            out.push(byte)
+        }
+    }
+    out
+}
+
+/// Build a tmux `%begin ... / %end ...` (or `%error ...`) response block.
+pub fn reply_at(
+    unix_secs: i64,
+    sequence: u64,
+    flags: u8,
+    body_ok: Option<Vec<u8>>,
+    error_msg: Option<str>,
+) -> Vec<u8> {
+    let ts: u64 = if unix_secs >= 0i64 { unix_secs.to_u64() } else { 0u64 }
+    let header: str = "%begin $ts $sequence $flags\n"
+    let out: Vec<u8> = std.bytes.of_str(header)
+    let end_tag: str = "end"
+    let body: Vec<u8> = match body_ok {
+        .Some(b) => b.clone(),
+        .None => {
+            end_tag = "error"
+            let msg: str = match error_msg {
+                .Some(m) => m.clone(),
+                .None => "error",
+            }
+            escape(std.bytes.of_str(msg))
+        },
+    }
+    out.push_bytes(body)
+    let bn: u64 = body.len()
+    if bn > 0u64 && body[bn - 1u64] != 10u8 {
+        out.push(10u8)
+    }
+    let footer: str = "%$end_tag $ts $sequence $flags\n"
+    out.push_bytes(std.bytes.of_str(footer))
+    out
+}
+
+pub fn reply_ok(sequence: u64, flags: u8, body: Vec<u8>) -> Vec<u8> needs { et_htm.sys.HtmSys } {
+    let now: i64 = et_htm.sys.unix_secs()
+    reply_at(now, sequence, flags, .Some(body.clone()), .None)
+}
+
+pub fn reply_err(sequence: u64, flags: u8, error_msg: str) -> Vec<u8> needs { et_htm.sys.HtmSys } {
+    let now: i64 = et_htm.sys.unix_secs()
+    reply_at(now, sequence, flags, .None, .Some(error_msg.clone()))
+}

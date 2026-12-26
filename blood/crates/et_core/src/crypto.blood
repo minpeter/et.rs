@@ -1,0 +1,415 @@
+/// XSalsa20-Poly1305 (`crypto_secretbox`) and keyed BLAKE2b-256 proofs matching
+/// upstream EternalTerminal `CryptoHandler.cpp` and `et.rs`.
+namespace et_core.crypto
+
+pub const KEY_LEN: u64 = 32u64
+pub const NONCE_LEN: u64 = 24u64
+pub const MAC_LEN: u64 = 16u64
+pub const AUTH_CHALLENGE_BYTES: u64 = 32u64
+pub const EPOCH_SALT_BYTES: u64 = 32u64
+pub const PROOF_BYTES: u64 = 32u64
+
+pub const DIR_CLIENT_TO_SERVER: u8 = 0u8
+pub const DIR_SERVER_TO_CLIENT: u8 = 1u8
+
+@derive(std.Eq, std.Show, Copy)
+pub enum DecryptError {
+    Short,
+    BadMac,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct EncryptError {}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct ProofError {}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct NonceAndKey {
+    pub nonce: [u8; 24],
+    pub key: [u8; 32],
+}
+
+/// Initialize the underlying libsodium runtime (idempotent).
+pub fn init() needs { et_sys.sodium.Sodium } fails { ProofError } {
+    try {
+        et_sys.sodium.init()?
+    } catch {
+        _ => fail ProofError {}
+    }
+}
+
+/// Keyed BLAKE2b-256 (`crypto_generichash`), returning 32 digest bytes.
+pub fn generichash(
+    key: [u8],
+    message: [u8],
+) -> [u8; 32] needs { et_sys.sodium.Sodium } fails { ProofError } {
+    let digest: Vec<u8> = try {
+        et_sys.sodium.generichash(key, message)?
+    } catch {
+        _ => fail ProofError {}
+    }
+    if digest.len() != PROOF_BYTES {
+        fail ProofError {}
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < PROOF_BYTES {
+        out[i] = digest[i]
+        i += 1u64
+    }
+    out
+}
+
+pub fn random_bytes(len: u64) -> Vec<u8> needs { std.sys.Random } fails { std.os.Errno } {
+    std.sys.Random.bytes(len)?
+}
+
+pub fn random_bytes_32() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno } {
+    let raw: Vec<u8> = std.sys.Random.bytes(32u64)?
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out[i] = raw[i]
+        i += 1u64
+    }
+    out
+}
+
+/// Constant-time equality over byte slices.
+pub fn constant_time_eq(left: [u8], right: [u8]) -> bool {
+    if left.len != right.len {
+        return false
+    }
+    let diff: u8 = 0u8
+    let i: u64 = 0u64
+    while i < left.len {
+        diff = diff | (left[i] ^ right[i])
+        i += 1u64
+    }
+    diff == 0u8
+}
+
+priv fn push_i32_ascii(mut out: Vec<u8>, v: i32) {
+    let s: str = ""
+    s.push_i64(v.to_i64())
+    let raw: [u8] = s
+    out.push_bytes(raw)
+}
+
+priv fn push_u64_ascii(mut out: Vec<u8>, v: u64) {
+    let s: str = ""
+    s.push_u64(v)
+    let raw: [u8] = s
+    out.push_bytes(raw)
+}
+
+priv fn connection_proof_message(
+    client_id: str,
+    protocol_version: i32,
+    challenge: [u8],
+    reset_intent: bool,
+) -> Vec<u8> {
+    let msg: Vec<u8> = std.bytes.of_str("EternalTerminal connect auth v2")
+    msg.push(0u8)
+    push_i32_ascii(mut msg, protocol_version)
+    msg.push(0u8)
+    let id_raw: [u8] = client_id
+    push_u64_ascii(mut msg, id_raw.len)
+    msg.push(0u8)
+    msg.push_bytes(id_raw)
+    msg.push(0u8)
+    push_u64_ascii(mut msg, challenge.len)
+    msg.push(0u8)
+    msg.push_bytes(challenge)
+    msg.push(0u8)
+    msg.push(if reset_intent { 49u8 } else { 48u8 })
+    msg
+}
+
+priv fn reset_decision_message(
+    client_id: str,
+    protocol_version: i32,
+    challenge: [u8],
+    status: i32,
+    reset_required: bool,
+    reset_salt: [u8],
+) -> Vec<u8> {
+    let msg: Vec<u8> = std.bytes.of_str("EternalTerminal reset decision v3")
+    msg.push(0u8)
+    push_i32_ascii(mut msg, protocol_version)
+    msg.push(0u8)
+    let id_raw: [u8] = client_id
+    msg.push_bytes(id_raw)
+    msg.push(0u8)
+    push_u64_ascii(mut msg, challenge.len)
+    msg.push(0u8)
+    msg.push_bytes(challenge)
+    msg.push(0u8)
+    push_i32_ascii(mut msg, status)
+    msg.push(0u8)
+    msg.push(if reset_required { 49u8 } else { 48u8 })
+    msg.push(0u8)
+    push_u64_ascii(mut msg, reset_salt.len)
+    msg.push(0u8)
+    msg.push_bytes(reset_salt)
+    msg
+}
+
+pub fn connection_proof(
+    key: [u8; 32],
+    client_id: str,
+    protocol_version: i32,
+    challenge: [u8],
+    reset_intent: bool,
+) -> [u8; 32] needs { et_sys.sodium.Sodium } fails { ProofError } {
+    if challenge.len != AUTH_CHALLENGE_BYTES {
+        fail ProofError {}
+    }
+    let msg: Vec<u8> = connection_proof_message(client_id, protocol_version, challenge, reset_intent)
+    generichash(key, msg)?
+}
+
+pub fn verify_connection_proof(
+    proof: [u8],
+    key: [u8; 32],
+    client_id: str,
+    protocol_version: i32,
+    challenge: [u8],
+    reset_intent: bool,
+) -> bool needs { et_sys.sodium.Sodium } {
+    if proof.len != PROOF_BYTES || challenge.len != AUTH_CHALLENGE_BYTES {
+        return false
+    }
+    let expected: Result<[u8; 32], ProofError> =
+        try connection_proof(key, client_id, protocol_version, challenge, reset_intent)
+    match expected {
+        .Ok(digest) => constant_time_eq(proof, digest),
+        .Err(_) => false,
+    }
+}
+
+pub fn reset_decision_proof(
+    key: [u8; 32],
+    client_id: str,
+    protocol_version: i32,
+    challenge: [u8],
+    status: i32,
+    reset_required: bool,
+    reset_salt: [u8],
+) -> [u8; 32] needs { et_sys.sodium.Sodium } fails { ProofError } {
+    if challenge.len != AUTH_CHALLENGE_BYTES {
+        fail ProofError {}
+    }
+    if reset_required && reset_salt.len != EPOCH_SALT_BYTES {
+        fail ProofError {}
+    }
+    if !reset_required && reset_salt.len != 0u64 {
+        fail ProofError {}
+    }
+    let msg: Vec<u8> = reset_decision_message(
+        client_id,
+        protocol_version,
+        challenge,
+        status,
+        reset_required,
+        reset_salt,
+    )
+    generichash(key, msg)?
+}
+
+pub fn verify_reset_decision_proof(
+    proof: [u8],
+    key: [u8; 32],
+    client_id: str,
+    protocol_version: i32,
+    challenge: [u8],
+    status: i32,
+    reset_required: bool,
+    reset_salt: [u8],
+) -> bool needs { et_sys.sodium.Sodium } {
+    if proof.len != PROOF_BYTES || challenge.len != AUTH_CHALLENGE_BYTES {
+        return false
+    }
+    let expected: Result<[u8; 32], ProofError> = try reset_decision_proof(
+        key,
+        client_id,
+        protocol_version,
+        challenge,
+        status,
+        reset_required,
+        reset_salt,
+    )
+    match expected {
+        .Ok(digest) => constant_time_eq(proof, digest),
+        .Err(_) => false,
+    }
+}
+
+pub struct CryptoHandler {
+    priv original_key: [u8; 32],
+    priv base_key: [u8; 32],
+    priv nonce: [u8; 24],
+    priv direction: u8,
+}
+
+pub fn CryptoHandler.new(key: [u8; 32], direction: u8) -> CryptoHandler {
+    let nonce: [u8; 24] = [0u8; 24]
+    nonce[23] = direction
+    CryptoHandler {
+        original_key: key,
+        base_key: key,
+        nonce,
+        direction,
+    }
+}
+
+@overflow(wrap)
+priv fn CryptoHandler.bump(mut h: CryptoHandler) {
+    let i: u64 = 0u64
+    while i < NONCE_LEN {
+        let next: u8 = h.nonce[i] + 1u8
+        h.nonce[i] = next
+        if next != 0u8 {
+            return
+        }
+        i += 1u64
+    }
+}
+
+/// Derive a new epoch key from `original_key` (never the previous epoch) and reset the nonce.
+pub fn CryptoHandler.rekey(
+    mut h: CryptoHandler,
+    salt: [u8],
+) needs { et_sys.sodium.Sodium } fails { ProofError } {
+    if salt.len != EPOCH_SALT_BYTES {
+        fail ProofError {}
+    }
+    let derived: [u8; 32] = generichash(h.original_key, salt)?
+    h.base_key = derived
+    h.nonce = [0u8; 24]
+    h.nonce[23] = h.direction
+}
+
+pub fn CryptoHandler.encrypt_into(
+    mut h: CryptoHandler,
+    mut out: [u8],
+    plaintext: [u8],
+) -> u64 needs { et_sys.sodium.Sodium } fails { EncryptError } {
+    if out.len < plaintext.len + MAC_LEN {
+        fail EncryptError {}
+    }
+    h.bump()
+    try {
+        et_sys.sodium.secretbox_into(mut out, plaintext, h.nonce, h.base_key)?
+    } catch {
+        _ => fail EncryptError {}
+    }
+}
+
+pub fn CryptoHandler.decrypt_into(
+    mut h: CryptoHandler,
+    mut out: [u8],
+    ciphertext: [u8],
+) -> Option<u64> needs { et_sys.sodium.Sodium } {
+    if ciphertext.len < MAC_LEN || out.len < ciphertext.len - MAC_LEN {
+        return .None
+    }
+    let saved: [u8; 24] = h.nonce
+    h.bump()
+    let res: Result<u64, et_sys.sodium.SodiumError> =
+        try et_sys.sodium.secretbox_open_into(mut out, ciphertext, h.nonce, h.base_key)
+    match res {
+        .Ok(len) => .Some(len),
+        .Err(_) => {
+            h.nonce = saved
+            .None
+        }
+    }
+}
+
+pub fn CryptoHandler.decrypt_in_place(
+    mut h: CryptoHandler,
+    mut buffer: [u8],
+) -> Option<u64> needs { et_sys.sodium.Sodium } {
+    if buffer.len < MAC_LEN {
+        return .None
+    }
+    let saved: [u8; 24] = h.nonce
+    h.bump()
+    let res: Result<u64, et_sys.sodium.SodiumError> =
+        try et_sys.sodium.secretbox_open_in_place(mut buffer, h.nonce, h.base_key)
+    match res {
+        .Ok(len) => .Some(len),
+        .Err(_) => {
+            h.nonce = saved
+            .None
+        }
+    }
+}
+
+pub fn CryptoHandler.next_nonce_and_key(mut h: CryptoHandler) -> NonceAndKey {
+    h.bump()
+    NonceAndKey {
+        nonce: h.nonce,
+        key: h.base_key,
+    }
+}
+
+pub fn CryptoHandler.encrypt_detached(
+    prefix: [u8],
+    plaintext: [u8],
+    nonce: [u8; 24],
+    key: [u8; 32],
+) -> Vec<u8> needs { et_sys.sodium.Sodium } fails { EncryptError } {
+    try {
+        et_sys.sodium.secretbox_with_prefix(prefix, plaintext, nonce, key)?
+    } catch {
+        _ => fail EncryptError {}
+    }
+}
+
+pub fn CryptoHandler.encrypt_with_prefix(
+    mut h: CryptoHandler,
+    prefix: [u8],
+    plaintext: [u8],
+) -> Vec<u8> needs { et_sys.sodium.Sodium } fails { EncryptError } {
+    h.bump()
+    try {
+        et_sys.sodium.secretbox_with_prefix(prefix, plaintext, h.nonce, h.base_key)?
+    } catch {
+        _ => fail EncryptError {}
+    }
+}
+
+pub fn CryptoHandler.encrypt(
+    mut h: CryptoHandler,
+    plaintext: [u8],
+) -> Vec<u8> needs { et_sys.sodium.Sodium } fails { EncryptError } {
+    h.bump()
+    try {
+        et_sys.sodium.secretbox_easy(plaintext, h.nonce, h.base_key)?
+    } catch {
+        _ => fail EncryptError {}
+    }
+}
+
+pub fn CryptoHandler.decrypt(
+    mut h: CryptoHandler,
+    ciphertext: [u8],
+) -> Vec<u8> needs { et_sys.sodium.Sodium } fails { DecryptError } {
+    if ciphertext.len < MAC_LEN {
+        fail DecryptError.Short
+    }
+    let saved: [u8; 24] = h.nonce
+    h.bump()
+    let res: Result<Vec<u8>, et_sys.sodium.SodiumError> =
+        try et_sys.sodium.secretbox_open_easy(ciphertext, h.nonce, h.base_key)
+    match move res {
+        .Ok(pt) => move pt,
+        .Err(_) => {
+            h.nonce = saved
+            fail DecryptError.BadMac
+        }
+    }
+}

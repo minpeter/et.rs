@@ -1,0 +1,581 @@
+/// Temporary Unix SSH agent proxy that records the `session-bind@openssh.com`
+/// request sent by bootstrap `ssh` (`#881` / `#879`).
+///
+/// Runs inside Blood structured concurrency (`scope { let t = fork { ... }; ... }`):
+/// 1. `Recorder.open(upstream_path)` binds a private `0700` dir + `0600` Unix socket
+///    and creates a wakeable stop pipe.
+/// 2. `fork { serve_recorder(worker_state) }` relays framed SSH agent requests to
+///    `upstream_path` (or answers `SSH_AGENT_FAILURE` when `upstream_path` is empty
+///    or unreachable) and saves the last non-forwarded `session-bind@openssh.com`
+///    in forwarded form (`is_forwarding = 1`).
+/// 3. `recorder.request_stop()` wakes the poll loop, the caller joins the worker task,
+///    and `recorder.finish()` returns the recorded bind and removes the socket & dir.
+namespace et_net.ssh_agent_recorder
+
+priv const RECORDER_POLL_MS_NS: u64 = 100_000_000u64
+priv const UPSTREAM_IO_TIMEOUT_NS: u64 = 5_000_000_000u64
+priv const STOP_TOKEN: u64 = 1u64
+priv const LISTEN_TOKEN: u64 = 2u64
+priv const FIRST_CLIENT_TOKEN: u64 = 10u64
+
+@derive(std.Show)
+pub struct RecorderError {
+    pub message: str,
+}
+
+priv fn random_hex8() -> str needs { std.sys.Random } fails { RecorderError } {
+    let bytes: Vec<u8> = match try std.sys.Random.bytes(8u64) {
+        .Ok(v) => move v,
+        .Err(_) => fail RecorderError { message: "failed to read random bytes" },
+    }
+    let hex: str = "0123456789abcdef"
+    let out: Vec<u8> = Vec.with_capacity<u8>(16u64)
+    for i: u64 in 0u64..8u64 {
+        let b: u8 = bytes[i]
+        out.push(hex.byte((b >> 4u8).to_u64()))
+        out.push(hex.byte((b & 0x0fu8).to_u64()))
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn make_private_dir() -> str needs {
+    std.sys.Env,
+    std.sys.Random,
+    et_sys.posix.EtSys,
+} fails { RecorderError } {
+    let name: str = "etb-${random_hex8()?}"
+    let base: str = match std.sys.Env.var("TMPDIR") {
+        .Some(v) => if v.is_empty() { "/tmp" } else { v },
+        .None => "/tmp",
+    }
+    let dir: str = "$base/$name"
+    let sock_len: u64 = dir.len() + 11u64
+    let limit: u64 = if std.os.target() is .Linux { 108u64 } else { 104u64 }
+    if sock_len >= limit {
+        dir = "/tmp/$name"
+    }
+    if (try et_sys.posix.mkdir_mode(dir, 0o700u32)).is_err() {
+        fail RecorderError { message: "failed to create private agent recorder directory" }
+    }
+    dir
+}
+
+priv fn pop_agent_frame(mut buf: Vec<u8>) -> Result<Option<Vec<u8>>, ()> {
+    if buf.len() < 4u64 {
+        return .Ok(.None)
+    }
+    let v: [u8] = buf.view_of()
+    let length: u32 = (v[0u64].to_u32() << 24u32)
+        | (v[1u64].to_u32() << 16u32)
+        | (v[2u64].to_u32() << 8u32)
+        | v[3u64].to_u32()
+    if length == 0u32 || length > et_net.ssh_agent_session_bind.SSH_AGENT_MAX_MESSAGE_LENGTH {
+        return .Err(())
+    }
+    let total: u64 = 4u64 + length.to_u64()
+    if buf.len() < total {
+        return .Ok(.None)
+    }
+    let body: Vec<u8> = Vec.with_capacity<u8>(length.to_u64())
+    body.push_bytes(v[4u64..total])
+    let rest: Vec<u8> = Vec.with_capacity<u8>(buf.len() - total)
+    rest.push_bytes(v[total..buf.len()])
+    buf = move rest
+    .Ok(.Some(move body))
+}
+
+priv fn frame_body(body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(4u64 + body.len)
+    let n: u32 = body.len.to_u32()
+    out.push(((n >> 24u32) & 0xffu32).to_u8())
+    out.push(((n >> 16u32) & 0xffu32).to_u8())
+    out.push(((n >> 8u32) & 0xffu32).to_u8())
+    out.push((n & 0xffu32).to_u8())
+    out.push_bytes(body)
+    out
+}
+
+priv fn send_all_cancellable(
+    fd: i32,
+    bytes: [u8],
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> bool needs { std.os.Libc } {
+    let off: u64 = 0u64
+    let dl: u64 = et_net.deadline_after(std.perf.now_ns(), UPSTREAM_IO_TIMEOUT_NS)
+    while off < bytes.len {
+        let stopped: bool = std.sync.Shared.with(stop, { a => a.load(std.sync.Ordering.Acquire) })
+        if stopped || std.perf.now_ns() >= dl {
+            return false
+        }
+        match try et_net.send_raw(fd, bytes[off..bytes.len]) {
+            .Ok(0u64) => return false,
+            .Ok(n) => off += n,
+            .Err(err) => {
+                if et_net.errno_is_interrupted(err) {
+                    continue
+                }
+                if et_net.errno_is_wouldblock(err) {
+                    let _w: Result<et_net.PollWaitResult, std.os.Errno> = try et_net.poll_fd_until(
+                        fd,
+                        std.os.POLLOUT,
+                        et_net.deadline_after(std.perf.now_ns(), 50_000_000u64),
+                    )
+                    continue
+                }
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn recv_exact_cancellable(
+    fd: i32,
+    want: u64,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> Option<Vec<u8>> needs { std.os.Libc } {
+    let out: Vec<u8> = Vec.with_capacity<u8>(want)
+    let scratch: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    let dl: u64 = et_net.deadline_after(std.perf.now_ns(), UPSTREAM_IO_TIMEOUT_NS)
+    while out.len() < want {
+        let stopped: bool = std.sync.Shared.with(stop, { a => a.load(std.sync.Ordering.Acquire) })
+        if stopped || std.perf.now_ns() >= dl {
+            return .None
+        }
+        let rem: u64 = want - out.len()
+        let take: u64 = std.num.min<u64>(rem, 4096u64)
+        let sv: [u8] = scratch.view_of_mut()
+        match try et_net.recv_raw(fd, mut sv[0u64..take]) {
+            .Ok(0u64) => return .None,
+            .Ok(n) => {
+                let rv: [u8] = scratch.view_of()
+                out.push_bytes(rv[0u64..n])
+            }
+            .Err(err) => {
+                if et_net.errno_is_interrupted(err) {
+                    continue
+                }
+                if et_net.errno_is_wouldblock(err) {
+                    let _r: Result<et_net.PollWaitResult, std.os.Errno> = try et_net.poll_fd_until(
+                        fd,
+                        std.os.POLLIN,
+                        et_net.deadline_after(std.perf.now_ns(), 50_000_000u64),
+                    )
+                    continue
+                }
+                return .None
+            }
+        }
+    }
+    .Some(move out)
+}
+
+priv fn connect_upstream(upstream_path: str) -> i32 needs { std.os.Libc } {
+    if upstream_path.is_empty() {
+        return -1i32
+    }
+    match try std.os.unix_connect_nonblocking(upstream_path) {
+        .Ok(fd) => std.os.into_raw(move fd),
+        .Err(_) => -1i32,
+    }
+}
+
+priv struct RecorderClient {
+    pub fd: i32,
+    pub upstream_fd: i32,
+    pub token: u64,
+    pub buf: Vec<u8>,
+}
+
+priv fn relay_one_request(
+    mut client: RecorderClient,
+    request: [u8],
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> Option<Vec<u8>> needs { std.os.Libc } {
+    if client.upstream_fd < 0i32 {
+        return .Some([et_net.ssh_agent_session_bind.SSH_AGENT_FAILURE])
+    }
+    let framed: Vec<u8> = frame_body(request)
+    if !send_all_cancellable(client.upstream_fd, framed, stop) {
+        return .None
+    }
+    let .Some(hdr) = recv_exact_cancellable(client.upstream_fd, 4u64, stop) else {
+        return .None
+    }
+    let hv: [u8] = hdr.view_of()
+    let rlen: u32 = (hv[0u64].to_u32() << 24u32)
+        | (hv[1u64].to_u32() << 16u32)
+        | (hv[2u64].to_u32() << 8u32)
+        | hv[3u64].to_u32()
+    if rlen == 0u32 || rlen > et_net.ssh_agent_session_bind.SSH_AGENT_MAX_MESSAGE_LENGTH {
+        return .None
+    }
+    recv_exact_cancellable(client.upstream_fd, rlen.to_u64(), stop)
+}
+
+/// Shareable worker payload passed into `fork { serve_worker(move worker) }`.
+pub struct RecorderWorker {
+    priv listen_fd: i32,
+    priv stop_r: i32,
+    priv upstream_path: str,
+    priv stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    priv last: std.sync.Shared<std.sync.Mutex<Option<Vec<u8>>>>,
+}
+
+/// Control handle kept on the calling thread to inspect socket path, stop the worker,
+/// collect the recorded forwarded session-bind, and unlink the temporary directory.
+pub struct RecorderHandle {
+    pub socket_path: str,
+    priv directory: str,
+    priv stop_w: i32,
+    priv stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    priv last: std.sync.Shared<std.sync.Mutex<Option<Vec<u8>>>>,
+}
+
+/// Open a private `0700` directory + `0600` agent recorder Unix socket and return
+/// `(RecorderHandle, RecorderWorker)` ready for structured `scope { fork { ... } }`.
+pub fn open(
+    upstream_path: str,
+) -> (RecorderHandle, RecorderWorker) needs {
+    std.sys.Env,
+    std.sys.Random,
+    std.sys.Unix,
+    std.sys.Net,
+    std.os.Libc,
+    et_sys.posix.EtSys,
+} fails { RecorderError } {
+    let dir: str = make_private_dir()?
+    let sock_path: str = "$dir/agent.sock"
+    let listener: std.os.Fd = match try std.sys.Unix.listen_with_mode(sock_path, 16i32, 0o600u32) {
+        .Ok(fd) => move fd,
+        .Err(_) => {
+            et_sys.posix.rmdir_quiet(dir)
+            fail RecorderError { message: "failed to bind agent recorder socket" }
+        }
+    }
+    if (try std.sys.Net.set_nonblocking(listener, true)).is_err() {
+        std.sys.Net.close_quiet(move listener)
+        std.os.unlink_quiet(sock_path)
+        et_sys.posix.rmdir_quiet(dir)
+        fail RecorderError { message: "failed to configure agent recorder socket" }
+    }
+    let listen_fd: i32 = std.os.into_raw(move listener)
+    let (stop_r, stop_w): (i32, i32) = match try std.sys.Unix.pair() {
+        .Ok((a, b)) => {
+            let _nb1: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(a, true)
+            let _nb2: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(b, true)
+            (std.os.into_raw(move a), std.os.into_raw(move b))
+        }
+        .Err(_) => {
+            et_sys.posix.close_quiet(listen_fd)
+            std.os.unlink_quiet(sock_path)
+            et_sys.posix.rmdir_quiet(dir)
+            fail RecorderError { message: "failed to allocate recorder stop pipe" }
+        }
+    }
+
+    let stop: std.sync.Shared<std.sync.Atomic<bool>> =
+        std.sync.Shared.new(std.sync.Atomic.new<bool>(false))
+    let last: std.sync.Shared<std.sync.Mutex<Option<Vec<u8>>>> =
+        std.sync.Shared.new(std.sync.Mutex.new<Option<Vec<u8>>>(.None))
+
+    let worker: RecorderWorker = RecorderWorker {
+        listen_fd,
+        stop_r,
+        upstream_path: upstream_path.clone(),
+        stop: std.sync.Shared.share(stop),
+        last: std.sync.Shared.share(last),
+    }
+    let handle: RecorderHandle = RecorderHandle {
+        socket_path: sock_path,
+        directory: dir,
+        stop_w,
+        stop: move stop,
+        last: move last,
+    }
+    (move handle, move worker)
+}
+
+/// Run the agent recorder event loop until `RecorderHandle.request_stop` is called.
+pub fn serve_worker(
+    move worker: RecorderWorker,
+) needs { std.sys.Net, std.sys.Poll, std.os.Libc, et_sys.posix.EtSys } {
+    let RecorderWorker { listen_fd, stop_r, upstream_path, stop, last } = move worker
+    let poller: std.sys.Poller = match try std.sys.Poll.open() {
+        .Ok(p) => move p,
+        .Err(_) => {
+            et_sys.posix.close_quiet(listen_fd)
+            et_sys.posix.close_quiet(stop_r)
+            std.sync.Shared.release(move stop)
+            std.sync.Shared.release_mutex(move last)
+            return
+        }
+    }
+    let _rs: Result<(), std.sys.IoError> = try std.sys.Poll.register(
+        mut poller,
+        stop_r,
+        std.sys.Token { raw: STOP_TOKEN },
+        std.sys.Interest.of(.Readable),
+    )
+    let _rl: Result<(), std.sys.IoError> = try std.sys.Poll.register(
+        mut poller,
+        listen_fd,
+        std.sys.Token { raw: LISTEN_TOKEN },
+        std.sys.Interest.of(.Readable),
+    )
+
+    let clients: Map<u64, RecorderClient> = Map.new<u64, RecorderClient>()
+    let next_tok: u64 = FIRST_CLIENT_TOKEN
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(16u64)
+    let scratch: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+
+    while true {
+        let stopped: bool = std.sync.Shared.with(stop, { a => a.load(std.sync.Ordering.Acquire) })
+        if stopped {
+            break
+        }
+        let n_ev: u64 = match try std.sys.Poll.wait(mut poller, mut events, .Some(RECORDER_POLL_MS_NS)) {
+            .Ok(n) => n,
+            .Err(err) => {
+                if err.is_interrupted() {
+                    continue
+                }
+                break
+            }
+        }
+        let stop_hit: bool = false
+        for ei: u64 in 0u64..n_ev {
+            let tok: u64 = events[ei].token.raw
+            if tok == STOP_TOKEN {
+                stop_hit = true
+            } else if tok == LISTEN_TOKEN {
+                while true {
+                    let tmp_l: std.os.Fd = std.os.from_raw(listen_fd)
+                    let acc: Result<std.os.Fd, std.sys.IoError> =
+                        try std.sys.Net.accept_nonblocking(tmp_l)
+                    let _back: i32 = std.os.into_raw(move tmp_l)
+                    match move acc {
+                        .Ok(cfd) => {
+                            let _nb: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(cfd, true)
+                            let raw_c: i32 = std.os.into_raw(move cfd)
+                            let ctok: u64 = next_tok
+                            next_tok += 1u64
+                            if (try std.sys.Poll.register(
+                                mut poller,
+                                raw_c,
+                                std.sys.Token { raw: ctok },
+                                std.sys.Interest.of(.Readable),
+                            )).is_ok() {
+                                let up_fd: i32 = connect_upstream(upstream_path)
+                                clients.insert(ctok, RecorderClient {
+                                    fd: raw_c,
+                                    upstream_fd: up_fd,
+                                    token: ctok,
+                                    buf: Vec.new<u8>(),
+                                })
+                            } else {
+                                et_sys.posix.close_quiet(raw_c)
+                            }
+                        }
+                        .Err(_) => break,
+                    }
+                }
+            } else if clients.remove(tok) is .Some(client) {
+                let keep: bool = true
+                let sv: [u8] = scratch.view_of_mut()
+                match try et_net.recv_raw(client.fd, mut sv[0u64..4096u64]) {
+                    .Ok(0u64) => keep = false,
+                    .Ok(n) => {
+                        let rv: [u8] = scratch.view_of()
+                        client.buf.push_bytes(rv[0u64..n])
+                        while true {
+                            match pop_agent_frame(mut client.buf) {
+                                .Ok(.Some(req)) => {
+                                    if et_net.ssh_agent_session_bind.forwarded_session_bind(req) is .Some(fwd_bind) {
+                                        std.sync.Shared.with_mutex(last, { mut guard =>
+                                            guard = .Some(move fwd_bind)
+                                        })
+                                    }
+                                    match relay_one_request(mut client, req, stop) {
+                                        .Some(reply) => {
+                                            if !send_all_cancellable(client.fd, frame_body(reply), stop) {
+                                                keep = false
+                                                break
+                                            }
+                                        }
+                                        .None => {
+                                            keep = false
+                                            break
+                                        }
+                                    }
+                                }
+                                .Ok(.None) => break,
+                                .Err(_) => {
+                                    keep = false
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    .Err(err) => {
+                        if !et_net.errno_is_wouldblock(err) && !et_net.errno_is_interrupted(err) {
+                            keep = false
+                        }
+                    }
+                }
+                if keep {
+                    clients.insert(tok, move client)
+                } else {
+                    let _dc: Result<(), std.sys.IoError> = try std.sys.Poll.deregister(mut poller, client.fd)
+                    et_sys.posix.close_quiet(client.fd)
+                    if client.upstream_fd >= 0i32 {
+                        et_sys.posix.close_quiet(client.upstream_fd)
+                    }
+                }
+            }
+        }
+        if stop_hit {
+            break
+        }
+    }
+
+    let ckeys: Vec<u64> = clients.keys()
+    for ci: u64 in 0u64..ckeys.len() {
+        if clients.remove(ckeys[ci]) is .Some(c) {
+            let _dc: Result<(), std.sys.IoError> = try std.sys.Poll.deregister(mut poller, c.fd)
+            et_sys.posix.close_quiet(c.fd)
+            if c.upstream_fd >= 0i32 {
+                et_sys.posix.close_quiet(c.upstream_fd)
+            }
+        }
+    }
+    let _dl: Result<(), std.sys.IoError> = try std.sys.Poll.deregister(mut poller, listen_fd)
+    let _ds: Result<(), std.sys.IoError> = try std.sys.Poll.deregister(mut poller, stop_r)
+    let _pc: Result<(), std.sys.IoError> = try std.sys.Poll.close(mut poller)
+    et_sys.posix.close_quiet(listen_fd)
+    et_sys.posix.close_quiet(stop_r)
+    std.sync.Shared.release(move stop)
+    std.sync.Shared.release_mutex(move last)
+}
+
+/// Release an unstarted `RecorderWorker` cleanly (used when draining transfer channels).
+pub fn drop_worker(
+    move worker: RecorderWorker,
+) needs { std.os.Libc, et_sys.posix.EtSys } {
+    let RecorderWorker { listen_fd, stop_r, upstream_path: _, stop, last } = move worker
+    et_sys.posix.close_quiet(listen_fd)
+    et_sys.posix.close_quiet(stop_r)
+    std.sync.Shared.release(move stop)
+    std.sync.Shared.release_mutex(move last)
+}
+
+/// Signal the worker task to exit its poll loop immediately.
+pub fn RecorderHandle.request_stop(h: RecorderHandle) needs { std.os.Libc } {
+    std.sync.Shared.with(h.stop, { a => a.store(true, std.sync.Ordering.Release) })
+    let _w: Result<u64, std.os.Errno> = try et_net.send_raw(h.stop_w, [1u8])
+}
+
+/// Clean up socket/directory/resources AFTER joining the worker task, and return the
+/// last recorded forwarded `session-bind@openssh.com` body (if any).
+pub fn RecorderHandle.finish(
+    move h: RecorderHandle,
+) -> Option<Vec<u8>> needs { std.os.Libc, et_sys.posix.EtSys } {
+    let RecorderHandle { socket_path, directory, stop_w, stop, last } = move h
+    let recorded: Option<Vec<u8>> = std.sync.Shared.with_mutex(last, { mut guard =>
+        std.mem.take<Option<Vec<u8>>>(mut guard)
+    })
+    et_sys.posix.close_quiet(stop_w)
+    std.os.unlink_quiet(socket_path)
+    et_sys.posix.rmdir_quiet(directory)
+    std.sync.Shared.release(move stop)
+    std.sync.Shared.release_mutex(move last)
+    recorded
+}
+
+test "ssh_agent_recorder: records non-forwarded session-bind and returns SSH_AGENT_FAILURE without upstream" {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.tasks.PoolTasks,
+        et_sys.posix.EtSys,
+        et_sys.sodium.Sodium,
+    } {
+        let .Ok((handle, worker)) = try open("") else {
+            assert false
+            return
+        }
+        let sock_path: str = handle.socket_path.clone()
+        let reply_byte: u8 = 0u8
+        let w_ch: std.sync.Channel<RecorderWorker> = std.sync.Channel.new<RecorderWorker>(1u64)
+        match w_ch.try_send(move worker) {
+            .Ok(_) => {}
+            .Err(.Full { item }) => drop_worker(move item),
+            .Err(.Closed { item }) => drop_worker(move item),
+        }
+        scope {
+            let t: std.tasks.Task<(), std.tasks.NoError> = fork {
+                if (try w_ch.recv()) is .Ok(w) {
+                    serve_worker(move w)
+                }
+            }
+            let .Ok(cfd_owned) = try std.os.unix_connect_nonblocking(sock_path) else {
+                handle.request_stop()
+                let _j: () = t.join_ok()
+                let _r: Option<Vec<u8>> = handle.finish()
+                assert false
+                return
+            }
+            let cfd: i32 = std.os.into_raw(move cfd_owned)
+            let .Ok(bind_req) = try et_net.ssh_agent_session_bind.encode_session_bind(
+                std.bytes.of_str("host-key-1"),
+                std.bytes.of_str("sess-id-1"),
+                std.bytes.of_str("sig-1"),
+                false,
+            ) else {
+                et_sys.posix.close_quiet(cfd)
+                handle.request_stop()
+                let _j: () = t.join_ok()
+                let _r: Option<Vec<u8>> = handle.finish()
+                assert false
+                return
+            }
+            let framed: Vec<u8> = frame_body(bind_req)
+            let sent: u64 = 0u64
+            while sent < framed.len() {
+                let fv: [u8] = framed.view_of()
+                match try et_net.send_raw(cfd, fv[sent..framed.len()]) {
+                    .Ok(n) => sent += n,
+                    .Err(_) => break,
+                }
+            }
+            // Read 5-byte SSH_AGENT_FAILURE reply ([0,0,0,1,5]).
+            let rep: Vec<u8> = Vec.new<u8>()
+            let buf: Vec<u8> = Vec.filled<u8>(16u64, 0u8)
+            let dl: u64 = et_net.deadline_after(std.perf.now_ns(), 3_000_000_000u64)
+            while rep.len() < 5u64 && std.perf.now_ns() < dl {
+                let _wr: Result<et_net.PollWaitResult, std.os.Errno> = try et_net.poll_fd_until(
+                    cfd,
+                    std.os.POLLIN,
+                    et_net.deadline_after(std.perf.now_ns(), 50_000_000u64),
+                )
+                let bv: [u8] = buf.view_of_mut()
+                if (try et_net.recv_raw(cfd, mut bv[0u64..16u64])) is .Ok(n) {
+                    if n > 0u64 {
+                        let rv: [u8] = buf.view_of()
+                        rep.push_bytes(rv[0u64..n])
+                    }
+                }
+            }
+            if rep.len() == 5u64 {
+                reply_byte = rep[4u64]
+            }
+            et_sys.posix.close_quiet(cfd)
+            handle.request_stop()
+            let _j: () = t.join_ok()
+        }
+        std.sync.Channel.close_drain<RecorderWorker>(move w_ch, { move w => drop_worker(move w) })
+        let recorded: Option<Vec<u8>> = handle.finish()
+        assert reply_byte == et_net.ssh_agent_session_bind.SSH_AGENT_FAILURE
+        assert recorded is .Some(b) && b[b.len() - 1u64] == 1u8
+    }
+}

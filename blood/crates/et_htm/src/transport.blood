@@ -1,0 +1,76 @@
+/// HTM local IPC boundary (`et-htm/src/transport.rs` parity).
+///
+/// Unix uses an owned, mode-0700 private socket directory, mode-0600 socket,
+/// and kernel peer-credential verification (`SO_PEERCRED` / `getpeereid`) on
+/// both connect and accept (upstream #890 / `f8a3b18`).
+namespace et_htm.transport
+
+pub struct HtmListener {
+    priv fd: i32,
+    priv path: Option<str>,
+}
+
+/// Default per-user private IPC socket path (`$TMPDIR/htm.<uid>/htm.<uid>.ipc`).
+pub fn pipe_name() -> str needs { et_htm.sys.HtmSys } fails { et_htm.sys.SysError } {
+    let uid: u32 = et_htm.sys.geteuid()
+    let tmp: str = match et_htm.sys.getenv("TMPDIR") {
+        .Some(d) => if d.len() > 0u64 { d } else { "/tmp" },
+        .None => "/tmp",
+    }
+    let tlen: u64 = tmp.len()
+    let base: str = if tlen > 1u64 && tmp.byte(tlen - 1u64) == 47u8 {
+        tmp[0u64..tlen - 1u64].clone()
+    } else {
+        tmp
+    }
+    let dir: str = "$base/htm.$uid"
+    et_htm.sys.mkdir_mode(dir, 448u32)? // 0o700
+    "$dir/htm.$uid.ipc"
+}
+
+/// Connect to an owned, private HTM Unix socket and verify peer UID == geteuid().
+pub fn connect(path: str) -> i32 needs { et_htm.sys.HtmSys } fails { et_htm.sys.SysError } {
+    et_htm.sys.unix_connect(path)?
+}
+
+/// Bind an owned, private HTM Unix socket listener (0700 dir, 0600 socket).
+/// Refuses regular files, symlinks, public dirs, or live existing listeners.
+pub fn HtmListener.bind(path: str) -> HtmListener needs { et_htm.sys.HtmSys } fails { et_htm.sys.SysError } {
+    let fd: i32 = et_htm.sys.unix_bind(path)?
+    HtmListener { fd, path: .Some(path.clone()) }
+}
+
+pub fn HtmListener.fd(this: HtmListener) -> i32 {
+    this.fd
+}
+
+/// Nonblocking accept with kernel peer-UID check (`peer_uid == geteuid()`).
+pub fn HtmListener.accept(this: HtmListener) -> Option<i32> needs { et_htm.sys.HtmSys } fails { et_htm.sys.SysError } {
+    et_htm.sys.unix_accept(this.fd)?
+}
+
+/// Unlink the socket path so a replacement daemon can bind before EOF is observed.
+pub fn HtmListener.retire(mut this: HtmListener) needs { et_htm.sys.HtmSys } {
+    if this.path is .Some(p) {
+        et_htm.sys.unlink(p)
+        this.path = .None
+    }
+}
+
+/// Retire and close the listener descriptor.
+pub fn HtmListener.close(mut this: HtmListener) needs { et_htm.sys.HtmSys } {
+    this.retire()
+    if this.fd >= 0i32 {
+        et_htm.sys.close_fd(this.fd)
+        this.fd = -1i32
+    }
+}
+
+/// Wait up to 10ms for daemon input (matching upstream's 10ms cadence).
+pub fn readable(fd: i32) -> bool needs { et_htm.sys.HtmSys } fails { et_htm.sys.SysError } {
+    match et_htm.sys.poll_readable(fd, 10i32)? {
+        .Ready => true,
+        .Timeout => false,
+        .InvalidFd => false,
+    }
+}

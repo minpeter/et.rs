@@ -1,0 +1,192 @@
+/// `htm` and `htmd` role entrypoints wired directly to `et_htm`.
+namespace et_bin.htm
+
+priv const HTMD_START_TIMEOUT_NS: u64 = 5_000_000_000u64
+
+priv fn stop_existing_htmd(path: str) needs { et_htm.sys.HtmSys } {
+    let fd: i32 = match try et_htm.transport.connect(path) {
+        .Ok(f) => f,
+        .Err(_) => return,
+    }
+    let kill_cmd: Vec<u8> = std.bytes.of_str("kill-server\n")
+    let _w: Result<(), et_htm.sys.SysError> = try et_htm.sys.write_all_blocking(fd, kill_cmd)
+    let buf: Vec<u8> = Vec.filled<u8>(256u64, 0u8)
+    let deadline: u64 = et_net.deadline_after(std.perf.now_ns(), 3_000_000_000u64)
+    while std.perf.now_ns() < deadline {
+        match try et_htm.sys.poll_readable(fd, 50i32) {
+            .Ok(.Ready) => {
+                match try et_htm.sys.read_nonblock(fd, mut buf) {
+                    .Ok(.Eof) => break,
+                    .Ok(_) => {}
+                    .Err(_) => break,
+                }
+            }
+            .Ok(.InvalidFd) => break,
+            .Ok(.Timeout) => {}
+            .Err(_) => break,
+        }
+    }
+    et_htm.sys.close_fd(fd)
+}
+
+priv fn spawn_htmd(path: str) needs { et_bin.sys.EtBinSys, et_htm.sys.HtmSys, et_sys.posix.EtSys } fails { et_bin.sys.MsgError } {
+    let exe: str = match try et_bin.sys.self_exe() {
+        .Ok(p) => p,
+        .Err(_) => fail et_bin.sys.msg_err("could not locate et executable for htmd"),
+    }
+    let argv: Vec<str> = [exe, "htmd", "--daemon-child", "--socket", path.clone()]
+    let proc: et_bin.sys.SpawnedProc = match try et_bin.sys.spawn_exec(
+        argv,
+        et_bin.sys.STDIO_NULL,
+        et_bin.sys.STDIO_NULL,
+        et_bin.sys.STDIO_NULL,
+        true,
+    ) {
+        .Ok(p) => p,
+        .Err(e) => fail et_bin.sys.msg_err("could not spawn htmd (errno ${e.errno_code})"),
+    }
+    let _pid: i32 = proc.pid
+    let deadline: u64 = et_net.deadline_after(std.perf.now_ns(), HTMD_START_TIMEOUT_NS)
+    while std.perf.now_ns() < deadline {
+        if (try et_htm.transport.connect(path)) is .Ok(probe_fd) {
+            et_htm.sys.close_fd(probe_fd)
+            return
+        }
+        et_bin.sys.sleep_ms(25u32)
+    }
+    fail et_bin.sys.msg_err("timed out waiting for htmd socket: $path")
+}
+
+pub fn run_daemon(args: [str]) -> i32 needs {
+    et_htm.sys.HtmSys,
+    et_bin.sys.EtBinSys,
+    et_sys.posix.EtSys,
+} {
+    et_bin.sys.ignore_sigpipe()
+    let parsed: et_cli.htm.HtmdArgs = match try et_cli.htm.HtmdArgs.parse_args(args) {
+        .Ok(p) => move p,
+        .Err(e) => {
+            let msg: str = e.message()
+            if e.is_stderr() {
+                et_bin.sys.write_stderr_str("$msg\n")
+            } else {
+                et_bin.sys.write_stdout_str("$msg\n")
+            }
+            return e.exit_code()
+        }
+    }
+
+    if parsed.daemon_child {
+        et_bin.sys.close_inherited_fds(2i32)
+        let _s: Result<(), et_bin.sys.BinSysError> = try et_bin.sys.setsid()
+    }
+
+    let path: str = match parsed.socket {
+        .Some(p) => p.clone(),
+        .None => match try et_htm.transport.pipe_name() {
+            .Ok(p) => p,
+            .Err(e) => {
+                et_bin.sys.write_stderr_str("htmd: selecting HTM endpoint failed (errno ${e.errno_code})\n")
+                return 1i32
+            }
+        },
+    }
+
+    let server: et_htm.server.HtmServer = match try et_htm.server.HtmServer.bind(path) {
+        .Ok(s) => move s,
+        .Err(e) => {
+            et_bin.sys.write_stderr_str("htmd: could not bind IPC socket: ${e.message()}\n")
+            return 1i32
+        }
+    }
+
+    if parsed.ready_stdout {
+        et_bin.sys.write_stdout_str("HTMD_READY\n")
+    }
+    server.run()
+    0i32
+}
+
+pub fn run_client(args: [str]) -> i32 needs {
+    et_htm.sys.HtmSys,
+    et_bin.sys.EtBinSys,
+    et_sys.posix.EtSys,
+} {
+    et_bin.sys.ignore_sigpipe()
+    let parsed: et_cli.htm.HtmArgs = match try et_cli.htm.HtmArgs.parse_args(args) {
+        .Ok(p) => move p,
+        .Err(e) => {
+            let msg: str = e.message()
+            if e.is_stderr() {
+                et_bin.sys.write_stderr_str("$msg\n")
+            } else {
+                et_bin.sys.write_stdout_str("$msg\n")
+            }
+            return e.exit_code()
+        }
+    }
+
+    let path: str = match parsed.socket {
+        .Some(p) => p.clone(),
+        .None => match try et_htm.transport.pipe_name() {
+            .Ok(p) => p,
+            .Err(e) => {
+                et_bin.sys.write_stderr_str("htm: selecting HTM endpoint failed (errno ${e.errno_code})\n")
+                return 1i32
+            }
+        },
+    }
+
+    if parsed.dump_panes {
+        match try et_htm.server.dump_panes(path) {
+            .Ok(dump) => {
+                et_bin.sys.write_stdout_str(dump)
+                return 0i32
+            }
+            .Err(e) => {
+                et_bin.sys.write_stderr_str("htm: reading pane diagnostic failed: ${e.message()}\n")
+                return 1i32
+            }
+        }
+    }
+
+    if parsed.kill_other_sessions {
+        stop_existing_htmd(path)
+    }
+
+    let stream_fd: i32 = match try et_htm.transport.connect(path) {
+        .Ok(fd) => fd,
+        .Err(_) => {
+            if (try spawn_htmd(path)) is .Err(err) {
+                et_bin.sys.write_stderr_str("htm: ${err.message}\n")
+                return 1i32
+            }
+            match try et_htm.transport.connect(path) {
+                .Ok(fd) => fd,
+                .Err(e) => {
+                    et_bin.sys.write_stderr_str("htm: could not connect to htmd (errno ${e.errno_code})\n")
+                    return 1i32
+                }
+            }
+        }
+    }
+
+    let raw: et_bin.sys.RawTermState = if et_htm.sys.isatty(0i32) && et_htm.sys.isatty(1i32) {
+        et_bin.sys.tty_enter_raw(0i32)
+    } else {
+        et_bin.sys.RawTermState { fd: 0i32, active: false, saved: Vec.new<u8>() }
+    }
+
+    let run_res: Result<(), et_htm.client.ClientError> =
+        try et_htm.client.run(stream_fd, 0i32, 1i32)
+    raw.restore()
+    et_htm.sys.close_fd(stream_fd)
+
+    match run_res {
+        .Ok(_) => 0i32,
+        .Err(e) => {
+            et_bin.sys.write_stderr_str("htm: session ended with error: ${e.message()}\n")
+            1i32
+        }
+    }
+}

@@ -1,0 +1,321 @@
+/// EternalTerminal v6 networking, handshake, encrypted transport, local IPC,
+/// SOCKS, X11 forwarding, and port forwarding engine.
+namespace et_net
+
+pub const DEFAULT_LISTEN_BACKLOG: i32 = 128i32
+pub const NS_PER_MS: u64 = 1_000_000u64
+pub const NS_PER_SEC: u64 = 1_000_000_000u64
+
+@derive(std.Eq, std.Show, Copy)
+pub enum PollWaitResult {
+    Ready { revents: i16 },
+    TimedOut,
+}
+
+/// Non-owning send on a raw socket descriptor using `std.os.send` (which retries
+/// `EINTR` and suppresses `SIGPIPE` via `MSG_NOSIGNAL` / `SO_NOSIGPIPE`).
+pub fn send_raw(raw_fd: i32, bytes: [u8]) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    if bytes.len == 0u64 {
+        return 0u64
+    }
+    let tmp: std.os.Fd = std.os.from_raw(raw_fd)
+    let res: Result<u64, std.os.Errno> = try std.os.send(tmp, bytes)
+    let _raw: i32 = std.os.into_raw(move tmp)
+    match res {
+        .Ok(n) => n,
+        .Err(e) => fail e,
+    }
+}
+
+/// Non-owning two-slice scatter-gather send (`sendmsg`/`writev`, `MSG_NOSIGNAL`, `EINTR` retry).
+pub fn send_vectored2_raw(
+    raw_fd: i32,
+    a: [u8],
+    b: [u8],
+) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    if a.len == 0u64 && b.len == 0u64 {
+        return 0u64
+    }
+    let tmp: std.os.Fd = std.os.from_raw(raw_fd)
+    let res: Result<u64, std.os.Errno> = try std.os.send_vectored2(tmp.borrow(), a, b)
+    let _raw: i32 = std.os.into_raw(move tmp)
+    match res {
+        .Ok(n) => n,
+        .Err(e) => fail e,
+    }
+}
+
+/// Non-owning recv on a raw socket descriptor directly into `mut buf` (retries `EINTR`).
+/// Returns `0` on clean EOF.
+pub fn recv_raw(raw_fd: i32, mut buf: [u8]) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    if buf.len == 0u64 {
+        return 0u64
+    }
+    let tmp: std.os.Fd = std.os.from_raw(raw_fd)
+    let res: Result<u64, std.os.Errno> = try std.os.recv(tmp, mut buf)
+    let _raw: i32 = std.os.into_raw(move tmp)
+    match res {
+        .Ok(n) => n,
+        .Err(e) => fail e,
+    }
+}
+
+/// Query readable bytes queued on a socket (`FIONREAD`) without closing `raw_fd`.
+pub fn bytes_readable_raw(raw_fd: i32) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    let tmp: std.os.Fd = std.os.from_raw(raw_fd)
+    let res: Result<u64, std.os.Errno> = try std.os.bytes_readable(tmp)
+    let _raw: i32 = std.os.into_raw(move tmp)
+    match res {
+        .Ok(n) => n,
+        .Err(e) => fail e,
+    }
+}
+
+/// Set an integer socket option (`setsockopt`) on a raw descriptor without closing it.
+pub fn set_sockopt_raw(
+    raw_fd: i32,
+    level: i32,
+    name: i32,
+    value: i32,
+) needs { std.os.Libc } fails { std.os.Errno } {
+    let tmp: std.os.Fd = std.os.from_raw(raw_fd)
+    let res: Result<(), std.os.Errno> = try std.os.set_option(tmp, level, name, value)
+    let _raw: i32 = std.os.into_raw(move tmp)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e,
+    }
+}
+
+/// Read an integer socket option (`getsockopt`) on a raw descriptor without closing it.
+pub fn get_sockopt_raw(
+    raw_fd: i32,
+    level: i32,
+    name: i32,
+) -> i32 needs { std.os.Libc } fails { std.os.Errno } {
+    let tmp: std.os.Fd = std.os.from_raw(raw_fd)
+    let res: Result<i32, std.os.Errno> = try std.os.get_option(tmp, level, name)
+    let _raw: i32 = std.os.into_raw(move tmp)
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+/// Read the local bound port of a raw TCP listener/socket descriptor.
+pub fn local_port_raw(raw_fd: i32) -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let tmp: std.os.Fd = std.os.from_raw(raw_fd)
+    let res: Result<u16, std.sys.IoError> = try std.sys.Net.local_port(tmp)
+    let _raw: i32 = std.os.into_raw(move tmp)
+    match res {
+        .Ok(p) => p,
+        .Err(e) => fail e,
+    }
+}
+
+/// Toggle `O_NONBLOCK` on a raw descriptor without closing it.
+pub fn set_nonblocking_raw(raw_fd: i32, on: bool) needs { std.sys.Net } fails { std.sys.IoError } {
+    let tmp: std.os.Fd = std.os.from_raw(raw_fd)
+    let res: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(tmp, on)
+    let _raw: i32 = std.os.into_raw(move tmp)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e,
+    }
+}
+
+/// Half-close the write side (`SHUT_WR`) of a raw socket descriptor.
+pub fn shutdown_write_raw(raw_fd: i32) needs { std.os.Libc } fails { std.os.Errno } {
+    let _rc: i32 = std.os.Libc.shutdown(raw_fd, std.os.SHUT_WR)?
+}
+
+/// Shut down both read and write halves (`SHUT_RDWR = 2`) of a raw socket descriptor.
+pub fn shutdown_both_raw(raw_fd: i32) needs { std.os.Libc } fails { std.os.Errno } {
+    let _rc: i32 = std.os.Libc.shutdown(raw_fd, 2i32)?
+}
+
+/// Check whether an `std.os.Errno` represents `EAGAIN` / `EWOULDBLOCK`.
+pub fn errno_is_wouldblock(e: std.os.Errno) -> bool {
+    e.code == std.os.EAGAIN || e.code == 11i32 || e.code == 35i32
+}
+
+/// Check whether an `std.os.Errno` represents `EINTR`.
+pub fn errno_is_interrupted(e: std.os.Errno) -> bool {
+    e.code == std.os.EINTR
+}
+
+/// Convert a remaining nanosecond duration to a positive `poll(2)` millisecond timeout.
+/// Any positive sub-millisecond remainder rounds up to `1ms` so callers do not busy-spin.
+pub fn remaining_ns_to_poll_ms(remaining_ns: u64) -> i32 {
+    if remaining_ns == 0u64 {
+        return 0i32
+    }
+    let ms: u64 = (remaining_ns + (NS_PER_MS - 1u64)) / NS_PER_MS
+    let max_i32_u64: u64 = 2_147_483_647u64
+    if ms > max_i32_u64 {
+        2_147_483_647i32
+    } else {
+        ms.to_i32()
+    }
+}
+
+/// Wait on a single descriptor for `events` (`POLLIN`, `POLLOUT`, etc.) until `deadline_ns`
+/// (monotonic `std.perf.now_ns()`). Retries `EINTR` while preserving the absolute deadline.
+pub fn poll_fd_until(
+    raw_fd: i32,
+    events: i16,
+    deadline_ns: u64,
+) -> PollWaitResult needs { std.os.Libc } fails { std.os.Errno } {
+    while true {
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline_ns {
+            return PollWaitResult.TimedOut
+        }
+        let timeout_ms: i32 = remaining_ns_to_poll_ms(deadline_ns - now)
+        let batch: std.os.PollBatch = std.os.poll_batch(raw_fd, events)
+        let rc_res: Result<i32, std.os.Errno> =
+            try std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1u64), timeout_ms)
+        match rc_res {
+            .Ok(rc) => {
+                if rc == 0i32 {
+                    if std.perf.now_ns() >= deadline_ns {
+                        return PollWaitResult.TimedOut
+                    }
+                    continue
+                }
+                return PollWaitResult.Ready { revents: batch.items[0].revents }
+            }
+            .Err(e) => {
+                if errno_is_interrupted(e) {
+                    continue
+                }
+                fail e
+            }
+        }
+    }
+    PollWaitResult.TimedOut
+}
+
+/// Non-blocking zero-timeout poll probe on a single descriptor.
+pub fn poll_fd_now(
+    raw_fd: i32,
+    events: i16,
+) -> PollWaitResult needs { std.os.Libc } fails { std.os.Errno } {
+    while true {
+        let batch: std.os.PollBatch = std.os.poll_batch(raw_fd, events)
+        let rc_res: Result<i32, std.os.Errno> =
+            try std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1u64), 0i32)
+        match rc_res {
+            .Ok(rc) => {
+                if rc == 0i32 {
+                    return PollWaitResult.TimedOut
+                }
+                return PollWaitResult.Ready { revents: batch.items[0].revents }
+            }
+            .Err(e) => {
+                if errno_is_interrupted(e) {
+                    continue
+                }
+                fail e
+            }
+        }
+    }
+    PollWaitResult.TimedOut
+}
+
+/// Saturating monotonic deadline addition `base_ns + delta_ns`.
+pub fn deadline_after(base_ns: u64, delta_ns: u64) -> u64 {
+    if delta_ns > std.u64.MAX - base_ns {
+        std.u64.MAX
+    } else {
+        base_ns + delta_ns
+    }
+}
+
+/// Bind a TCP listener with `SO_REUSEADDR` and `DEFAULT_LISTEN_BACKLOG`.
+/// Returns an owned `std.os.Fd`.
+pub fn bind_tcp(
+    addr: std.sys.SocketAddr,
+) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    bind_tcp_with_backlog(addr, DEFAULT_LISTEN_BACKLOG)?
+}
+
+/// Bind a TCP listener with `SO_REUSEADDR` and an explicit listen backlog.
+pub fn bind_tcp_with_backlog(
+    addr: std.sys.SocketAddr,
+    backlog: i32,
+) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let eff_backlog: i32 = if backlog <= 0i32 { DEFAULT_LISTEN_BACKLOG } else { backlog }
+    let opts: std.sys.ListenOptions = std.sys.ListenOptions {
+        reuse_addr: true,
+        reuse_port: false,
+        backlog: eff_backlog,
+    }
+    std.sys.Net.listen(addr, opts)?
+}
+
+/// Bind a TCP listener on `bind_ip` (or dual-stack/IPv4 wildcard if `bind_ip` is `.None`
+/// or empty) and `port`.
+pub fn bind_tcp_host(
+    bind_ip: Option<str>,
+    port: u16,
+    backlog: i32,
+) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr: std.sys.SocketAddr = match bind_ip {
+        .Some(ip_text) => {
+            if ip_text.is_empty() || ip_text == "*" {
+                std.sys.SocketAddr.unspecified(port)
+            } else {
+                let effective_ip: str = if ip_text == "localhost" || ip_text == "LOCALHOST" {
+                    "127.0.0.1"
+                } else {
+                    ip_text
+                }
+                let parsed: Result<std.sys.SocketAddr, std.Malformed> =
+                    try std.sys.SocketAddr.parse_ip(effective_ip, port)
+                match parsed {
+                    .Ok(a) => a,
+                    .Err(_) => fail std.sys.IoError { kind: .Invalid, path: ip_text.clone() },
+                }
+            }
+        }
+        .None => std.sys.SocketAddr.unspecified(port),
+    }
+    bind_tcp_with_backlog(addr, backlog)?
+}
+
+/// Connect to a TCP address (`host:port` where `host` may be an IP literal or hostname).
+pub fn connect_tcp_host(
+    host: str,
+    port: u16,
+    timeout: Option<std.os.Timespec>,
+) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { std.sys.IoError } {
+    let literal: Result<std.sys.SocketAddr, std.Malformed> =
+        try std.sys.SocketAddr.parse_ip(host, port)
+    if literal is .Ok(addr) {
+        return std.sys.Net.connect(addr, timeout)?
+    }
+    let resolved_res: Result<Vec<str>, std.sys.DnsError> = try std.sys.Dns.resolve(host)
+    let addrs_str: Vec<str> = match move resolved_res {
+        .Ok(v) => move v,
+        .Err(_) => fail std.sys.IoError { kind: .NotFound, path: host.clone() },
+    }
+    let last_err: std.sys.IoError = std.sys.IoError { kind: .NotFound, path: host.clone() }
+    let i: u64 = 0u64
+    while i < addrs_str.len() {
+        let parsed: Result<std.sys.SocketAddr, std.Malformed> =
+            try std.sys.SocketAddr.parse_ip(addrs_str[i], port)
+        if parsed is .Ok(addr) {
+            let conn_res: Result<std.os.Fd, std.sys.IoError> =
+                try std.sys.Net.connect(addr, timeout)
+            match move conn_res {
+                .Ok(fd) => return move fd,
+                .Err(e) => {
+                    last_err = e
+                }
+            }
+        }
+        i += 1u64
+    }
+    fail last_err
+}

@@ -1,0 +1,10 @@
+.blood/
+target/
+crates/et_bin/et_bin
+*.o
+*.a
+*.so
+*.dylib
+*.exe
+*.profraw
+*.profdata

@@ -1,0 +1,341 @@
+/// OpenSSH agent session binding (`session-bind@openssh.com`, OpenSSH 8.9+).
+///
+/// Mirrors `et.rs/crates/et-net/src/ssh_agent_session_bind.rs`:
+/// - Encodes/validates `SSH_AGENTC_EXTENSION` / `session-bind@openssh.com` requests.
+/// - Converts a recorded non-forwarded bind into forwarded form (`is_forwarding = 1`).
+/// - Computes OpenSSH `SHA256:<unpadded-base64>` host-key fingerprints via libsodium
+///   `crypto_hash_sha256` (`et_sys.sodium.sha256` FFI only).
+/// - Frames outbound agent requests and strips exact bind replies via `AgentSessionBindReplies`.
+namespace et_net.ssh_agent_session_bind
+
+/// Largest agent message accepted (OpenSSH's `AGENT_MAX_LEN`).
+pub const SSH_AGENT_MAX_MESSAGE_LENGTH: u32 = 262_144u32
+
+/// `SSH_AGENTC_EXTENSION` from OpenSSH `PROTOCOL.agent`.
+pub const SSH_AGENTC_EXTENSION: u8 = 27u8
+/// `SSH_AGENT_FAILURE`.
+pub const SSH_AGENT_FAILURE: u8 = 5u8
+/// `SSH_AGENT_SUCCESS`.
+pub const SSH_AGENT_SUCCESS: u8 = 6u8
+/// `SSH_AGENT_EXTENSION_FAILURE`.
+pub const SSH_AGENT_EXTENSION_FAILURE: u8 = 28u8
+
+/// Extension name carried by `encode_session_bind`.
+pub const SESSION_BIND_EXTENSION: str = "session-bind@openssh.com"
+
+@derive(Copy, std.Eq, std.Show)
+pub struct SessionBindEncodeError {}
+
+priv fn push_u32_be(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push((v & 0xffu32).to_u8())
+}
+
+priv fn read_u32_be(bytes: [u8], pos: u64) -> u32 {
+    (bytes[pos].to_u32() << 24u32)
+        | (bytes[pos + 1u64].to_u32() << 16u32)
+        | (bytes[pos + 2u64].to_u32() << 8u32)
+        | bytes[pos + 3u64].to_u32()
+}
+
+priv fn push_ssh_string(mut out: Vec<u8>, bytes: [u8]) fails { SessionBindEncodeError } {
+    if bytes.len > 0xffff_ffffu64 {
+        fail SessionBindEncodeError {}
+    }
+    push_u32_be(mut out, bytes.len.to_u32())
+    out.push_bytes(bytes)
+}
+
+/// Body of one `SSH_AGENTC_EXTENSION` / `session-bind@openssh.com` request,
+/// without the outer SSH agent length prefix.
+pub fn encode_session_bind(
+    host_key: [u8],
+    session_id: [u8],
+    signature: [u8],
+    is_forwarding: bool,
+) -> Vec<u8> fails { SessionBindEncodeError } {
+    let body: Vec<u8> = Vec.with_capacity<u8>(
+        1u64 + 4u64 + SESSION_BIND_EXTENSION.len() + 12u64 + host_key.len + session_id.len + signature.len + 1u64,
+    )
+    body.push(SSH_AGENTC_EXTENSION)
+    push_ssh_string(mut body, std.bytes.of_str(SESSION_BIND_EXTENSION))?
+    push_ssh_string(mut body, host_key)?
+    push_ssh_string(mut body, session_id)?
+    push_ssh_string(mut body, signature)?
+    body.push(if is_forwarding { 1u8 } else { 0u8 })
+    body
+}
+
+/// SSH agent frame: big-endian `uint32` length plus `body`.
+pub fn frame_agent_message(body: [u8]) -> Vec<u8> fails { SessionBindEncodeError } {
+    if body.len > 0xffff_ffffu64 {
+        fail SessionBindEncodeError {}
+    }
+    let framed: Vec<u8> = Vec.with_capacity<u8>(4u64 + body.len)
+    push_u32_be(mut framed, body.len.to_u32())
+    framed.push_bytes(body)
+    framed
+}
+
+priv fn read_ssh_string(message: [u8], mut pos: u64) -> Option<Vec<u8>> {
+    if pos + 4u64 > message.len {
+        return .None
+    }
+    let length: u64 = read_u32_be(message, pos).to_u64()
+    pos += 4u64
+    if length > message.len - pos {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(length)
+    out.push_bytes(message[pos..pos + length])
+    pos += length
+    .Some(move out)
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i: u64 in 0u64..a.len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_session_bind(request: [u8]) -> Option<(Vec<u8>, bool)> {
+    if request.len == 0u64 || request[0u64] != SSH_AGENTC_EXTENSION {
+        return .None
+    }
+    let pos: u64 = 1u64
+    let .Some(name) = read_ssh_string(request, mut pos) else { return .None }
+    let ext_bytes: Vec<u8> = std.bytes.of_str(SESSION_BIND_EXTENSION)
+    if !bytes_eq(name, ext_bytes) {
+        return .None
+    }
+    let .Some(host_key) = read_ssh_string(request, mut pos) else { return .None }
+    let .Some(session_id) = read_ssh_string(request, mut pos) else { return .None }
+    let .Some(signature) = read_ssh_string(request, mut pos) else { return .None }
+    if host_key.is_empty() || session_id.is_empty() || signature.is_empty() {
+        return .None
+    }
+    if pos + 1u64 != request.len {
+        return .None
+    }
+    let flag: u8 = request[pos]
+    if flag > 1u8 {
+        return .None
+    }
+    .Some((move host_key, flag == 1u8))
+}
+
+/// The forwarded form of a well-formed, non-forwarded session-bind request.
+/// Already-forwarded binds and every other agent message are rejected.
+pub fn forwarded_session_bind(request: [u8]) -> Option<Vec<u8>> {
+    let .Some((_, forwarded)) = parse_session_bind(request) else { return .None }
+    if forwarded || request.len == 0u64 {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(request.len)
+    out.push_bytes(request)
+    out[request.len - 1u64] = 1u8
+    .Some(move out)
+}
+
+priv fn base64_std_no_pad(data: [u8]) -> str {
+    let alpha: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out: Vec<u8> = Vec.with_capacity<u8>(((data.len + 2u64) / 3u64) * 4u64)
+    let i: u64 = 0u64
+    while i < data.len {
+        let b0: u32 = data[i].to_u32()
+        let has1: bool = i + 1u64 < data.len
+        let has2: bool = i + 2u64 < data.len
+        let b1: u32 = if has1 { data[i + 1u64].to_u32() } else { 0u32 }
+        let b2: u32 = if has2 { data[i + 2u64].to_u32() } else { 0u32 }
+        let triple: u32 = (b0 << 16u32) | (b1 << 8u32) | b2
+        out.push(alpha.byte(((triple >> 18u32) & 0x3fu32).to_u64()))
+        out.push(alpha.byte(((triple >> 12u32) & 0x3fu32).to_u64()))
+        if has1 {
+            out.push(alpha.byte(((triple >> 6u32) & 0x3fu32).to_u64()))
+        }
+        if has2 {
+            out.push(alpha.byte((triple & 0x3fu32).to_u64()))
+        }
+        i += 3u64
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// OpenSSH-style `SHA256:` fingerprint of the host key inside a session-bind.
+pub fn session_bind_host_key_fingerprint(
+    bind: [u8],
+) -> Option<str> needs { et_sys.sodium.Sodium } {
+    let .Some((host_key, _)) = parse_session_bind(bind) else { return .None }
+    let digest: [u8; 32] = match try et_sys.sodium.sha256(host_key) {
+        .Ok(d) => d,
+        .Err(_) => return .None,
+    }
+    let encoded: str = base64_std_no_pad(digest)
+    .Some("SHA256:$encoded")
+}
+
+/// Compare two agent socket paths (`\` vs `/` normalized on Windows; exact on Unix).
+pub fn paths_equal(left: str, right: str) -> bool {
+    if std.os.target() is .Windows {
+        let ln: u64 = left.len()
+        if ln != right.len() {
+            return false
+        }
+        for i: u64 in 0u64..ln {
+            let a: u8 = left.byte(i)
+            let b: u8 = right.byte(i)
+            let na: u8 = if a == 92u8 { 47u8 } else { a }
+            let nb: u8 = if b == 92u8 { 47u8 } else { b }
+            if na != nb {
+                return false
+            }
+        }
+        return true
+    }
+    left == right
+}
+
+/// Binds apply only to a non-TCP destination whose name is the forwarded agent socket,
+/// and only when at least one bind was recorded.
+pub fn binds_for_destination(
+    recorded_path: str,
+    recorded_binds: [Vec<u8>],
+    is_tcp: bool,
+    destination_name: Option<str>,
+) -> Option<Vec<Vec<u8>>> {
+    if is_tcp || recorded_binds.len == 0u64 || recorded_path.is_empty() {
+        return .None
+    }
+    let .Some(name) = destination_name else { return .None }
+    if !paths_equal(name, recorded_path) {
+        return .None
+    }
+    let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(recorded_binds.len)
+    for i: u64 in 0u64..recorded_binds.len {
+        let copy: Vec<u8> = Vec.with_capacity<u8>(recorded_binds[i].len())
+        copy.push_bytes(recorded_binds[i])
+        out.push(move copy)
+    }
+    .Some(move out)
+}
+
+/// Strips the agent's replies to replayed `session-bind@openssh.com` requests from the
+/// start of a forwarded agent connection's output, so the remote client sees only replies
+/// to its own requests.
+pub struct AgentSessionBindReplies {
+    pub bind_count: u64,
+    pub replies_seen: u64,
+    pub agent_socket_path: str,
+    pub pending: Vec<u8>,
+}
+
+pub fn AgentSessionBindReplies.new(
+    bind_count: u64,
+    agent_socket_path: str,
+) -> AgentSessionBindReplies {
+    AgentSessionBindReplies {
+        bind_count,
+        replies_seen: 0u64,
+        agent_socket_path: agent_socket_path.clone(),
+        pending: Vec.new<u8>(),
+    }
+}
+
+pub fn AgentSessionBindReplies.is_complete(r: AgentSessionBindReplies) -> bool {
+    r.replies_seen >= r.bind_count
+}
+
+/// Consume incoming bytes from the upstream SSH agent. Returns the bytes following all
+/// expected bind replies, or fails with `SessionBindEncodeError` if the agent sends an
+/// invalid frame length (`0` or `> SSH_AGENT_MAX_MESSAGE_LENGTH`).
+pub fn AgentSessionBindReplies.consume(
+    mut r: AgentSessionBindReplies,
+    data: [u8],
+) -> Vec<u8> fails { SessionBindEncodeError } {
+    if r.replies_seen >= r.bind_count {
+        let pass: Vec<u8> = Vec.with_capacity<u8>(data.len)
+        pass.push_bytes(data)
+        return pass
+    }
+    r.pending.push_bytes(data)
+    while r.replies_seen < r.bind_count && r.pending.len() >= 4u64 {
+        let pv: [u8] = r.pending.view_of()
+        let length: u32 = read_u32_be(pv, 0u64)
+        if length == 0u32 || length > SSH_AGENT_MAX_MESSAGE_LENGTH {
+            fail SessionBindEncodeError {}
+        }
+        let total: u64 = 4u64 + length.to_u64()
+        if r.pending.len() < total {
+            break
+        }
+        r.replies_seen += 1u64
+        let rem: Vec<u8> = Vec.with_capacity<u8>(r.pending.len() - total)
+        rem.push_bytes(pv[total..r.pending.len()])
+        r.pending = move rem
+    }
+    if r.replies_seen >= r.bind_count {
+        let rest: Vec<u8> = std.mem.take<Vec<u8>>(mut r.pending)
+        return rest
+    }
+    Vec.new<u8>()
+}
+
+test "ssh_agent_session_bind: encode, forwarded flip, fingerprint, and reply stripping" {
+    provide { et_sys.sodium.Sodium } {
+        let _init: Result<(), et_sys.sodium.SodiumError> = try et_sys.sodium.init()
+        let hk: Vec<u8> = std.bytes.of_str("ssh-ed25519-test-host-key")
+        let sid: Vec<u8> = std.bytes.of_str("session-id-1234")
+        let sig: Vec<u8> = std.bytes.of_str("signature-bytes-5678")
+
+        let .Ok(non_fwd) = try encode_session_bind(hk, sid, sig, false) else {
+            assert false
+            return
+        }
+        let .Some(fwd) = forwarded_session_bind(non_fwd) else {
+            assert false
+            return
+        }
+        // Already-forwarded bind must be rejected by forwarded_session_bind.
+        assert forwarded_session_bind(fwd).is_none()
+        assert fwd.len() == non_fwd.len()
+        assert fwd[fwd.len() - 1u64] == 1u8
+
+        let .Some(fp) = session_bind_host_key_fingerprint(fwd) else {
+            assert false
+            return
+        }
+        assert fp.starts_with("SHA256:")
+        assert fp.len() == 7u64 + 43u64
+
+        // AgentSessionBindReplies strips 2 replies (even split across chunks) and keeps payload.
+        let r: AgentSessionBindReplies = AgentSessionBindReplies.new(2u64, "/tmp/agent.sock")
+        let stream: Vec<u8> = Vec.new<u8>()
+        // Reply 1: SSH_AGENT_SUCCESS (len=1, byte=6)
+        stream.push_bytes([0u8, 0u8, 0u8, 1u8, SSH_AGENT_SUCCESS])
+        // Reply 2: SSH_AGENT_EXTENSION_FAILURE (len=1, byte=28)
+        stream.push_bytes([0u8, 0u8, 0u8, 1u8, SSH_AGENT_EXTENSION_FAILURE])
+        // Real client reply: "OK!"
+        stream.push_bytes(std.bytes.of_str("OK!"))
+
+        let sv: [u8] = stream.view_of()
+        let .Ok(c1) = try r.consume(sv[0u64..3u64]) else { assert false; return }
+        assert c1.is_empty()
+        let .Ok(c2) = try r.consume(sv[3u64..8u64]) else { assert false; return }
+        assert c2.is_empty()
+        let .Ok(c3) = try r.consume(sv[8u64..sv.len]) else { assert false; return }
+        assert r.is_complete()
+        assert std.text.from_utf8_lossy(c3) == "OK!"
+
+        // Invalid 0-length frame must fail.
+        let bad: AgentSessionBindReplies = AgentSessionBindReplies.new(1u64, "/tmp/agent.sock")
+        assert (try bad.consume([0u8, 0u8, 0u8, 0u8])).is_err()
+    }
+}

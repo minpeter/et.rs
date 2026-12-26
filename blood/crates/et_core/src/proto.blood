@@ -1,0 +1,1037 @@
+/// Complete proto2 codec for EternalTerminal (`ET.proto` and `ETerminal.proto`).
+/// Wire parity is pinned against `fixtures/wire.json` at the repository root.
+namespace et_core.proto
+
+// ── Enums ────────────────────────────────────────────────────────────────────
+
+@derive(std.Eq, std.Show, Copy)
+pub enum EtPacketType {
+    Heartbeat,
+    InitialPayload,
+    InitialResponse,
+}
+
+pub fn EtPacketType.to_u8(v: EtPacketType) -> u8 {
+    match v {
+        .Heartbeat => 254u8,
+        .InitialPayload => 253u8,
+        .InitialResponse => 252u8,
+    }
+}
+
+pub fn EtPacketType.from_u8(raw: u8) -> Option<EtPacketType> {
+    match raw {
+        254u8 => .Some(EtPacketType.Heartbeat),
+        253u8 => .Some(EtPacketType.InitialPayload),
+        252u8 => .Some(EtPacketType.InitialResponse),
+        _ => .None,
+    }
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum ConnectStatus {
+    NewClient,
+    ReturningClient,
+    InvalidKey,
+    MismatchedProtocol,
+    RetryLater,
+}
+
+pub fn ConnectStatus.to_i32(v: ConnectStatus) -> i32 {
+    match v {
+        .NewClient => 1i32,
+        .ReturningClient => 2i32,
+        .InvalidKey => 3i32,
+        .MismatchedProtocol => 4i32,
+        .RetryLater => 5i32,
+    }
+}
+
+pub fn ConnectStatus.from_i32(raw: i32) -> Option<ConnectStatus> {
+    match raw {
+        1i32 => .Some(ConnectStatus.NewClient),
+        2i32 => .Some(ConnectStatus.ReturningClient),
+        3i32 => .Some(ConnectStatus.InvalidKey),
+        4i32 => .Some(ConnectStatus.MismatchedProtocol),
+        5i32 => .Some(ConnectStatus.RetryLater),
+        _ => .None,
+    }
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum TerminalPacketType {
+    KeepAlive,
+    TerminalBuffer,
+    TerminalInfo,
+    PortForwardDestinationRequest,
+    PortForwardDestinationResponse,
+    PortForwardData,
+    TerminalUserInfo,
+    TerminalInit,
+    JumphostInit,
+    TerminalClose,
+    TerminalExitStatus,
+    TerminalSocketConnect,
+}
+
+pub fn TerminalPacketType.to_u8(v: TerminalPacketType) -> u8 {
+    match v {
+        .KeepAlive => 0u8,
+        .TerminalBuffer => 1u8,
+        .TerminalInfo => 2u8,
+        .PortForwardDestinationRequest => 5u8,
+        .PortForwardDestinationResponse => 6u8,
+        .PortForwardData => 7u8,
+        .TerminalUserInfo => 8u8,
+        .TerminalInit => 9u8,
+        .JumphostInit => 10u8,
+        .TerminalClose => 11u8,
+        .TerminalExitStatus => 12u8,
+        .TerminalSocketConnect => 13u8,
+    }
+}
+
+pub fn TerminalPacketType.from_u8(raw: u8) -> Option<TerminalPacketType> {
+    match raw {
+        0u8 => .Some(TerminalPacketType.KeepAlive),
+        1u8 => .Some(TerminalPacketType.TerminalBuffer),
+        2u8 => .Some(TerminalPacketType.TerminalInfo),
+        5u8 => .Some(TerminalPacketType.PortForwardDestinationRequest),
+        6u8 => .Some(TerminalPacketType.PortForwardDestinationResponse),
+        7u8 => .Some(TerminalPacketType.PortForwardData),
+        8u8 => .Some(TerminalPacketType.TerminalUserInfo),
+        9u8 => .Some(TerminalPacketType.TerminalInit),
+        10u8 => .Some(TerminalPacketType.JumphostInit),
+        11u8 => .Some(TerminalPacketType.TerminalClose),
+        12u8 => .Some(TerminalPacketType.TerminalExitStatus),
+        13u8 => .Some(TerminalPacketType.TerminalSocketConnect),
+        _ => .None,
+    }
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum FlowControlMode {
+    None,
+    Backpressure,
+    Discard,
+}
+
+pub fn FlowControlMode.to_i32(v: FlowControlMode) -> i32 {
+    match v {
+        .None => 0i32,
+        .Backpressure => 1i32,
+        .Discard => 2i32,
+    }
+}
+
+pub fn FlowControlMode.from_i32(raw: i32) -> Option<FlowControlMode> {
+    match raw {
+        0i32 => .Some(FlowControlMode.None),
+        1i32 => .Some(FlowControlMode.Backpressure),
+        2i32 => .Some(FlowControlMode.Discard),
+        _ => .None,
+    }
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum TerminalCommand {
+    None,
+    KillSession,
+}
+
+pub fn TerminalCommand.to_i32(v: TerminalCommand) -> i32 {
+    match v {
+        .None => 0i32,
+        .KillSession => 1i32,
+    }
+}
+
+pub fn TerminalCommand.from_i32(raw: i32) -> Option<TerminalCommand> {
+    match raw {
+        0i32 => .Some(TerminalCommand.None),
+        1i32 => .Some(TerminalCommand.KillSession),
+        _ => .None,
+    }
+}
+
+// ── ET.proto Messages ────────────────────────────────────────────────────────
+
+@derive(std.Eq)
+pub struct ConnectRequest {
+    pub client_id: Option<str> = .None,
+    pub version: Option<i32> = .None,
+    pub reset_intent: Option<bool> = .None,
+    pub supports_challenge: Option<bool> = .None,
+    pub client_software: Option<Vec<u8>> = .None,
+}
+
+pub fn ConnectRequest.encode(m: ConnectRequest) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    if m.client_id is .Some(v) { et_core.wire.encode_str_field(mut out, 1u32, v) }
+    if m.version is .Some(v) { et_core.wire.encode_i32_field(mut out, 2u32, v) }
+    if m.reset_intent is .Some(v) { et_core.wire.encode_bool_field(mut out, 3u32, v) }
+    if m.supports_challenge is .Some(v) { et_core.wire.encode_bool_field(mut out, 4u32, v) }
+    if m.client_software is .Some(v) { et_core.wire.encode_bytes_field(mut out, 5u32, v) }
+    out
+}
+
+pub fn ConnectRequest.decode(buf: [u8]) -> ConnectRequest fails { et_core.wire.WireError } {
+    let msg: ConnectRequest = ConnectRequest {}
+    let cur: et_core.wire.WireCursor = et_core.wire.WireCursor.new()
+    while !cur.is_empty(buf) {
+        let (field, wt) = et_core.wire.read_key(buf, mut cur)?
+        match field {
+            1u32 => msg.client_id = .Some(et_core.wire.read_str(buf, mut cur, wt)?),
+            2u32 => msg.version = .Some(et_core.wire.read_i32(buf, mut cur, wt)?),
+            3u32 => msg.reset_intent = .Some(et_core.wire.read_bool(buf, mut cur, wt)?),
+            4u32 => msg.supports_challenge = .Some(et_core.wire.read_bool(buf, mut cur, wt)?),
+            5u32 => msg.client_software = .Some(et_core.wire.read_bytes(buf, mut cur, wt)?),
+            _ => et_core.wire.skip_field(buf, mut cur, field, wt, 0u32)?,
+        }
+    }
+    msg
+}
+
+@derive(std.Eq)
+pub struct ConnectResponse {
+    pub status: Option<i32> = .None,
+    pub error: Option<str> = .None,
+    pub auth_challenge: Option<Vec<u8>> = .None,
+    pub reset_required: Option<bool> = .None,
+    pub reset_proof: Option<Vec<u8>> = .None,
+    pub reset_salt: Option<Vec<u8>> = .None,
+    pub server_software: Option<Vec<u8>> = .None,
+}
+
+pub fn ConnectResponse.encode(m: ConnectResponse) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    if m.status is .Some(v) { et_core.wire.encode_i32_field(mut out, 1u32, v) }
+    if m.error is .Some(v) { et_core.wire.encode_str_field(mut out, 2u32, v) }
+    if m.auth_challenge is .Some(v) { et_core.wire.encode_bytes_field(mut out, 3u32, v) }
+    if m.reset_required is .Some(v) { et_core.wire.encode_bool_field(mut out, 4u32, v) }
+    if m.reset_proof is .Some(v) { et_core.wire.encode_bytes_field(mut out, 5u32, v) }
+    if m.reset_salt is .Some(v) { et_core.wire.encode_bytes_field(mut out, 6u32, v) }
+    if m.server_software is .Some(v) { et_core.wire.encode_bytes_field(mut out, 7u32, v) }
+    out
+}
+
+pub fn ConnectResponse.decode(buf: [u8]) -> ConnectResponse fails { et_core.wire.WireError } {
+    let msg: ConnectResponse = ConnectResponse {}
+    let cur: et_core.wire.WireCursor = et_core.wire.WireCursor.new()
+    while !cur.is_empty(buf) {
+        let (field, wt) = et_core.wire.read_key(buf, mut cur)?
+        match field {
+            1u32 => msg.status = .Some(et_core.wire.read_i32(buf, mut cur, wt)?),
+            2u32 => msg.error = .Some(et_core.wire.read_str(buf, mut cur, wt)?),
+            3u32 => msg.auth_challenge = .Some(et_core.wire.read_bytes(buf, mut cur, wt)?),
+            4u32 => msg.reset_required = .Some(et_core.wire.read_bool(buf, mut cur, wt)?),
+            5u32 => msg.reset_proof = .Some(et_core.wire.read_bytes(buf, mut cur, wt)?),
+            6u32 => msg.reset_salt = .Some(et_core.wire.read_bytes(buf, mut cur, wt)?),
+            7u32 => msg.server_software = .Some(et_core.wire.read_bytes(buf, mut cur, wt)?),
+            _ => et_core.wire.skip_field(buf, mut cur, field, wt, 0u32)?,
+        }
+    }
+    msg
+}
+
+@derive(std.Eq)
+pub struct ConnectAuth {
+    pub proof: Option<Vec<u8>> = .None,
+}
+
+pub fn ConnectAuth.encode(m: ConnectAuth) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    if m.proof is .Some(v) { et_core.wire.encode_bytes_field(mut out, 1u32, v) }
+    out
+}
+
+pub fn ConnectAuth.decode(buf: [u8]) -> ConnectAuth fails { et_core.wire.WireError } {
+    let msg: ConnectAuth = ConnectAuth {}
+    let cur: et_core.wire.WireCursor = et_core.wire.WireCursor.new()
+    while !cur.is_empty(buf) {
+        let (field, wt) = et_core.wire.read_key(buf, mut cur)?
+        match field {
+            1u32 => msg.proof = .Some(et_core.wire.read_bytes(buf, mut cur, wt)?),
+            _ => et_core.wire.skip_field(buf, mut cur, field, wt, 0u32)?,
+        }
+    }
+    msg
+}
+
+@derive(std.Eq)
+pub struct SequenceHeader {
+    pub sequence_number: Option<i32> = .None,
+    pub reset: Option<bool> = .None,
+    pub reset_salt: Option<Vec<u8>> = .None,
+}
+
+pub fn SequenceHeader.encode(m: SequenceHeader) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    if m.sequence_number is .Some(v) { et_core.wire.encode_i32_field(mut out, 1u32, v) }
+    if m.reset is .Some(v) { et_core.wire.encode_bool_field(mut out, 2u32, v) }
+    if m.reset_salt is .Some(v) { et_core.wire.encode_bytes_field(mut out, 3u32, v) }
+    out
+}
+
+pub fn SequenceHeader.decode(buf: [u8]) -> SequenceHeader fails { et_core.wire.WireError } {
+    let msg: SequenceHeader = SequenceHeader {}
+    let cur: et_core.wire.WireCursor = et_core.wire.WireCursor.new()
+    while !cur.is_empty(buf) {
+        let (field, wt) = et_core.wire.read_key(buf, mut cur)?
+        match field {
+            1u32 => msg.sequence_number = .Some(et_core.wire.read_i32(buf, mut cur, wt)?),
+            2u32 => msg.reset = .Some(et_core.wire.read_bool(buf, mut cur, wt)?),
+            3u32 => msg.reset_salt = .Some(et_core.wire.read_bytes(buf, mut cur, wt)?),
+            _ => et_core.wire.skip_field(buf, mut cur, field, wt, 0u32)?,
+        }
+    }
+    msg
+}
+
+@derive(std.Eq)
+pub struct CatchupBuffer {
+    pub buffer: Vec<Vec<u8>> = Vec.new<Vec<u8>>(),
+}
+
+pub fn CatchupBuffer.encode(m: CatchupBuffer) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    let i: u64 = 0u64
+    while i < m.buffer.len() {
+        et_core.wire.encode_bytes_field(mut out, 1u32, m.buffer[i])
+        i += 1u64
+    }
+    out
+}
+
+pub fn CatchupBuffer.decode(buf: [u8]) -> CatchupBuffer fails { et_core.wire.WireError } {
+    let msg: CatchupBuffer = CatchupBuffer {}
+    let cur: et_core.wire.WireCursor = et_core.wire.WireCursor.new()
+    while !cur.is_empty(buf) {
+        let (field, wt) = et_core.wire.read_key(buf, mut cur)?
+        match field {
+            1u32 => msg.buffer.push(et_core.wire.read_bytes(buf, mut cur, wt)?),
+            _ => et_core.wire.skip_field(buf, mut cur, field, wt, 0u32)?,
+        }
+    }
+    msg
+}
+
+@derive(std.Eq, std.Show)
+pub struct SocketEndpoint {
+    pub name: Option<str> = .None,
+    pub port: Option<i32> = .None,
+}
+
+pub fn SocketEndpoint.encode(m: SocketEndpoint) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    if m.name is .Some(v) { et_core.wire.encode_str_field(mut out, 1u32, v) }
+    if m.port is .Some(v) { et_core.wire.encode_i32_field(mut out, 2u32, v) }
+    out
+}
+
+pub fn SocketEndpoint.decode(buf: [u8]) -> SocketEndpoint fails { et_core.wire.WireError } {
+    let msg: SocketEndpoint = SocketEndpoint {}
+    SocketEndpoint.merge_from(mut msg, buf)?
+    msg
+}
+
+priv fn SocketEndpoint.merge_from(mut m: SocketEndpoint, buf: [u8]) fails { et_core.wire.WireError } {
+    let cur: et_core.wire.WireCursor = et_core.wire.WireCursor.new()
+    while !cur.is_empty(buf) {
+        let (field, wt) = et_core.wire.read_key(buf, mut cur)?
+        match field {
+            1u32 => m.name = .Some(et_core.wire.read_str(buf, mut cur, wt)?),
+            2u32 => m.port = .Some(et_core.wire.read_i32(buf, mut cur, wt)?),
+            _ => et_core.wire.skip_field(buf, mut cur, field, wt, 0u32)?,
+        }
+    }
+}
+
+// ── ETerminal.proto Messages ─────────────────────────────────────────────────
+
+@derive(std.Eq)
+pub struct TerminalBuffer {
+    pub buffer: Option<Vec<u8>> = .None,
+    pub is_stderr: Option<bool> = .None,
+}
+
+pub fn TerminalBuffer.encode(m: TerminalBuffer) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    if m.buffer is .Some(v) { et_core.wire.encode_bytes_field(mut out, 1u32, v) }
+    if m.is_stderr is .Some(v) { et_core.wire.encode_bool_field(mut out, 2u32, v) }
+    out
+}
+
+pub fn TerminalBuffer.decode(buf: [u8]) -> TerminalBuffer fails { et_core.wire.WireError } {
+    let msg: TerminalBuffer = TerminalBuffer {}
+    let cur: et_core.wire.WireCursor = et_core.wire.WireCursor.new()
+    while !cur.is_empty(buf) {
+        let (field, wt) = et_core.wire.read_key(buf, mut cur)?
+        match field {
+            1u32 => msg.buffer = .Some(et_core.wire.read_bytes(buf, mut cur, wt)?),
+            2u32 => msg.is_stderr = .Some(et_core.wire.read_bool(buf, mut cur, wt)?),
+            _ => et_core.wire.skip_field(buf, mut cur, field, wt, 0u32)?,
+        }
+    }
+    msg
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct TerminalExitStatus {
+    pub exitcode: Option<i32> = .None,
+}
+
+pub fn TerminalExitStatus.encode(m: TerminalExitStatus) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    if m.exitcode is .Some(v) { et_core.wire.encode_i32_field(mut out, 1u32, v) }
+    out
+}
+
+pub fn TerminalExitStatus.decode(buf: [u8]) -> TerminalExitStatus fails { et_core.wire.WireError } {
+    let msg: TerminalExitStatus = TerminalExitStatus {}
+    let cur: et_core.wire.WireCursor = et_core.wire.WireCursor.new()
+    while !cur.is_empty(buf) {
+        let (field, wt) = et_core.wire.read_key(buf, mut cur)?
+        match field {
+            1u32 => msg.exitcode = .Some(et_core.wire.read_i32(buf, mut cur, wt)?),
+            _ => et_core.wire.skip_field(buf, mut cur, field, wt, 0u32)?,
+        }
+    }
+    msg
+}
+
+@derive(std.Eq, std.Show)
+pub struct TerminalInfo {
+    pub id: Option<str> = .None,
+    pub row: Option<i32> = .None,
+    pub column: Option<i32> = .None,
+    pub width: Option<i32> = .None,
+    pub height: Option<i32> = .None,
+    pub command: Option<i32> = .None,
+    pub commandversion: Option<i32> = .None,
+}
+
+pub fn TerminalInfo.encode(m: TerminalInfo) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    if m.id is .Some(v) { et_core.wire.encode_str_field(mut out, 1u32, v) }
+    if m.row is .Some(v) { et_core.wire.encode_i32_field(mut out, 2u32, v) }
+    if m.column is .Some(v) { et_core.wire.encode_i32_field(mut out, 3u32, v) }
+    if m.width is .Some(v) { et_core.wire.encode_i32_field(mut out, 4u32, v) }
+    if m.height is .Some(v) { et_core.wire.encode_i32_field(mut out, 5u32, v) }
+    if m.command is .Some(v) { et_core.wire.encode_i32_field(mut out, 6u32, v) }
+    if m.commandversion is .Some(v) { et_core.wire.encode_i32_field(mut out, 7u32, v) }
+    out
+}
+
+pub fn TerminalInfo.decode(buf: [u8]) -> TerminalInfo fails { et_core.wire.WireError } {
+    let msg: TerminalInfo = TerminalInfo {}
+    let cur: et_core.wire.WireCursor = et_core.wire.WireCursor.new()
+    while !cur.is_empty(buf) {
+        let (field, wt) = et_core.wire.read_key(buf, mut cur)?
+        match field {
+            1u32 => msg.id = .Some(et_core.wire.read_str(buf, mut cur, wt)?),
+            2u32 => msg.row = .Some(et_core.wire.read_i32(buf, mut cur, wt)?),
+            3u32 => msg.column = .Some(et_core.wire.read_i32(buf, mut cur, wt)?),
+            4u32 => msg.width = .Some(et_core.wire.read_i32(buf, mut cur, wt)?),
+            5u32 => msg.height = .Some(et_core.wire.read_i32(buf, mut cur, wt)?),
+            6u32 => msg.command = .Some(et_core.wire.read_i32(buf, mut cur, wt)?),
+            7u32 => msg.commandversion = .Some(et_core.wire.read_i32(buf, mut cur, wt)?),
+            _ => et_core.wire.skip_field(buf, mut cur, field, wt, 0u32)?,
+        }
+    }
+    msg
+}
+
+@derive(std.Eq, std.Show)
+pub struct PortForwardSourceRequest {
+    pub source: Option<SocketEndpoint> = .None,
+    pub destination: Option<SocketEndpoint> = .None,
+    pub environmentvariable: Option<str> = .None,
+}
+
+pub fn PortForwardSourceRequest.encode(m: PortForwardSourceRequest) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    if m.source is .Some(v) {
+        et_core.wire.encode_bytes_field(mut out, 1u32, v.encode())
+    }
+    if m.destination is .Some(v) {
+        et_core.wire.encode_bytes_field(mut out, 2u32, v.encode())
+    }
+    if m.environmentvariable is .Some(v) {
+        et_core.wire.encode_str_field(mut out, 3u32, v)
+    }
+    out
+}
+
+pub fn PortForwardSourceRequest.decode(buf: [u8]) -> PortForwardSourceRequest fails { et_core.wire.WireError } {
+    let msg: PortForwardSourceRequest = PortForwardSourceRequest {}
+    let cur: et_core.wire.WireCursor = et_core.wire.WireCursor.new()
+    while !cur.is_empty(buf) {
+        let (field, wt) = et_core.wire.read_key(buf, mut cur)?
+        match field {
+            1u32 => {
+                let (s, e) = et_core.wire.read_len_range(buf, mut cur, wt)?
+                let sub: SocketEndpoint = match msg.source {
+                    .Some(prev) => prev,
+                    .None => SocketEndpoint {},
+                }
+                SocketEndpoint.merge_from(mut sub, buf[s..e])?
+                msg.source = .Some(sub)
+            }
+            2u32 => {
+                let (s, e) = et_core.wire.read_len_range(buf, mut cur, wt)?
+                let sub: SocketEndpoint = match msg.destination {
+                    .Some(prev) => prev,
+                    .None => SocketEndpoint {},
+                }
+                SocketEndpoint.merge_from(mut sub, buf[s..e])?
+                msg.destination = .Some(sub)
+            }
+            3u32 => msg.environmentvariable = .Some(et_core.wire.read_str(buf, mut cur, wt)?),
+            _ => et_core.wire.skip_field(buf, mut cur, field, wt, 0u32)?,
+        }
+    }
+    msg
+}
+
+@derive(std.Eq, std.Show)
+pub struct PortForwardSourceResponse {
+    pub error: Option<str> = .None,
+}
+
+pub fn PortForwardSourceResponse.encode(m: PortForwardSourceResponse) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    if m.error is .Some(v) { et_core.wire.encode_str_field(mut out, 1u32, v) }
+    out
+}
+
+pub fn PortForwardSourceResponse.decode(buf: [u8]) -> PortForwardSourceResponse fails { et_core.wire.WireError } {
+    let msg: PortForwardSourceResponse = PortForwardSourceResponse {}
+    let cur: et_core.wire.WireCursor = et_core.wire.WireCursor.new()
+    while !cur.is_empty(buf) {
+        let (field, wt) = et_core.wire.read_key(buf, mut cur)?
+        match field {
+            1u32 => msg.error = .Some(et_core.wire.read_str(buf, mut cur, wt)?),
+            _ => et_core.wire.skip_field(buf, mut cur, field, wt, 0u32)?,
+        }
+    }
+    msg
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct PortForwardWindow {
+    pub bytes: Option<i64> = .None,
+    pub packets: Option<i32> = .None,
+}
+
+pub fn PortForwardWindow.encode(m: PortForwardWindow) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    if m.bytes is .Some(v) { et_core.wire.encode_i64_field(mut out, 1u32, v) }
+    if m.packets is .Some(v) { et_core.wire.encode_i32_field(mut out, 2u32, v) }
+    out
+}
+
+pub fn PortForwardWindow.decode(buf: [u8]) -> PortForwardWindow fails { et_core.wire.WireError } {
+    let msg: PortForwardWindow = PortForwardWindow {}
+    PortForwardWindow.merge_from(mut msg, buf)?
+    msg
+}
+
+priv fn PortForwardWindow.merge_from(mut m: PortForwardWindow, buf: [u8]) fails { et_core.wire.WireError } {
+    let cur: et_core.wire.WireCursor = et_core.wire.WireCursor.new()
+    while !cur.is_empty(buf) {
+        let (field, wt) = et_core.wire.read_key(buf, mut cur)?
+        match field {
+            1u32 => m.bytes = .Some(et_core.wire.read_i64(buf, mut cur, wt)?),
+            2u32 => m.packets = .Some(et_core.wire.read_i32(buf, mut cur, wt)?),
+            _ => et_core.wire.skip_field(buf, mut cur, field, wt, 0u32)?,
+        }
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct PortForwardDestinationRequest {
+    pub destination: Option<SocketEndpoint> = .None,
+    pub fd: Option<i32> = .None,
+    pub window: Option<PortForwardWindow> = .None,
+}
+
+pub fn PortForwardDestinationRequest.encode(m: PortForwardDestinationRequest) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    if m.destination is .Some(v) {
+        et_core.wire.encode_bytes_field(mut out, 1u32, v.encode())
+    }
+    if m.fd is .Some(v) { et_core.wire.encode_i32_field(mut out, 2u32, v) }
+    if m.window is .Some(v) {
+        et_core.wire.encode_bytes_field(mut out, 3u32, v.encode())
+    }
+    out
+}
+
+pub fn PortForwardDestinationRequest.decode(buf: [u8]) -> PortForwardDestinationRequest fails { et_core.wire.WireError } {
+    let msg: PortForwardDestinationRequest = PortForwardDestinationRequest {}
+    let cur: et_core.wire.WireCursor = et_core.wire.WireCursor.new()
+    while !cur.is_empty(buf) {
+        let (field, wt) = et_core.wire.read_key(buf, mut cur)?
+        match field {
+            1u32 => {
+                let (s, e) = et_core.wire.read_len_range(buf, mut cur, wt)?
+                let sub: SocketEndpoint = match msg.destination {
+                    .Some(prev) => prev,
+                    .None => SocketEndpoint {},
+                }
+                SocketEndpoint.merge_from(mut sub, buf[s..e])?
+                msg.destination = .Some(sub)
+            }
+            2u32 => msg.fd = .Some(et_core.wire.read_i32(buf, mut cur, wt)?),
+            3u32 => {
+                let (s, e) = et_core.wire.read_len_range(buf, mut cur, wt)?
+                let sub: PortForwardWindow = match msg.window {
+                    .Some(prev) => prev,
+                    .None => PortForwardWindow {},
+                }
+                PortForwardWindow.merge_from(mut sub, buf[s..e])?
+                msg.window = .Some(sub)
+            }
+            _ => et_core.wire.skip_field(buf, mut cur, field, wt, 0u32)?,
+        }
+    }
+    msg
+}
+
+@derive(std.Eq, std.Show)
+pub struct PortForwardDestinationResponse {
+    pub clientfd: Option<i32> = .None,
+    pub socketid: Option<i32> = .None,
+    pub error: Option<str> = .None,
+    pub window: Option<PortForwardWindow> = .None,
+}
+
+pub fn PortForwardDestinationResponse.encode(m: PortForwardDestinationResponse) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    if m.clientfd is .Some(v) { et_core.wire.encode_i32_field(mut out, 1u32, v) }
+    if m.socketid is .Some(v) { et_core.wire.encode_i32_field(mut out, 2u32, v) }
+    if m.error is .Some(v) { et_core.wire.encode_str_field(mut out, 3u32, v) }
+    if m.window is .Some(v) {
+        et_core.wire.encode_bytes_field(mut out, 4u32, v.encode())
+    }
+    out
+}
+
+pub fn PortForwardDestinationResponse.decode(buf: [u8]) -> PortForwardDestinationResponse fails { et_core.wire.WireError } {
+    let msg: PortForwardDestinationResponse = PortForwardDestinationResponse {}
+    let cur: et_core.wire.WireCursor = et_core.wire.WireCursor.new()
+    while !cur.is_empty(buf) {
+        let (field, wt) = et_core.wire.read_key(buf, mut cur)?
+        match field {
+            1u32 => msg.clientfd = .Some(et_core.wire.read_i32(buf, mut cur, wt)?),
+            2u32 => msg.socketid = .Some(et_core.wire.read_i32(buf, mut cur, wt)?),
+            3u32 => msg.error = .Some(et_core.wire.read_str(buf, mut cur, wt)?),
+            4u32 => {
+                let (s, e) = et_core.wire.read_len_range(buf, mut cur, wt)?
+                let sub: PortForwardWindow = match msg.window {
+                    .Some(prev) => prev,
+                    .None => PortForwardWindow {},
+                }
+                PortForwardWindow.merge_from(mut sub, buf[s..e])?
+                msg.window = .Some(sub)
+            }
+            _ => et_core.wire.skip_field(buf, mut cur, field, wt, 0u32)?,
+        }
+    }
+    msg
+}
+
+@derive(std.Eq)
+pub struct PortForwardData {
+    pub sourcetodestination: Option<bool> = .None,
+    pub socketid: Option<i32> = .None,
+    pub buffer: Option<Vec<u8>> = .None,
+    pub error: Option<str> = .None,
+    pub closed: Option<bool> = .None,
+    pub half_close: Option<bool> = .None,
+    pub window: Option<PortForwardWindow> = .None,
+}
+
+pub fn PortForwardData.encode(m: PortForwardData) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    if m.sourcetodestination is .Some(v) { et_core.wire.encode_bool_field(mut out, 1u32, v) }
+    if m.socketid is .Some(v) { et_core.wire.encode_i32_field(mut out, 2u32, v) }
+    if m.buffer is .Some(v) { et_core.wire.encode_bytes_field(mut out, 3u32, v) }
+    if m.error is .Some(v) { et_core.wire.encode_str_field(mut out, 4u32, v) }
+    if m.closed is .Some(v) { et_core.wire.encode_bool_field(mut out, 5u32, v) }
+    if m.half_close is .Some(v) { et_core.wire.encode_bool_field(mut out, 6u32, v) }
+    if m.window is .Some(v) {
+        et_core.wire.encode_bytes_field(mut out, 7u32, v.encode())
+    }
+    out
+}
+
+pub fn PortForwardData.decode(buf: [u8]) -> PortForwardData fails { et_core.wire.WireError } {
+    let msg: PortForwardData = PortForwardData {}
+    let cur: et_core.wire.WireCursor = et_core.wire.WireCursor.new()
+    while !cur.is_empty(buf) {
+        let (field, wt) = et_core.wire.read_key(buf, mut cur)?
+        match field {
+            1u32 => msg.sourcetodestination = .Some(et_core.wire.read_bool(buf, mut cur, wt)?),
+            2u32 => msg.socketid = .Some(et_core.wire.read_i32(buf, mut cur, wt)?),
+            3u32 => msg.buffer = .Some(et_core.wire.read_bytes(buf, mut cur, wt)?),
+            4u32 => msg.error = .Some(et_core.wire.read_str(buf, mut cur, wt)?),
+            5u32 => msg.closed = .Some(et_core.wire.read_bool(buf, mut cur, wt)?),
+            6u32 => msg.half_close = .Some(et_core.wire.read_bool(buf, mut cur, wt)?),
+            7u32 => {
+                let (s, e) = et_core.wire.read_len_range(buf, mut cur, wt)?
+                let sub: PortForwardWindow = match msg.window {
+                    .Some(prev) => prev,
+                    .None => PortForwardWindow {},
+                }
+                PortForwardWindow.merge_from(mut sub, buf[s..e])?
+                msg.window = .Some(sub)
+            }
+            _ => et_core.wire.skip_field(buf, mut cur, field, wt, 0u32)?,
+        }
+    }
+    msg
+}
+
+@derive(std.Eq)
+pub struct X11ForwardRequest {
+    pub destination: Option<str> = .None,
+    pub cookie: Option<Vec<u8>> = .None,
+    pub screen: Option<i32> = .None,
+}
+
+pub fn X11ForwardRequest.encode(m: X11ForwardRequest) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    if m.destination is .Some(v) { et_core.wire.encode_str_field(mut out, 1u32, v) }
+    if m.cookie is .Some(v) { et_core.wire.encode_bytes_field(mut out, 2u32, v) }
+    if m.screen is .Some(v) { et_core.wire.encode_i32_field(mut out, 3u32, v) }
+    out
+}
+
+pub fn X11ForwardRequest.decode(buf: [u8]) -> X11ForwardRequest fails { et_core.wire.WireError } {
+    let msg: X11ForwardRequest = X11ForwardRequest {}
+    X11ForwardRequest.merge_from(mut msg, buf)?
+    msg
+}
+
+priv fn X11ForwardRequest.merge_from(mut m: X11ForwardRequest, buf: [u8]) fails { et_core.wire.WireError } {
+    let cur: et_core.wire.WireCursor = et_core.wire.WireCursor.new()
+    while !cur.is_empty(buf) {
+        let (field, wt) = et_core.wire.read_key(buf, mut cur)?
+        match field {
+            1u32 => m.destination = .Some(et_core.wire.read_str(buf, mut cur, wt)?),
+            2u32 => m.cookie = .Some(et_core.wire.read_bytes(buf, mut cur, wt)?),
+            3u32 => m.screen = .Some(et_core.wire.read_i32(buf, mut cur, wt)?),
+            _ => et_core.wire.skip_field(buf, mut cur, field, wt, 0u32)?,
+        }
+    }
+}
+
+priv fn encode_map_entry(key: str, val: str) -> Vec<u8> {
+    let entry: Vec<u8> = Vec.new<u8>()
+    if !key.is_empty() { et_core.wire.encode_str_field(mut entry, 1u32, key) }
+    if !val.is_empty() { et_core.wire.encode_str_field(mut entry, 2u32, val) }
+    entry
+}
+
+priv fn decode_map_entry(buf: [u8]) -> (str, str) fails { et_core.wire.WireError } {
+    let k: str = ""
+    let v: str = ""
+    let cur: et_core.wire.WireCursor = et_core.wire.WireCursor.new()
+    while !cur.is_empty(buf) {
+        let (field, wt) = et_core.wire.read_key(buf, mut cur)?
+        match field {
+            1u32 => k = et_core.wire.read_str(buf, mut cur, wt)?,
+            2u32 => v = et_core.wire.read_str(buf, mut cur, wt)?,
+            _ => et_core.wire.skip_field(buf, mut cur, field, wt, 0u32)?,
+        }
+    }
+    (k, v)
+}
+
+priv fn upsert_env(mut list: Vec<(str, str)>, move key: str, move val: str) {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i].0 == key {
+            list[i] = (move key, move val)
+            return
+        }
+        i += 1u64
+    }
+    list.push((move key, move val))
+}
+
+@derive(std.Eq)
+pub struct InitialPayload {
+    pub jumphost: Option<bool> = .None,
+    pub reversetunnels: Vec<PortForwardSourceRequest> = Vec.new<PortForwardSourceRequest>(),
+    pub environmentvariables: Vec<(str, str)> = Vec.new<(str, str)>(),
+    pub no_pty: Option<bool> = .None,
+    pub command: Option<str> = .None,
+    pub supports_exit_status: Option<bool> = .None,
+    pub no_shell: Option<bool> = .None,
+    pub disconnect_timeout_seconds: Option<i32> = .None,
+    pub x11: Option<X11ForwardRequest> = .None,
+    pub flowcontrol: Option<i32> = .None,
+}
+
+pub fn InitialPayload.encode(m: InitialPayload) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    if m.jumphost is .Some(v) { et_core.wire.encode_bool_field(mut out, 1u32, v) }
+    let i: u64 = 0u64
+    while i < m.reversetunnels.len() {
+        et_core.wire.encode_bytes_field(mut out, 2u32, m.reversetunnels[i].encode())
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < m.environmentvariables.len() {
+        let pair: (str, str) = m.environmentvariables[j]
+        et_core.wire.encode_bytes_field(mut out, 3u32, encode_map_entry(pair.0, pair.1))
+        j += 1u64
+    }
+    if m.no_pty is .Some(v) { et_core.wire.encode_bool_field(mut out, 4u32, v) }
+    if m.command is .Some(v) { et_core.wire.encode_str_field(mut out, 5u32, v) }
+    if m.supports_exit_status is .Some(v) { et_core.wire.encode_bool_field(mut out, 6u32, v) }
+    if m.no_shell is .Some(v) { et_core.wire.encode_bool_field(mut out, 7u32, v) }
+    if m.disconnect_timeout_seconds is .Some(v) { et_core.wire.encode_i32_field(mut out, 8u32, v) }
+    if m.x11 is .Some(v) { et_core.wire.encode_bytes_field(mut out, 9u32, v.encode()) }
+    if m.flowcontrol is .Some(v) { et_core.wire.encode_i32_field(mut out, 1000u32, v) }
+    out
+}
+
+pub fn InitialPayload.decode(buf: [u8]) -> InitialPayload fails { et_core.wire.WireError } {
+    let msg: InitialPayload = InitialPayload {}
+    let cur: et_core.wire.WireCursor = et_core.wire.WireCursor.new()
+    while !cur.is_empty(buf) {
+        let (field, wt) = et_core.wire.read_key(buf, mut cur)?
+        match field {
+            1u32 => msg.jumphost = .Some(et_core.wire.read_bool(buf, mut cur, wt)?),
+            2u32 => {
+                let (s, e) = et_core.wire.read_len_range(buf, mut cur, wt)?
+                msg.reversetunnels.push(PortForwardSourceRequest.decode(buf[s..e])?)
+            }
+            3u32 => {
+                let (s, e) = et_core.wire.read_len_range(buf, mut cur, wt)?
+                let (k, v) = decode_map_entry(buf[s..e])?
+                upsert_env(mut msg.environmentvariables, move k, move v)
+            }
+            4u32 => msg.no_pty = .Some(et_core.wire.read_bool(buf, mut cur, wt)?),
+            5u32 => msg.command = .Some(et_core.wire.read_str(buf, mut cur, wt)?),
+            6u32 => msg.supports_exit_status = .Some(et_core.wire.read_bool(buf, mut cur, wt)?),
+            7u32 => msg.no_shell = .Some(et_core.wire.read_bool(buf, mut cur, wt)?),
+            8u32 => msg.disconnect_timeout_seconds = .Some(et_core.wire.read_i32(buf, mut cur, wt)?),
+            9u32 => {
+                let (s, e) = et_core.wire.read_len_range(buf, mut cur, wt)?
+                let sub: X11ForwardRequest = match move msg.x11 {
+                    .Some(prev) => move prev,
+                    .None => X11ForwardRequest {},
+                }
+                X11ForwardRequest.merge_from(mut sub, buf[s..e])?
+                msg.x11 = .Some(move sub)
+            }
+            1000u32 => msg.flowcontrol = .Some(et_core.wire.read_i32(buf, mut cur, wt)?),
+            _ => et_core.wire.skip_field(buf, mut cur, field, wt, 0u32)?,
+        }
+    }
+    msg
+}
+
+/// Decode an `InitialPayload`, preserving backward compatibility with pre-#935 et.rs clients
+/// that encoded `flowcontrol` as a varint on field 9 before field 9 became `X11ForwardRequest`.
+pub fn InitialPayload.decode_compat(buf: [u8]) -> InitialPayload fails { et_core.wire.WireError } {
+    let direct: Result<InitialPayload, et_core.wire.WireError> = try InitialPayload.decode(buf)
+    match move direct {
+        .Ok(payload) => return move payload,
+        .Err(orig_err) => {
+            let cur: et_core.wire.WireCursor = et_core.wire.WireCursor.new()
+            let filtered: Vec<u8> = Vec.with_capacity<u8>(buf.len)
+            let legacy_flowcontrol: Option<i32> = .None
+            let saw_legacy_tag9_varint: bool = false
+
+            while !cur.is_empty(buf) {
+                let field_start: u64 = cur.pos
+                let (field, wt) = et_core.wire.read_key(buf, mut cur)?
+                if field == 9u32 && wt == et_core.wire.WireType.Varint {
+                    let raw: u64 = et_core.wire.read_varint(buf, mut cur)?
+                    saw_legacy_tag9_varint = true
+                    let value: i32 = raw.to_i32()
+                    if FlowControlMode.from_i32(value).is_some() {
+                        legacy_flowcontrol = .Some(value)
+                    }
+                } else {
+                    et_core.wire.skip_field(buf, mut cur, field, wt, 0u32)?
+                    filtered.push_bytes(buf[field_start..cur.pos])
+                }
+            }
+
+            if !saw_legacy_tag9_varint {
+                fail orig_err
+            }
+
+            let payload: InitialPayload = InitialPayload.decode(filtered)?
+            if payload.flowcontrol.is_none() {
+                payload.flowcontrol = legacy_flowcontrol
+            }
+            payload
+        }
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct InitialResponse {
+    pub error: Option<str> = .None,
+    pub x11_ready: Option<bool> = .None,
+}
+
+pub fn InitialResponse.encode(m: InitialResponse) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    if m.error is .Some(v) { et_core.wire.encode_str_field(mut out, 1u32, v) }
+    if m.x11_ready is .Some(v) { et_core.wire.encode_bool_field(mut out, 2u32, v) }
+    out
+}
+
+pub fn InitialResponse.decode(buf: [u8]) -> InitialResponse fails { et_core.wire.WireError } {
+    let msg: InitialResponse = InitialResponse {}
+    let cur: et_core.wire.WireCursor = et_core.wire.WireCursor.new()
+    while !cur.is_empty(buf) {
+        let (field, wt) = et_core.wire.read_key(buf, mut cur)?
+        match field {
+            1u32 => msg.error = .Some(et_core.wire.read_str(buf, mut cur, wt)?),
+            2u32 => msg.x11_ready = .Some(et_core.wire.read_bool(buf, mut cur, wt)?),
+            _ => et_core.wire.skip_field(buf, mut cur, field, wt, 0u32)?,
+        }
+    }
+    msg
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct ConfigParams {
+    pub vlevel: Option<i32> = .None,
+    pub minloglevel: Option<i32> = .None,
+}
+
+pub fn ConfigParams.encode(m: ConfigParams) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    if m.vlevel is .Some(v) { et_core.wire.encode_i32_field(mut out, 1u32, v) }
+    if m.minloglevel is .Some(v) { et_core.wire.encode_i32_field(mut out, 2u32, v) }
+    out
+}
+
+pub fn ConfigParams.decode(buf: [u8]) -> ConfigParams fails { et_core.wire.WireError } {
+    let msg: ConfigParams = ConfigParams {}
+    let cur: et_core.wire.WireCursor = et_core.wire.WireCursor.new()
+    while !cur.is_empty(buf) {
+        let (field, wt) = et_core.wire.read_key(buf, mut cur)?
+        match field {
+            1u32 => msg.vlevel = .Some(et_core.wire.read_i32(buf, mut cur, wt)?),
+            2u32 => msg.minloglevel = .Some(et_core.wire.read_i32(buf, mut cur, wt)?),
+            _ => et_core.wire.skip_field(buf, mut cur, field, wt, 0u32)?,
+        }
+    }
+    msg
+}
+
+@derive(std.Eq, std.Show)
+pub struct TermInit {
+    pub environmentnames: Vec<str> = Vec.new<str>(),
+    pub environmentvalues: Vec<str> = Vec.new<str>(),
+    pub no_pty: Option<bool> = .None,
+    pub command: Option<str> = .None,
+    pub no_shell: Option<bool> = .None,
+    pub hadreversetunnels: Option<bool> = .None,
+    pub disconnect_timeout_seconds: Option<i32> = .None,
+    pub flowcontrol: Option<i32> = .None,
+}
+
+pub fn TermInit.encode(m: TermInit) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    let i: u64 = 0u64
+    while i < m.environmentnames.len() {
+        et_core.wire.encode_str_field(mut out, 1u32, m.environmentnames[i])
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < m.environmentvalues.len() {
+        et_core.wire.encode_str_field(mut out, 2u32, m.environmentvalues[j])
+        j += 1u64
+    }
+    if m.no_pty is .Some(v) { et_core.wire.encode_bool_field(mut out, 3u32, v) }
+    if m.command is .Some(v) { et_core.wire.encode_str_field(mut out, 4u32, v) }
+    if m.no_shell is .Some(v) { et_core.wire.encode_bool_field(mut out, 5u32, v) }
+    if m.hadreversetunnels is .Some(v) { et_core.wire.encode_bool_field(mut out, 6u32, v) }
+    if m.disconnect_timeout_seconds is .Some(v) { et_core.wire.encode_i32_field(mut out, 7u32, v) }
+    if m.flowcontrol is .Some(v) { et_core.wire.encode_i32_field(mut out, 8u32, v) }
+    out
+}
+
+pub fn TermInit.decode(buf: [u8]) -> TermInit fails { et_core.wire.WireError } {
+    let msg: TermInit = TermInit {}
+    let cur: et_core.wire.WireCursor = et_core.wire.WireCursor.new()
+    while !cur.is_empty(buf) {
+        let (field, wt) = et_core.wire.read_key(buf, mut cur)?
+        match field {
+            1u32 => msg.environmentnames.push(et_core.wire.read_str(buf, mut cur, wt)?),
+            2u32 => msg.environmentvalues.push(et_core.wire.read_str(buf, mut cur, wt)?),
+            3u32 => msg.no_pty = .Some(et_core.wire.read_bool(buf, mut cur, wt)?),
+            4u32 => msg.command = .Some(et_core.wire.read_str(buf, mut cur, wt)?),
+            5u32 => msg.no_shell = .Some(et_core.wire.read_bool(buf, mut cur, wt)?),
+            6u32 => msg.hadreversetunnels = .Some(et_core.wire.read_bool(buf, mut cur, wt)?),
+            7u32 => msg.disconnect_timeout_seconds = .Some(et_core.wire.read_i32(buf, mut cur, wt)?),
+            8u32 => msg.flowcontrol = .Some(et_core.wire.read_i32(buf, mut cur, wt)?),
+            _ => et_core.wire.skip_field(buf, mut cur, field, wt, 0u32)?,
+        }
+    }
+    msg
+}
+
+@derive(std.Eq, std.Show)
+pub struct TerminalUserInfo {
+    pub id: Option<str> = .None,
+    pub passkey: Option<str> = .None,
+    pub uid: Option<i64> = .None,
+    pub gid: Option<i64> = .None,
+    pub fd: Option<i64> = .None,
+    pub ptyactive: Option<bool> = .None,
+    pub hadreversetunnels: Option<bool> = .None,
+    pub disconnect_timeout_seconds: Option<i32> = .None,
+    pub supports_socket_connect: Option<bool> = .None,
+    pub upstream_router_stream: Option<bool> = .None,
+}
+
+pub fn TerminalUserInfo.encode(m: TerminalUserInfo) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    if m.id is .Some(v) { et_core.wire.encode_str_field(mut out, 1u32, v) }
+    if m.passkey is .Some(v) { et_core.wire.encode_str_field(mut out, 2u32, v) }
+    if m.uid is .Some(v) { et_core.wire.encode_i64_field(mut out, 3u32, v) }
+    if m.gid is .Some(v) { et_core.wire.encode_i64_field(mut out, 4u32, v) }
+    if m.fd is .Some(v) { et_core.wire.encode_i64_field(mut out, 5u32, v) }
+    if m.ptyactive is .Some(v) { et_core.wire.encode_bool_field(mut out, 6u32, v) }
+    if m.hadreversetunnels is .Some(v) { et_core.wire.encode_bool_field(mut out, 7u32, v) }
+    if m.disconnect_timeout_seconds is .Some(v) { et_core.wire.encode_i32_field(mut out, 8u32, v) }
+    if m.supports_socket_connect is .Some(v) { et_core.wire.encode_bool_field(mut out, 9u32, v) }
+    if m.upstream_router_stream is .Some(v) { et_core.wire.encode_bool_field(mut out, 1000u32, v) }
+    out
+}
+
+pub fn TerminalUserInfo.decode(buf: [u8]) -> TerminalUserInfo fails { et_core.wire.WireError } {
+    let msg: TerminalUserInfo = TerminalUserInfo {}
+    let cur: et_core.wire.WireCursor = et_core.wire.WireCursor.new()
+    while !cur.is_empty(buf) {
+        let (field, wt) = et_core.wire.read_key(buf, mut cur)?
+        match field {
+            1u32 => msg.id = .Some(et_core.wire.read_str(buf, mut cur, wt)?),
+            2u32 => msg.passkey = .Some(et_core.wire.read_str(buf, mut cur, wt)?),
+            3u32 => msg.uid = .Some(et_core.wire.read_i64(buf, mut cur, wt)?),
+            4u32 => msg.gid = .Some(et_core.wire.read_i64(buf, mut cur, wt)?),
+            5u32 => msg.fd = .Some(et_core.wire.read_i64(buf, mut cur, wt)?),
+            6u32 => msg.ptyactive = .Some(et_core.wire.read_bool(buf, mut cur, wt)?),
+            7u32 => msg.hadreversetunnels = .Some(et_core.wire.read_bool(buf, mut cur, wt)?),
+            8u32 => msg.disconnect_timeout_seconds = .Some(et_core.wire.read_i32(buf, mut cur, wt)?),
+            9u32 => msg.supports_socket_connect = .Some(et_core.wire.read_bool(buf, mut cur, wt)?),
+            1000u32 => msg.upstream_router_stream = .Some(et_core.wire.read_bool(buf, mut cur, wt)?),
+            _ => et_core.wire.skip_field(buf, mut cur, field, wt, 0u32)?,
+        }
+    }
+    msg
+}

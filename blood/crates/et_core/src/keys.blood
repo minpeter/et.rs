@@ -1,0 +1,111 @@
+/// Credential generation and validation matching EternalTerminal `genRandomAlphaNum`
+/// and the `id/passkey` format (16-char alphanumeric ID + 32-char raw-ASCII passkey).
+namespace et_core.keys
+
+pub const ID_LEN: u64 = 16u64
+pub const PASSKEY_LEN: u64 = 32u64
+
+priv const ALPHANUM: [u8; 62] = [
+    48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8,
+    65u8, 66u8, 67u8, 68u8, 69u8, 70u8, 71u8, 72u8, 73u8, 74u8,
+    75u8, 76u8, 77u8, 78u8, 79u8, 80u8, 81u8, 82u8, 83u8, 84u8,
+    85u8, 86u8, 87u8, 88u8, 89u8, 90u8,
+    97u8, 98u8, 99u8, 100u8, 101u8, 102u8, 103u8, 104u8, 105u8, 106u8,
+    107u8, 108u8, 109u8, 110u8, 111u8, 112u8, 113u8, 114u8, 115u8, 116u8,
+    117u8, 118u8, 119u8, 120u8, 121u8, 122u8,
+]
+
+@derive(std.Eq, std.Show)
+pub struct IdPasskey {
+    pub id: str,
+    pub passkey: str,
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn gen_alnum(len: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
+    while out.len() < len {
+        // Rejection-sample bytes < 248 (4 * 62) for an unbiased uniform alphabet draw.
+        let batch: Vec<u8> = std.sys.Random.bytes(64u64)?
+        let i: u64 = 0u64
+        while i < batch.len() && out.len() < len {
+            let b: u8 = batch[i]
+            if b < 248u8 {
+                out.push(ALPHANUM[(b % 62u8).to_u64()])
+            }
+            i += 1u64
+        }
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+    b.push_bytes(out)
+    b.into_str_lossy()
+}
+
+pub fn gen_id_passkey() -> IdPasskey needs { std.sys.Random } fails { std.os.Errno } {
+    let id: str = gen_alnum(ID_LEN)?
+    let passkey: str = gen_alnum(PASSKEY_LEN)?
+    IdPasskey { id, passkey }
+}
+
+pub fn passkey_to_key(passkey: str) -> Option<[u8; 32]> {
+    let raw: [u8] = passkey
+    if raw.len != PASSKEY_LEN {
+        return .None
+    }
+    let key: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < PASSKEY_LEN {
+        let b: u8 = raw[i]
+        if !is_ascii_alnum(b) {
+            return .None
+        }
+        key[i] = b
+        i += 1u64
+    }
+    .Some(key)
+}
+
+pub fn parse_id_passkey(s: str) -> Option<IdPasskey> {
+    let raw: [u8] = s
+    let slash: u64 = 0u64
+    let found: bool = false
+    while slash < raw.len {
+        if raw[slash] == 47u8 {
+            found = true
+            break
+        }
+        slash += 1u64
+    }
+    if !found || slash != ID_LEN {
+        return .None
+    }
+    let pk_start: u64 = slash + 1u64
+    if raw.len - pk_start != PASSKEY_LEN {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < ID_LEN {
+        if !is_ascii_alnum(raw[i]) {
+            return .None
+        }
+        i += 1u64
+    }
+    let j: u64 = pk_start
+    while j < raw.len {
+        if !is_ascii_alnum(raw[j]) {
+            return .None
+        }
+        j += 1u64
+    }
+    let id_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ID_LEN)
+    id_b.push_bytes(raw[0u64..ID_LEN])
+    let pk_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(PASSKEY_LEN)
+    pk_b.push_bytes(raw[pk_start..raw.len])
+    .Some(IdPasskey {
+        id: id_b.into_str_lossy(),
+        passkey: pk_b.into_str_lossy(),
+    })
+}

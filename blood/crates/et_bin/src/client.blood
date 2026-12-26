@@ -1,0 +1,2164 @@
+/// `et` client role implementation:
+/// - CLI parsing, `-V` (OpenSSH version), `-G` (full resolved SSH config dump), `--list`, `--attach`, `--kill`
+/// - Full OpenSSH `PROTOCOL.mux` v4 (`-M`, `-S`, `-O check|forward|cancel|stop|exit`, `ControlMaster`, `ControlPersist`)
+///   and `#819` local control (`--ctl`, `--ctl-socket`) + `-f` safe re-exec daemonization
+/// - Full `ssh -G` / `~/.ssh/config` resolution, `-o` session options, `SendEnv`/`SetEnv`, `--ssh-config` validation
+/// - SSH bootstrap (single-hop, `-j` jumphost with Windows path guard, `--winserver`/`--remote-shell` & automatic Windows shell probe)
+/// - Direct ET v6 connect (`ConnectRequest` -> challenge -> `InitialPayload` -> `InitialResponse`)
+/// - Automatic reconnect with exponential backoff + two-step `KeepaliveClock` RX-timeout dead-link detection
+/// - Raw TTY handling, `-e` escape char (`~.` / `~~`), `SIGWINCH`, `SIGHUP`, `#947` `POLLNVAL` probe/fallback
+/// - Port forwarding (`-L`, `-R`, `-D`, `-W`), `#828` stable SSH agent proxy symlink (`-A`, `--ssh-socket`), X11 (`-X`/`-Y`/`-x`)
+/// - Structured logging (`--logdir`, `--logtostdout`, `--silent`, `--verbose`), OSC title tracking, saved-session store
+namespace et_bin.client
+
+priv const CONNECT_TIMEOUT_MS: i32 = 10000i32
+priv const INITIAL_RESPONSE_TIMEOUT_NS: u64 = 15_000_000_000u64
+priv const STDIN_CHUNK_SIZE: u64 = 16384u64
+
+@derive(std.Eq)
+pub struct SessionParams {
+    pub host: str,
+    pub port: u16,
+    pub id: str,
+    pub passkey: str,
+    pub is_reattach: bool,
+    pub jumphost_mode: bool,
+    pub no_pty: bool,
+    pub no_shell: bool,
+    pub no_exit: bool = false,
+    pub command: Option<str>,
+    pub disconnect_timeout_seconds: Option<i32>,
+    pub flow_control: Option<i32>,
+    pub keepalive_secs: u32,
+    pub close_on_hangup: bool,
+    pub forward_ssh_agent: bool,
+    pub ssh_socket: Option<str> = .None,
+    pub agent_session_binds: Vec<Vec<u8>> = Vec.new<Vec<u8>>(),
+    pub forward_x11: bool,
+    pub trust_x11: bool,
+    pub local_forwards: Vec<et_cli.tunnel.PortForwardSourceRequest>,
+    pub reverse_forwards: Vec<et_cli.tunnel.PortForwardSourceRequest>,
+    pub dynamic_forwards: Vec<et_cli.tunnel.SocketEndpoint>,
+    pub stdio_forward: Option<et_cli.tunnel.SocketEndpoint>,
+    pub env_vars: Vec<(str, str)>,
+    pub saved_name: Option<str>,
+    pub saved_dir: str,
+    pub escape_byte: Option<u8> = .None,
+}
+
+@derive(std.Eq)
+pub struct RemoteMode {
+    pub bootstrap_shell: et_bin.bootstrap.RemoteShell,
+    pub terminal_shell: et_cli.client.RemoteShellKind,
+    pub terminal_path: Option<str>,
+}
+
+/// Resolve effective bootstrap shell (`Posix` vs `Cmd`), remote login shell (`Posix`, `Cmd`,
+/// `Powershell`), and remote binary path (`--terminal-path` > `--macserver` > `et.exe`).
+pub fn resolve_remote_mode(
+    args: et_cli.client.ClientArgs,
+    detected_shell: Option<et_bin.bootstrap.RemoteShell>,
+) -> RemoteMode {
+    let bootstrap_shell: et_bin.bootstrap.RemoteShell = if args.remote_is_windows() {
+        .Cmd
+    } else {
+        match detected_shell {
+            .Some(s) => s,
+            .None => .Posix,
+        }
+    }
+    let terminal_shell: et_cli.client.RemoteShellKind =
+        if args.remote_shell.is_some() || args.winserver {
+            args.effective_remote_shell()
+        } else {
+            match bootstrap_shell {
+                .Posix => .Posix,
+                .Cmd => .Cmd,
+            }
+        }
+    let terminal_path: Option<str> = match args.effective_terminal_path() {
+        .Some(p) => .Some(p),
+        .None => if bootstrap_shell == .Cmd { .Some("et.exe") } else { .None },
+    }
+    RemoteMode {
+        bootstrap_shell,
+        terminal_shell,
+        terminal_path,
+    }
+}
+
+/// Parse OpenSSH `-e` escape character (`"none"` disables; `"^X"` control byte; single ASCII char; default `'~'`).
+pub fn parse_escape_byte(spec: Option<str>) -> Option<u8> {
+    let .Some(raw) = spec else { return .Some(126u8) }
+    if raw.is_empty() || std.text.eq_ignore_ascii_case(raw, "none") {
+        return .None
+    }
+    if raw.len() == 1u64 {
+        return .Some(raw.byte(0u64))
+    }
+    if raw.len() == 2u64 && raw.byte(0u64) == 94u8 {
+        let ch: u8 = raw.byte(1u64)
+        if ch >= 64u8 && ch <= 95u8 {
+            return .Some(ch - 64u8)
+        }
+        if ch >= 97u8 && ch <= 122u8 {
+            return .Some(ch - 96u8)
+        }
+    }
+    .Some(126u8)
+}
+
+priv fn to_proto_endpoint(ep: et_cli.tunnel.SocketEndpoint) -> et_core.proto.SocketEndpoint {
+    et_core.proto.SocketEndpoint {
+        name: ep.name.clone(),
+        port: ep.port,
+    }
+}
+
+priv fn to_proto_pf_req(req: et_cli.tunnel.PortForwardSourceRequest) -> et_core.proto.PortForwardSourceRequest {
+    et_core.proto.PortForwardSourceRequest {
+        source: match req.source {
+            .Some(s) => .Some(to_proto_endpoint(s)),
+            .None => .None,
+        },
+        destination: match req.destination {
+            .Some(d) => .Some(to_proto_endpoint(d)),
+            .None => .None,
+        },
+        environmentvariable: req.environmentvariable.clone(),
+    }
+}
+
+/// Exponential backoff ladder matching `et.rs`: 50ms -> 100ms -> 200ms -> 500ms -> 1000ms cap.
+pub fn reconnect_backoff_ms(attempt: u32) -> u32 {
+    if attempt == 0u32 {
+        50u32
+    } else if attempt == 1u32 {
+        100u32
+    } else if attempt == 2u32 {
+        200u32
+    } else if attempt == 3u32 {
+        500u32
+    } else {
+        1000u32
+    }
+}
+
+priv fn parse_hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some(b - 48u8)
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some(b - 87u8)
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some(b - 55u8)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_hex_cookie(hex: str) -> Option<[u8; 16]> {
+    if hex.len() != 32u64 {
+        return .None
+    }
+    let out: [u8; 16] = [0u8; 16]
+    for i: u64 in 0u64..16u64 {
+        let .Some(hi) = parse_hex_nibble(hex.byte(i * 2u64)) else { return .None }
+        let .Some(lo) = parse_hex_nibble(hex.byte(i * 2u64 + 1u64)) else { return .None }
+        out[i] = (hi << 4u8) | lo
+    }
+    .Some(out)
+}
+
+priv fn setup_x11_forward(
+    trusted: bool,
+) -> Option<(et_net.x11.X11Forward, et_core.proto.X11ForwardRequest)> needs {
+    std.sys.Env,
+    std.sys.Random,
+    et_bin.sys.EtBinSys,
+    et_sys.posix.EtSys,
+} {
+    let .Some(display) = std.sys.Env.var("DISPLAY") else { return .None }
+    if display.is_empty() {
+        return .None
+    }
+    let .Some(colon) = et_cli.rfind_byte(display, 58u8) else { return .None }
+    let host_part: str = display[0u64..colon].clone()
+    let num_part: str = display[colon + 1u64..display.len()].clone()
+    let disp_str: str = num_part.clone()
+    let screen: u32 = 0u32
+    if et_cli.find_byte(num_part, 46u8) is .Some(dot) {
+        disp_str = num_part[0u64..dot].clone()
+        if et_cli.parse_u32_exact(num_part[dot + 1u64..num_part.len()].clone()) is .Some(sc) {
+            screen = sc
+        }
+    }
+    let .Some(disp_num) = et_cli.parse_u16_exact(disp_str) else { return .None }
+    let endpoint: et_core.proto.SocketEndpoint = if host_part.is_empty() || host_part == "unix" {
+        et_core.proto.SocketEndpoint {
+            name: .Some("/tmp/.X11-unix/X${disp_num}"),
+            port: .None,
+        }
+    } else {
+        et_core.proto.SocketEndpoint {
+            name: .Some(host_part),
+            port: .Some(6000i32 + disp_num.to_i32()),
+        }
+    }
+
+    let argv: Vec<str> = ["xauth", "list", display]
+    let out: et_bin.sys.CaptureOutput = match try et_bin.sys.run_command_capture(
+        argv,
+        .None,
+        3_000_000_000u64,
+        8192u64,
+    ) {
+        .Ok(o) => move o,
+        .Err(_) => return .None,
+    }
+    if out.exit_code != 0i32 {
+        return .None
+    }
+    let text: str = et_bin.sys.bytes_to_str_lossy(out.stdout)
+    let lines: Vec<str> = text.lines()
+    let local_cookie: Option<[u8; 16]> = .None
+    for i: u64 in 0u64..lines.len() {
+        let fields: Vec<str> = lines[i].split(" ")
+        let non_empty: Vec<str> = Vec.new<str>()
+        for j: u64 in 0u64..fields.len() {
+            let t: str = et_cli.trim_ascii(fields[j])
+            if !t.is_empty() {
+                non_empty.push(t)
+            }
+        }
+        if non_empty.len() >= 3u64 && non_empty[1u64] == "MIT-MAGIC-COOKIE-1" {
+            if parse_hex_cookie(non_empty[2u64]) is .Some(c) {
+                local_cookie = .Some(c)
+                break
+            }
+        }
+    }
+    let .Some(cookie) = local_cookie else { return .None }
+    let fwd: et_net.x11.X11Forward = match try et_net.x11.X11Forward.generate(
+        endpoint,
+        cookie,
+        screen.to_i32(),
+        trusted,
+    ) {
+        .Ok(f) => move f,
+        .Err(_) => return .None,
+    }
+    let proxy_vec: Vec<u8> = Vec.with_capacity<u8>(16u64)
+    for k: u64 in 0u64..16u64 {
+        proxy_vec.push(fwd.proxy_cookie[k])
+    }
+    let req: et_core.proto.X11ForwardRequest = et_core.proto.X11ForwardRequest {
+        destination: .Some(fwd.destination.clone()),
+        cookie: .Some(move proxy_vec),
+        screen: .Some(fwd.screen),
+    }
+    .Some((move fwd, move req))
+}
+
+priv fn connect_and_handshake(
+    host: str,
+    port: u16,
+    id: str,
+    key: [u8; 32],
+    want_reset_intent: bool,
+) -> (i32, et_core.proto.ConnectResponse) needs {
+    std.os.Libc,
+    et_sys.posix.EtSys,
+    et_sys.sodium.Sodium,
+    et_bin.sys.EtBinSys,
+} fails { et_bin.sys.MsgError } {
+    let attempt: u32 = 0u32
+    while attempt < 8u32 {
+        let fd: i32 = match try et_bin.sys.tcp_connect(host, port, CONNECT_TIMEOUT_MS) {
+            .Ok(f) => f,
+            .Err(e) => fail et_bin.sys.msg_err("could not connect to $host:$port (errno ${e.errno_code})"),
+        }
+        let dl: u64 = et_net.deadline_after(std.perf.now_ns(), et_net.handshake.HANDSHAKE_TIMEOUT_NS)
+        let hs_res: Result<et_core.proto.ConnectResponse, et_net.handshake.HandshakeError> =
+            try et_net.handshake.client_handshake(fd, id, key, want_reset_intent, dl)
+        match move hs_res {
+            .Ok(resp) => {
+                let st: i32 = match resp.status {
+                    .Some(s) => s,
+                    .None => 0i32,
+                }
+                if st == et_core.proto.ConnectStatus.RetryLater.to_i32() {
+                    et_sys.posix.close_quiet(fd)
+                    et_bin.sys.sleep_ms(reconnect_backoff_ms(attempt))
+                    attempt += 1u32
+                    continue
+                }
+                if st == et_core.proto.ConnectStatus.NewClient.to_i32()
+                    || st == et_core.proto.ConnectStatus.ReturningClient.to_i32()
+                {
+                    return (fd, move resp)
+                }
+                et_sys.posix.close_quiet(fd)
+                let err_detail: str = match resp.error {
+                    .Some(e) => e,
+                    .None => "handshake rejected (status $st)",
+                }
+                fail et_bin.sys.msg_err(err_detail)
+            }
+            .Err(e) => {
+                et_sys.posix.close_quiet(fd)
+                fail et_bin.sys.msg_err("ET handshake failed: ${std.text.show<et_net.handshake.HandshakeError>(e)}")
+            }
+        }
+    }
+    fail et_bin.sys.msg_err("server returned RETRY_LATER repeatedly")
+}
+
+priv fn vec_to_arr32(v: Vec<u8>) -> Option<[u8; 32]> {
+    if v.len() != 32u64 {
+        return .None
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out[i] = v[i]
+        i += 1u64
+    }
+    .Some(out)
+}
+
+priv fn send_winsize(
+    mut conn: et_net.connection.Connection,
+    tty_fd: i32,
+    id: str,
+) needs { std.os.Libc, et_sys.posix.EtSys, et_sys.sodium.Sodium, et_bin.sys.EtBinSys } {
+    let ws: et_bin.sys.WinSize = match et_bin.sys.tty_winsize(tty_fd) {
+        .Some(w) => w,
+        .None => return,
+    }
+    let ti: et_core.proto.TerminalInfo = et_core.proto.TerminalInfo {
+        id: .Some(id.clone()),
+        row: .Some(ws.rows.to_i32()),
+        column: .Some(ws.cols.to_i32()),
+        width: .Some(ws.xpixel.to_i32()),
+        height: .Some(ws.ypixel.to_i32()),
+        command: .None,
+        commandversion: .None,
+    }
+    let _w: Result<(), et_net.connection.ConnError> = try conn.write_packet(
+        et_core.proto.TerminalPacketType.TerminalInfo.to_u8(),
+        ti.encode(),
+    )
+}
+
+priv fn attempt_reconnect(
+    mut conn: et_net.connection.Connection,
+    host: str,
+    port: u16,
+    id: str,
+    key: [u8; 32],
+    sig_fd: i32,
+    close_on_hangup: bool,
+    agent_fwd: et_bin.agent_forward.AgentForward,
+) -> bool needs {
+    std.sys.Env,
+    std.sys.Random,
+    std.os.Libc,
+    et_sys.posix.EtSys,
+    et_sys.sodium.Sodium,
+    et_bin.sys.EtBinSys,
+} {
+    let attempt: u32 = 0u32
+    while true {
+        let flags: i32 = et_bin.sys.signals_take_flags()
+        if (flags & (et_bin.sys.SIG_FLAG_INT | et_bin.sys.SIG_FLAG_TERM)) != 0i32 {
+            return false
+        }
+        if close_on_hangup && (flags & et_bin.sys.SIG_FLAG_HUP) != 0i32 {
+            return false
+        }
+        let delay_ms: u32 = reconnect_backoff_ms(attempt)
+        if sig_fd >= 0i32 {
+            let fds: Vec<i32> = [sig_fd]
+            let evs: Vec<i16> = [et_bin.sys.POLL_IN]
+            let revs: Vec<i16> = [0i16]
+            let _p: Result<i32, et_bin.sys.BinSysError> =
+                try et_bin.sys.poll_many(fds, evs, mut revs, delay_ms.to_i32())
+        } else {
+            et_bin.sys.sleep_ms(delay_ms)
+        }
+        attempt += 1u32
+
+        let fd: i32 = match try et_bin.sys.tcp_connect(host, port, 5000i32) {
+            .Ok(f) => f,
+            .Err(_) => continue,
+        }
+        let dl: u64 = et_net.deadline_after(std.perf.now_ns(), et_net.handshake.HANDSHAKE_TIMEOUT_NS)
+        let hs_res: Result<et_core.proto.ConnectResponse, et_net.handshake.HandshakeError> =
+            try et_net.handshake.client_handshake(fd, id, key, false, dl)
+        match move hs_res {
+            .Ok(resp) => {
+                let st: i32 = match resp.status {
+                    .Some(s) => s,
+                    .None => 0i32,
+                }
+                if st == et_core.proto.ConnectStatus.InvalidKey.to_i32()
+                    || st == et_core.proto.ConnectStatus.MismatchedProtocol.to_i32()
+                    || st == et_core.proto.ConnectStatus.NewClient.to_i32()
+                {
+                    et_sys.posix.close_quiet(fd)
+                    return false
+                }
+                if st == et_core.proto.ConnectStatus.ReturningClient.to_i32() {
+                    let owned_fd: std.os.Fd = std.os.from_raw(fd)
+                    if (try conn.recover_with_exchange(
+                        move owned_fd,
+                        10_000_000_000u64,
+                        et_net.connection.RecoveryExchange.client(.None),
+                    )).is_ok() {
+                        let _ar: Result<(), et_bin.sys.MsgError> = try agent_fwd.refresh()
+                        return true
+                    }
+                } else {
+                    et_sys.posix.close_quiet(fd)
+                }
+            }
+            .Err(_) => {
+                et_sys.posix.close_quiet(fd)
+            }
+        }
+    }
+    false
+}
+
+/// Establish ET v6 connection, perform InitialPayload / reattach reset, setup `#828`
+/// agent proxy symlink, X11 forward, and bind local/SOCKS/stdio forwarders.
+priv fn establish_session(
+    params: SessionParams,
+    input_fd_in: i32,
+) -> (
+    et_net.connection.Connection,
+    et_net.forward.ForwardEngine,
+    et_bin.agent_forward.AgentForward,
+    [u8; 32],
+) needs {
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Env,
+    std.os.Libc,
+    et_sys.posix.EtSys,
+    et_sys.sodium.Sodium,
+    et_bin.sys.EtBinSys,
+} fails { et_bin.sys.MsgError } {
+    let .Some(key) = et_core.keys.passkey_to_key(params.passkey) else {
+        fail et_bin.sys.msg_err("invalid passkey")
+    }
+
+    // Prepare #828 stable agent proxy symlink before connecting (new session).
+    let agent_fwd: et_bin.agent_forward.AgentForward =
+        if params.forward_ssh_agent && !params.is_reattach {
+            et_bin.agent_forward.AgentForward.prepare(params.id, params.ssh_socket)?
+        } else {
+            et_bin.agent_forward.AgentForward.inactive()
+        }
+
+    let hs_pair: (i32, et_core.proto.ConnectResponse) =
+        match try connect_and_handshake(params.host, params.port, params.id, key, params.is_reattach) {
+            .Ok(pair) => move pair,
+            .Err(e) => {
+                agent_fwd.cleanup_if_unestablished()
+                fail e
+            }
+        }
+    let fd: i32 = hs_pair.0
+    let hs_resp: et_core.proto.ConnectResponse = hs_pair.1
+
+    let conn: et_net.connection.Connection = et_net.connection.Connection.new_client_raw(fd, key)
+    let st: i32 = match hs_resp.status {
+        .Some(s) => s,
+        .None => 0i32,
+    }
+    let reset_req: bool = match hs_resp.reset_required {
+        .Some(v) => v,
+        .None => false,
+    }
+
+    let forwarder: et_net.forward.ForwardEngine = match try et_net.forward.ForwardEngine.new() {
+        .Ok(fe) => move fe,
+        .Err(_) => {
+            agent_fwd.cleanup_if_unestablished()
+            conn.close()
+            fail et_bin.sys.msg_err("could not initialize port forward engine")
+        }
+    }
+
+    let proto_rev: Vec<et_core.proto.PortForwardSourceRequest> = Vec.new<et_core.proto.PortForwardSourceRequest>()
+    for i: u64 in 0u64..params.reverse_forwards.len() {
+        proto_rev.push(to_proto_pf_req(params.reverse_forwards[i]))
+    }
+    if agent_fwd.active {
+        if params.agent_session_binds.len() > 0u64 {
+            forwarder.set_agent_session_binds(
+                agent_fwd.socket_path.clone(),
+                params.agent_session_binds,
+            )
+        }
+        proto_rev.push(et_core.proto.PortForwardSourceRequest {
+            source: .None,
+            destination: .Some(et_core.proto.SocketEndpoint {
+                name: .Some(agent_fwd.socket_path.clone()),
+                port: .None,
+            }),
+            environmentvariable: .Some("SSH_AUTH_SOCK"),
+        })
+    }
+
+    let x11_req: Option<et_core.proto.X11ForwardRequest> = .None
+    if params.forward_x11 {
+        if setup_x11_forward(params.trust_x11) is .Some((x11_fwd, req)) {
+            forwarder.set_x11_forward(x11_fwd)
+            x11_req = .Some(move req)
+        }
+    }
+
+    if st == et_core.proto.ConnectStatus.NewClient.to_i32() {
+        let init_payload: et_core.proto.InitialPayload = et_core.proto.InitialPayload {
+            jumphost: if params.jumphost_mode { .Some(true) } else { .None },
+            reversetunnels: move proto_rev,
+            environmentvariables: params.env_vars.clone(),
+            no_pty: if params.no_pty { .Some(true) } else { .None },
+            command: if params.no_pty { params.command.clone() } else { .None },
+            supports_exit_status: .Some(true),
+            no_shell: if params.no_shell { .Some(true) } else { .None },
+            disconnect_timeout_seconds: params.disconnect_timeout_seconds,
+            x11: move x11_req,
+            flowcontrol: params.flow_control,
+        }
+        let init_pkt: et_core.packet.Packet =
+            et_net.handshake.encode_initial_payload_packet(init_payload)
+        if (try conn.write_packet_live(init_pkt.header(), init_pkt.payload())).is_err() {
+            agent_fwd.cleanup_if_unestablished()
+            forwarder.close()
+            conn.close()
+            fail et_bin.sys.msg_err("failed sending InitialPayload")
+        }
+        let resp_dl: u64 = et_net.deadline_after(std.perf.now_ns(), INITIAL_RESPONSE_TIMEOUT_NS)
+        let resp_pkt: et_core.packet.Packet = match try conn.read_packet_until(resp_dl) {
+            .Ok(p) => move p,
+            .Err(_) => {
+                agent_fwd.cleanup_if_unestablished()
+                forwarder.close()
+                conn.close()
+                fail et_bin.sys.msg_err("failed reading InitialResponse")
+            }
+        }
+        let init_resp: et_core.proto.InitialResponse =
+            match try et_net.handshake.decode_initial_response_packet(resp_pkt) {
+                .Ok(r) => move r,
+                .Err(_) => {
+                    agent_fwd.cleanup_if_unestablished()
+                    forwarder.close()
+                    conn.close()
+                    fail et_bin.sys.msg_err("malformed InitialResponse from server")
+                }
+            }
+        if init_resp.error is .Some(err_msg) {
+            if !err_msg.is_empty() {
+                agent_fwd.cleanup_if_unestablished()
+                forwarder.close()
+                conn.close()
+                fail et_bin.sys.msg_err("remote session error: $err_msg")
+            }
+        }
+    } else if reset_req {
+        let salt_vec: Vec<u8> = match hs_resp.reset_salt {
+            .Some(s) => move s,
+            .None => Vec.new<u8>(),
+        }
+        let salt_arr: Option<[u8; 32]> = vec_to_arr32(salt_vec)
+        if (try conn.establish_reset(
+            10_000_000_000u64,
+            et_net.connection.RecoveryExchange.client(salt_arr),
+        )).is_err() {
+            agent_fwd.cleanup_if_unestablished()
+            forwarder.close()
+            conn.close()
+            fail et_bin.sys.msg_err("failed reattach epoch reset")
+        }
+    }
+
+    // Session is now authenticated and established.
+    if params.is_reattach {
+        if (try et_bin.agent_forward.AgentForward.attach(params.id)) is .Ok(att_af) {
+            agent_fwd = move att_af
+        }
+    } else {
+        agent_fwd.mark_established()
+    }
+
+    for i: u64 in 0u64..params.local_forwards.len() {
+        let req: et_cli.tunnel.PortForwardSourceRequest = params.local_forwards[i]
+        if req.source is .Some(src) {
+            if req.destination is .Some(dst) {
+                if (try forwarder.add_listener(to_proto_endpoint(src), to_proto_endpoint(dst))).is_err() {
+                    forwarder.close()
+                    conn.close()
+                    fail et_bin.sys.msg_err("failed to bind local forward listener")
+                }
+            }
+        }
+    }
+    for i: u64 in 0u64..params.dynamic_forwards.len() {
+        if (try forwarder.add_socks_listener(to_proto_endpoint(params.dynamic_forwards[i]))).is_err() {
+            forwarder.close()
+            conn.close()
+            fail et_bin.sys.msg_err("failed to bind dynamic SOCKS listener")
+        }
+    }
+    if params.stdio_forward is .Some(stdio_dst) {
+        if (try et_sys.posix.dup(input_fd_in)) is .Ok(dup_fd) {
+            let owned_in: std.os.Fd = std.os.from_raw(dup_fd)
+            let _af: Result<i32, et_net.forward.ForwardError> =
+                try forwarder.attach_source_fd(move owned_in, to_proto_endpoint(stdio_dst))
+        }
+    }
+    forwarder.set_peer_connected(true)
+    (move conn, move forwarder, move agent_fwd, key)
+}
+
+priv fn compact_client_out(mut q: Vec<u8>, off: u64) -> u64 {
+    if off >= q.len() {
+        q.clear()
+        return 0u64
+    }
+    if off >= 65_536u64 {
+        let rem: u64 = q.len() - off
+        let next: Vec<u8> = Vec.with_capacity<u8>(rem)
+        let v: [u8] = q.view_of()
+        next.push_bytes(v[off..q.len()])
+        q = move next
+        return 0u64
+    }
+    off
+}
+
+priv fn flush_client_out_nb(
+    fd: i32,
+    mut q: Vec<u8>,
+    off_in: u64,
+) -> u64 needs { et_sys.posix.EtSys } {
+    let off: u64 = off_in
+    while off < q.len() {
+        let v: [u8] = q.view_of()
+        match try et_sys.posix.write_raw(fd, v[off..q.len()]) {
+            .Ok(0u64) => {
+                q.clear()
+                return 0u64
+            }
+            .Ok(w) => off += w,
+            .Err(e) => {
+                if e.errno_code == 4i32 {
+                    continue
+                }
+                if e.errno_code == 11i32 || e.errno_code == 35i32 {
+                    break
+                }
+                q.clear()
+                return 0u64
+            }
+        }
+    }
+    compact_client_out(mut q, off)
+}
+
+priv fn pump_client_tx(
+    mut conn: et_net.connection.Connection,
+    mut pending_tx: std.VecDeque<et_core.packet.Packet>,
+) -> bool needs { std.os.Libc, et_sys.posix.EtSys, et_sys.sodium.Sodium } {
+    if !conn.connected() {
+        return false
+    }
+    if conn.write_pending() {
+        match try conn.advance_write() {
+            .Ok(true) => {}
+            .Ok(false) => {
+                if conn.pending_write_deadline() is .Some(dl) {
+                    if std.perf.now_ns() >= dl {
+                        conn.disconnect()
+                        return true
+                    }
+                }
+                return false
+            }
+            .Err(_) => {
+                conn.disconnect()
+                return true
+            }
+        }
+    }
+    let sent: u64 = 0u64
+    while sent < 32u64 && !conn.write_pending() && conn.connected() {
+        let .Some(pkt) = pending_tx.pop_front() else { break }
+        match try conn.start_write_packet_owned_unprobed(pkt.header(), pkt.payload()) {
+            .Ok(true) => sent += 1u64,
+            .Ok(false) => break,
+            .Err(.BeforeReplay { err: _ }) => {
+                pending_tx.push_front(move pkt)
+                conn.disconnect()
+                return true
+            }
+            .Err(.ReplayOwned { err: _ }) => {
+                conn.disconnect()
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Core ET v6 connected client loop (shared by CLI `et` and in-process E2E tests).
+pub fn run_connected_session(
+    params: SessionParams,
+    input_fd_in: i32,
+    stdout_fd: i32,
+    stderr_fd: i32,
+    allow_raw_tty: bool,
+) -> i32 needs {
+    std.sys.Net,
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Env,
+    std.os.Libc,
+    et_sys.posix.EtSys,
+    et_sys.sodium.Sodium,
+    et_bin.sys.EtBinSys,
+} fails { et_bin.sys.MsgError } {
+    let (conn, forwarder, agent_fwd, key): (
+        et_net.connection.Connection,
+        et_net.forward.ForwardEngine,
+        et_bin.agent_forward.AgentForward,
+        [u8; 32],
+    ) = establish_session(params, input_fd_in)?
+
+    // Detach background `-f` child after auth/handshake, then signal parent ready.
+    et_bin.local_daemon.detach()
+    let _rd: Result<(), et_bin.sys.MsgError> = try et_bin.local_daemon.ready()
+
+    // #947 POLLNVAL probe & fallback on stdin.
+    let input_fd: i32 = input_fd_in
+    let stdin_active: bool = !params.no_shell && params.stdio_forward.is_none()
+    if stdin_active {
+        let stdin_nval: bool = match try et_sys.posix.poll_nval_probe(input_fd) {
+            .Ok(b) => b,
+            .Err(_) => true,
+        }
+        if stdin_nval {
+            let stdout_nval: bool = match try et_sys.posix.poll_nval_probe(stdout_fd) {
+                .Ok(b) => b,
+                .Err(_) => true,
+            }
+            if et_sys.posix.isatty(stdout_fd) && et_sys.posix.fd_is_readable(stdout_fd) && !stdout_nval {
+                input_fd = stdout_fd
+            } else {
+                stdin_active = false
+            }
+        }
+    }
+
+    let interactive_tty: bool = allow_raw_tty && !params.no_pty && !params.no_shell && stdin_active && et_sys.posix.isatty(input_fd)
+    let raw_state: et_bin.sys.RawTermState = if interactive_tty {
+        et_bin.sys.tty_enter_raw(input_fd)
+    } else {
+        et_bin.sys.RawTermState { fd: input_fd, active: false, saved: Vec.new<u8>() }
+    }
+    let sig_fd: i32 = match try et_bin.sys.signals_init(et_bin.sys.SignalMask {
+        int_term: !interactive_tty,
+        winch: interactive_tty,
+        hup: params.close_on_hangup,
+    }) {
+        .Ok(sfd) => sfd,
+        .Err(_) => -1i32,
+    }
+    if interactive_tty {
+        send_winsize(mut conn, input_fd, params.id)
+    }
+
+    let pending_tx: std.VecDeque<et_core.packet.Packet> = std.VecDeque.new<et_core.packet.Packet>()
+    let stdout_q: Vec<u8> = Vec.new<u8>()
+    let stdout_off: u64 = 0u64
+    let stderr_q: Vec<u8> = Vec.new<u8>()
+    let stderr_off: u64 = 0u64
+
+    // In PTY mode with `-c <cmd>` or positional command, inject `<cmd>; exit\n`
+    // (or `<cmd>\n` with `--no-exit`) into the remote login PTY shell.
+    if !params.no_pty && !params.no_shell && !params.is_reattach {
+        if params.command is .Some(cmd_text) {
+            if !cmd_text.is_empty() {
+                let line: str = if params.no_exit {
+                    "$cmd_text\n"
+                } else {
+                    "$cmd_text; exit\n"
+                }
+                let cmd_buf: et_core.proto.TerminalBuffer = et_core.proto.TerminalBuffer {
+                    buffer: .Some(std.bytes.of_str(line)),
+                    is_stderr: .None,
+                }
+                pending_tx.push_back(et_core.packet.Packet.new(
+                    et_core.proto.TerminalPacketType.TerminalBuffer.to_u8(),
+                    cmd_buf.encode(),
+                ))
+            }
+        }
+    }
+
+    let has_tracker: bool = params.saved_name.is_some()
+    let tracker_name: str = match params.saved_name {
+        .Some(sname) => sname.clone(),
+        .None => "",
+    }
+    let tracker: et_bin.session_store.TitleTracker =
+        et_bin.session_store.TitleTracker.new(params.saved_dir, tracker_name, params.id)
+
+    let clock: et_bin.keepalive_clock.KeepaliveClock =
+        et_bin.keepalive_clock.KeepaliveClock.new(params.keepalive_secs, std.perf.now_ns())
+    let exit_code: i32 = 0i32
+    let remote_ended: bool = false
+    let running: bool = true
+    let scratch: Vec<u8> = Vec.filled<u8>(STDIN_CHUNK_SIZE, 0u8)
+    let esc_at_bol: bool = true
+    let esc_pending: bool = false
+
+    if stdin_active {
+        let _nb: Result<(), et_sys.posix.SysError> = try et_sys.posix.set_nonblock_raw(input_fd, true)
+    }
+    let nb_out: bool = !interactive_tty
+    if nb_out {
+        let _nbo: Result<(), et_sys.posix.SysError> = try et_sys.posix.set_nonblock_raw(stdout_fd, true)
+        let _nbe: Result<(), et_sys.posix.SysError> = try et_sys.posix.set_nonblock_raw(stderr_fd, true)
+    }
+
+    while running {
+        // 1. Poll forwarding engine non-blocking and queue outbound forward packets.
+        let _fp: Result<u64, et_net.forward.ForwardError> = try forwarder.poll_once(.Some(0u64))
+        while forwarder.pop_outbound() is .Some(fpkt) {
+            pending_tx.push_back(move fpkt)
+        }
+
+        // 2. Check signals (SIGWINCH, SIGHUP, SIGINT/SIGTERM).
+        let sflags: i32 = et_bin.sys.signals_take_flags()
+        if interactive_tty && (sflags & et_bin.sys.SIG_FLAG_WINCH) != 0i32 {
+            if et_bin.sys.tty_winsize(input_fd) is .Some(ws) {
+                let info: et_core.proto.TerminalInfo = et_core.proto.TerminalInfo {
+                    id: .Some(params.id.clone()),
+                    row: .Some(ws.rows.to_i32()),
+                    column: .Some(ws.cols.to_i32()),
+                    width: .Some(ws.xpixel.to_i32()),
+                    height: .Some(ws.ypixel.to_i32()),
+                    command: .None,
+                    commandversion: .None,
+                }
+                pending_tx.push_back(et_core.packet.Packet.new(
+                    et_core.proto.TerminalPacketType.TerminalInfo.to_u8(),
+                    info.encode(),
+                ))
+            }
+        }
+        if params.close_on_hangup && (sflags & et_bin.sys.SIG_FLAG_HUP) != 0i32 {
+            let _tc: Result<(), et_net.connection.ConnError> = try conn.write_packet(
+                et_core.proto.TerminalPacketType.TerminalClose.to_u8(),
+                Vec.new<u8>(),
+            )
+            running = false
+            break
+        }
+        if !interactive_tty && (sflags & (et_bin.sys.SIG_FLAG_INT | et_bin.sys.SIG_FLAG_TERM)) != 0i32 {
+            running = false
+            break
+        }
+
+        // 3. Keepalive ACK & 2-step probe/dead-link verdict (`KeepaliveClock`).
+        let now_ns: u64 = std.perf.now_ns()
+        if conn.next_keepalive_ack(et_core.keepalive.AckSide.Initiator, false) is .Some(ack_bytes) {
+            let av: Vec<u8> = Vec.with_capacity<u8>(8u64)
+            av.push_bytes(ack_bytes)
+            pending_tx.push_front(et_core.packet.Packet.new(
+                et_core.proto.TerminalPacketType.KeepAlive.to_u8(),
+                move av,
+            ))
+        } else if clock.probe_due(now_ns) {
+            let ack: [u8; 8] = conn.keepalive_ack()
+            let av: Vec<u8> = Vec.with_capacity<u8>(8u64)
+            av.push_bytes(ack)
+            pending_tx.push_front(et_core.packet.Packet.new(
+                et_core.proto.TerminalPacketType.KeepAlive.to_u8(),
+                move av,
+            ))
+            clock.probe_sent(now_ns)
+        }
+        if clock.dead(now_ns, true) {
+            conn.disconnect()
+        }
+
+        // Flush non-blocking TX and local stdout/stderr before polling.
+        let need_reconnect: bool = pump_client_tx(mut conn, mut pending_tx)
+        if nb_out {
+            if stdout_off < stdout_q.len() {
+                stdout_off = flush_client_out_nb(stdout_fd, mut stdout_q, stdout_off)
+            }
+            if stderr_off < stderr_q.len() {
+                stderr_off = flush_client_out_nb(stderr_fd, mut stderr_q, stderr_off)
+            }
+        }
+
+        if need_reconnect || !conn.connected() {
+            if remote_ended {
+                running = false
+                break
+            }
+            forwarder.set_peer_connected(false)
+            if !attempt_reconnect(
+                mut conn,
+                params.host,
+                params.port,
+                params.id,
+                key,
+                sig_fd,
+                params.close_on_hangup,
+                agent_fwd,
+            ) {
+                if exit_code == 0i32 {
+                    exit_code = 1i32
+                }
+                running = false
+                break
+            }
+            clock.alive(std.perf.now_ns())
+            forwarder.set_peer_connected(true)
+            if interactive_tty {
+                send_winsize(mut conn, input_fd, params.id)
+            }
+            if params.saved_name is .Some(sname) {
+                et_bin.session_store.touch_in_dir(params.saved_dir, sname, params.id, et_bin.sys.unix_secs())
+            }
+            continue
+        }
+
+        // 4. Poll ET socket, stdin (under backpressure), local stdout/stderr, and signal pipe.
+        let conn_fd: i32 = conn.raw_fd()
+        let out_backlog: u64 = (stdout_q.len() - stdout_off) + (stderr_q.len() - stderr_off)
+        let want_conn_in: bool = !nb_out || out_backlog < 262_144u64
+        let want_conn_out: bool = conn.write_pending() || !pending_tx.is_empty()
+        let conn_ev: i16 = (if want_conn_in { et_bin.sys.POLL_IN } else { 0i16 })
+            | (if want_conn_out { et_bin.sys.POLL_OUT } else { 0i16 })
+        let has_buffered: bool = want_conn_in && conn.has_buffered_read()
+        let watch_stdin: bool = stdin_active && pending_tx.len() < 32u64
+        let watch_stdout: bool = nb_out && stdout_off < stdout_q.len()
+        let watch_stderr: bool = nb_out && stderr_off < stderr_q.len()
+
+        let fds: Vec<i32> = [
+            if conn_fd >= 0i32 && conn_ev != 0i16 { conn_fd } else { -1i32 },
+            if watch_stdin { input_fd } else { -1i32 },
+            sig_fd,
+            if watch_stdout { stdout_fd } else { -1i32 },
+            if watch_stderr { stderr_fd } else { -1i32 },
+        ]
+        let evs: Vec<i16> = [
+            conn_ev,
+            et_bin.sys.POLL_IN,
+            et_bin.sys.POLL_IN,
+            et_bin.sys.POLL_OUT,
+            et_bin.sys.POLL_OUT,
+        ]
+        let revs: Vec<i16> = [0i16, 0i16, 0i16, 0i16, 0i16]
+        let poll_ms: i32 = if has_buffered
+            || forwarder.has_outbound()
+            || (!pending_tx.is_empty() && !conn.write_pending())
+            || !conn.connected()
+        {
+            0i32
+        } else {
+            clock.poll_timeout_ms(
+                now_ns,
+                et_bin.keepalive_clock.PollMode { reading: true, can_probe: true },
+                20i32,
+            )
+        }
+        let pr: Result<i32, et_bin.sys.BinSysError> =
+            try et_bin.sys.poll_many(fds, evs, mut revs, poll_ms)
+        if pr.is_err() {
+            continue
+        }
+
+        // Defensive #947 POLLNVAL disable during runtime loop.
+        if watch_stdin && (revs[1u64] & et_bin.sys.POLL_NVAL) != 0i16 {
+            stdin_active = false
+        }
+
+        // Flush local stdout/stderr if writable.
+        if nb_out {
+            if revs[3u64] != 0i16 && stdout_off < stdout_q.len() {
+                stdout_off = flush_client_out_nb(stdout_fd, mut stdout_q, stdout_off)
+            }
+            if revs[4u64] != 0i16 && stderr_off < stderr_q.len() {
+                stderr_off = flush_client_out_nb(stderr_fd, mut stderr_q, stderr_off)
+            }
+        }
+
+        // Advance outbound encrypted TX if socket is writable.
+        if (revs[0u64] & et_bin.sys.POLL_OUT) != 0i16 {
+            if pump_client_tx(mut conn, mut pending_tx) {
+                need_reconnect = true
+            }
+        }
+
+        // 5. Read inbound ET packets (bounded burst so TX/stdin interleave cleanly).
+        if !need_reconnect
+            && conn_fd >= 0i32
+            && want_conn_in
+            && ((revs[0u64] & (et_bin.sys.POLL_IN | et_bin.sys.POLL_HUP | et_bin.sys.POLL_ERR)) != 0i16 || has_buffered)
+        {
+            let rx_count: u64 = 0u64
+            while rx_count < 32u64 && (!nb_out || ((stdout_q.len() - stdout_off) + (stderr_q.len() - stderr_off)) < 262_144u64) {
+                let rd: Result<Option<et_core.packet.Packet>, et_net.connection.ConnError> =
+                    try conn.try_read_packet()
+                match move rd {
+                    .Ok(.Some(pkt)) => {
+                        rx_count += 1u64
+                        clock.alive(std.perf.now_ns())
+                        let hdr: u8 = pkt.header()
+                        if hdr == et_core.proto.TerminalPacketType.TerminalBuffer.to_u8() {
+                            if (try et_core.proto.TerminalBuffer.decode(pkt.payload())) is .Ok(tb) {
+                                if tb.buffer is .Some(data) {
+                                    let is_err: bool = tb.is_stderr == .Some(true)
+                                    if nb_out {
+                                        if is_err {
+                                            stderr_q.push_bytes(data)
+                                            stderr_off = flush_client_out_nb(stderr_fd, mut stderr_q, stderr_off)
+                                        } else {
+                                            stdout_q.push_bytes(data)
+                                            stdout_off = flush_client_out_nb(stdout_fd, mut stdout_q, stdout_off)
+                                        }
+                                    } else {
+                                        let target_fd: i32 = if is_err { stderr_fd } else { stdout_fd }
+                                        let _w: Result<(), et_sys.posix.SysError> =
+                                            try et_bin.sys.write_all_fd(target_fd, data)
+                                    }
+                                    if !is_err && has_tracker {
+                                        tracker.observe(data, std.perf.now_ns(), et_bin.sys.unix_secs())
+                                    }
+                                }
+                            }
+                        } else if hdr == et_core.proto.TerminalPacketType.TerminalExitStatus.to_u8() {
+                            if (try et_core.proto.TerminalExitStatus.decode(pkt.payload())) is .Ok(es) {
+                                exit_code = match es.exitcode {
+                                    .Some(c) => c,
+                                    .None => 0i32,
+                                }
+                            }
+                            remote_ended = true
+                        } else if hdr == et_core.proto.TerminalPacketType.TerminalClose.to_u8() {
+                            remote_ended = true
+                            running = false
+                            break
+                        } else if hdr == et_core.proto.TerminalPacketType.KeepAlive.to_u8() {
+                            if et_core.keepalive.decode_ack(pkt.payload()) is .Some(seq) {
+                                conn.acknowledge_delivery(seq)
+                            }
+                        } else if hdr == et_core.proto.TerminalPacketType.PortForwardDestinationRequest.to_u8()
+                            || hdr == et_core.proto.TerminalPacketType.PortForwardDestinationResponse.to_u8()
+                            || hdr == et_core.proto.TerminalPacketType.PortForwardData.to_u8()
+                        {
+                            let _hp: Result<bool, et_net.forward.ForwardError> =
+                                try forwarder.handle_packet(pkt)
+                        }
+                    }
+                    .Ok(.None) => break,
+                    .Err(_) => {
+                        if remote_ended {
+                            running = false
+                        } else {
+                            need_reconnect = true
+                        }
+                        break
+                    }
+                }
+            }
+        }
+
+        if !running {
+            break
+        }
+
+        if need_reconnect || !conn.connected() {
+            if remote_ended {
+                running = false
+                break
+            }
+            forwarder.set_peer_connected(false)
+            if !attempt_reconnect(
+                mut conn,
+                params.host,
+                params.port,
+                params.id,
+                key,
+                sig_fd,
+                params.close_on_hangup,
+                agent_fwd,
+            ) {
+                if exit_code == 0i32 {
+                    exit_code = 1i32
+                }
+                running = false
+                break
+            }
+            clock.alive(std.perf.now_ns())
+            forwarder.set_peer_connected(true)
+            if interactive_tty {
+                send_winsize(mut conn, input_fd, params.id)
+            }
+            if params.saved_name is .Some(sname) {
+                et_bin.session_store.touch_in_dir(params.saved_dir, sname, params.id, et_bin.sys.unix_secs())
+            }
+            continue
+        }
+
+        // 6. Read local stdin (bounded burst) and enqueue as TerminalBuffer.
+        if watch_stdin && revs[1u64] != 0i16 {
+            let chunks: u64 = 0u64
+            while chunks < 16u64 && stdin_active && pending_tx.len() < 32u64 {
+                let rr: Result<u64, et_sys.posix.SysError> =
+                    try et_sys.posix.read_raw(input_fd, mut scratch.items.slice_mut(0u64, STDIN_CHUNK_SIZE))
+                match rr {
+                    .Ok(0u64) => {
+                        stdin_active = false
+                        if params.no_pty {
+                            // Empty TerminalBuffer signals stdin EOF to pipe-mode remote process
+                            // without terminating the remote session early (matching et.rs).
+                            let eof_buf: et_core.proto.TerminalBuffer = et_core.proto.TerminalBuffer {
+                                buffer: .Some(Vec.new<u8>()),
+                                is_stderr: .None,
+                            }
+                            pending_tx.push_back(et_core.packet.Packet.new(
+                                et_core.proto.TerminalPacketType.TerminalBuffer.to_u8(),
+                                eof_buf.encode(),
+                            ))
+                        }
+                        break
+                    }
+                    .Ok(n) => {
+                        chunks += 1u64
+                        let v: [u8] = scratch.view_of()
+                        let data: Vec<u8> = Vec.with_capacity<u8>(n)
+                        let esc_disconnect: bool = false
+                        if interactive_tty && params.escape_byte is .Some(eb) {
+                            for k: u64 in 0u64..n {
+                                let b: u8 = v[k]
+                                if esc_pending {
+                                    esc_pending = false
+                                    if b == 46u8 {
+                                        esc_disconnect = true
+                                        break
+                                    } else if b == eb {
+                                        data.push(eb)
+                                        esc_at_bol = false
+                                    } else {
+                                        data.push(eb)
+                                        data.push(b)
+                                        esc_at_bol = b == 13u8 || b == 10u8
+                                    }
+                                } else if esc_at_bol && b == eb {
+                                    esc_pending = true
+                                } else {
+                                    data.push(b)
+                                    esc_at_bol = b == 13u8 || b == 10u8
+                                }
+                            }
+                        } else {
+                            data.push_bytes(v[0u64..n])
+                        }
+                        if data.len() > 0u64 {
+                            let tb: et_core.proto.TerminalBuffer = et_core.proto.TerminalBuffer {
+                                buffer: .Some(move data),
+                                is_stderr: .None,
+                            }
+                            pending_tx.push_back(et_core.packet.Packet.new(
+                                et_core.proto.TerminalPacketType.TerminalBuffer.to_u8(),
+                                tb.encode(),
+                            ))
+                        }
+                        if esc_disconnect {
+                            running = false
+                            break
+                        }
+                    }
+                    .Err(e) => {
+                        if e.errno_code == 4i32 {
+                            continue
+                        }
+                        if e.errno_code == 11i32 || e.errno_code == 35i32 {
+                            break
+                        }
+                        stdin_active = false
+                        break
+                    }
+                }
+            }
+            let _tx: bool = pump_client_tx(mut conn, mut pending_tx)
+        }
+    }
+
+    // Flush any remaining buffered stdout/stderr before exit and restore blocking mode.
+    if nb_out {
+        let _bo: Result<(), et_sys.posix.SysError> = try et_sys.posix.set_nonblock_raw(stdout_fd, false)
+        let _be: Result<(), et_sys.posix.SysError> = try et_sys.posix.set_nonblock_raw(stderr_fd, false)
+        if stdout_off < stdout_q.len() {
+            let v: [u8] = stdout_q.view_of()
+            let _wo: Result<(), et_sys.posix.SysError> = try et_bin.sys.write_all_fd(stdout_fd, v[stdout_off..stdout_q.len()])
+        }
+        if stderr_off < stderr_q.len() {
+            let v: [u8] = stderr_q.view_of()
+            let _we: Result<(), et_sys.posix.SysError> = try et_bin.sys.write_all_fd(stderr_fd, v[stderr_off..stderr_q.len()])
+        }
+    }
+
+    if has_tracker {
+        tracker.flush(et_bin.sys.unix_secs())
+    }
+    raw_state.restore()
+    forwarder.close()
+    conn.close()
+    exit_code
+}
+
+priv fn kill_saved_session(
+    store_dir: str,
+    query: str,
+) -> i32 needs {
+    std.os.Libc,
+    std.sys.Fs,
+    et_sys.posix.EtSys,
+    et_sys.sodium.Sodium,
+    et_bin.sys.EtBinSys,
+} {
+    let sess: et_bin.session_store.SavedSession =
+        match try et_bin.session_store.resolve_in_dir(store_dir, query) {
+            .Ok(s) => move s,
+            .Err(e) => {
+                et_bin.sys.write_stderr_str("et: ${e.message()}\n")
+                return 1i32
+            }
+        }
+    if et_core.keys.passkey_to_key(sess.passkey) is .Some(key) {
+        if (try connect_and_handshake(sess.host, sess.port, sess.id, key, true)) is .Ok((fd, resp)) {
+            let conn: et_net.connection.Connection = et_net.connection.Connection.new_client_raw(fd, key)
+            if resp.reset_required == .Some(true) {
+                let salt_vec: Vec<u8> = match resp.reset_salt {
+                    .Some(s) => move s,
+                    .None => Vec.new<u8>(),
+                }
+                let salt_arr: Option<[u8; 32]> = vec_to_arr32(salt_vec)
+                let _er: Result<(), et_net.connection.ConnError> = try conn.establish_reset(
+                    5_000_000_000u64,
+                    et_net.connection.RecoveryExchange.client(salt_arr),
+                )
+            }
+            let kill_info: et_core.proto.TerminalInfo = et_core.proto.TerminalInfo {
+                id: .Some(sess.id.clone()),
+                row: .None,
+                column: .None,
+                width: .None,
+                height: .None,
+                command: .Some(et_core.proto.TerminalCommand.KillSession.to_i32()),
+                commandversion: .None,
+            }
+            let _w: Result<(), et_net.connection.ConnError> = try conn.write_packet_live(
+                et_core.proto.TerminalPacketType.TerminalInfo.to_u8(),
+                kill_info.encode(),
+            )
+            conn.close()
+        }
+    }
+    let _rm: bool = et_bin.session_store.remove_if_matches_in_dir(store_dir, sess.name, sess.id)
+    et_bin.sys.write_stdout_str("Killed session '${sess.name}'.\n")
+    0i32
+}
+
+/// Build SSH options forwarded to `ssh -G` and bootstrap:
+/// scalar `-o` options use last-wins semantics; additive forwarding/env/User stay out of `-G`
+/// (applied via `apply_session_options`), while dedicated mux flags prepend Control* options.
+pub fn session_ssh_options(args: et_cli.client.ClientArgs) -> Vec<str> {
+    let seen: Vec<str> = Vec.new<str>()
+    let rev_selected: Vec<str> = Vec.new<str>()
+    let n: u64 = args.session_options.len()
+    let idx: u64 = n
+    while idx > 0u64 {
+        idx -= 1u64
+        let opt: str = args.session_options[idx].clone()
+        let (k_raw, _): (str, str) = et_cli.client.split_ssh_option(opt)
+        let k: str = std.text.ascii_lower_str(k_raw)
+        if k == "localforward"
+            || k == "remoteforward"
+            || k == "dynamicforward"
+            || k == "sendenv"
+            || k == "setenv"
+            || k == "user"
+        {
+            continue
+        }
+        if k == "identityfile" || k == "certificatefile" || !seen.contains(k) {
+            if !seen.contains(k) {
+                seen.push(k)
+            }
+            rev_selected.push(opt)
+        }
+    }
+    let out: Vec<str> = Vec.new<str>()
+    if args.control_master is .Some(mode) {
+        let mv: str = match mode {
+            .No => "no",
+            .Yes => "yes",
+            .Auto => "auto",
+        }
+        out.push("ControlMaster=$mv")
+    }
+    if args.control_path is .Some(cp) {
+        out.push("ControlPath=$cp")
+    }
+    if args.control_persist is .Some(cp) {
+        let pv: str = if !cp.enabled {
+            "no"
+        } else if cp.seconds == 0u64 {
+            "yes"
+        } else {
+            "${cp.seconds}"
+        }
+        out.push("ControlPersist=$pv")
+    }
+    let j: u64 = rev_selected.len()
+    while j > 0u64 {
+        j -= 1u64
+        out.push(rev_selected[j].clone())
+    }
+    for i: u64 in 0u64..args.ssh_option.len() {
+        out.push(args.ssh_option[i].clone())
+    }
+    out
+}
+
+priv fn validate_jumphost(jh: str) fails { et_bin.sys.MsgError } {
+    let trimmed: str = et_cli.trim_ascii(jh)
+    if trimmed.is_empty() {
+        fail et_bin.sys.msg_err("empty --jumphost value")
+    }
+    if et_cli.find_byte(trimmed, 44u8).is_some() {
+        fail et_bin.sys.msg_err("multi-hop jumphost is unsupported")
+    }
+    if trimmed.starts_with("-") {
+        fail et_bin.sys.msg_err("invalid --jumphost value")
+    }
+}
+
+priv fn validate_bootstrap_mode(args: et_cli.client.ClientArgs) fails { et_bin.sys.MsgError } {
+    if std.os.target() is .Windows {
+        if args.forward_ssh_agent {
+            fail et_bin.sys.msg_err("SSH agent forwarding is not supported on Windows")
+        }
+    }
+    if args.jserverfifo.is_some() && args.jumphost.is_none() {
+        fail et_bin.sys.msg_err("--jserverfifo requires --jumphost")
+    }
+    if args.jumphost is .Some(jh) {
+        validate_jumphost(jh)?
+    }
+    if args.no_exit && args.command.is_none() {
+        fail et_bin.sys.msg_err("--no-exit requires --command")
+    }
+    if args.no_remote_command {
+        if args.command is .Some(c) {
+            if !c.is_empty() {
+                fail et_bin.sys.msg_err("-N cannot be combined with a remote command")
+            }
+        }
+    }
+    if args.no_pty && !args.no_remote_command {
+        let empty_cmd: bool = match args.command {
+            .Some(c) => c.is_empty(),
+            .None => true,
+        }
+        if empty_cmd {
+            fail et_bin.sys.msg_err("-T/--no-pty requires a remote command")
+        }
+    }
+    if args.forward_x11 {
+        if args.jumphost.is_some() {
+            fail et_bin.sys.msg_err("X11 forwarding through an ET jumphost is unsupported")
+        }
+        if args.stdio_forward.is_some() || args.no_remote_command {
+            fail et_bin.sys.msg_err("X11 forwarding requires a remote shell or command")
+        }
+    }
+}
+
+priv fn is_unsafe_identity_agent(s: str) -> bool {
+    if s.is_empty() {
+        return true
+    }
+    for i: u64 in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b < 32u8 || b == 127u8 || b == 36u8 || b == 37u8 || b == 126u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Merge resolved `ssh -G` config back into `ClientArgs`, matching `et.rs::effective_ssh_args`.
+pub fn effective_ssh_args(
+    args: et_cli.client.ClientArgs,
+    cfg: et_bin.ssh_config.ResolvedSshConfig,
+) -> et_cli.client.ClientArgs fails { et_bin.sys.MsgError } {
+    let eff: et_cli.client.ClientArgs = args.clone()
+    let opts: Vec<str> = Vec.new<str>()
+    let base_opts: Vec<str> = session_ssh_options(eff)
+    if eff.forward_x11 || eff.disable_x11 || cfg.forward_x11 {
+        opts.push("ForwardX11=no")
+    }
+    if eff.ssh_port is .Some(p) {
+        opts.push("Port=$p")
+    }
+    if eff.cipher is .Some(c) {
+        opts.push("Ciphers=$c")
+    }
+    for i: u64 in 0u64..base_opts.len() {
+        opts.push(base_opts[i].clone())
+    }
+    for i: u64 in 0u64..eff.identity_files.len() {
+        opts.push("IdentityFile=${eff.identity_files[i]}")
+    }
+    if cfg.batch_mode {
+        let has_bm: bool = for i: u64 in 0u64..opts.len() {
+            let (k, _): (str, str) = et_cli.client.split_ssh_option(opts[i])
+            if std.text.eq_ignore_ascii_case(k, "BatchMode") {
+                break true
+            }
+        } else {
+            false
+        }
+        if !has_bm {
+            opts.push("BatchMode=yes")
+        }
+    }
+    eff.ssh_option = move opts
+
+    if !eff.keepalive_explicit && cfg.server_alive_interval > 0u32 {
+        eff.keepalive = if cfg.server_alive_interval > et_cli.client.MAX_KEEPALIVE {
+            et_cli.client.MAX_KEEPALIVE
+        } else {
+            cfg.server_alive_interval
+        }
+    }
+    if !eff.no_remote_command {
+        let missing_cmd: bool = match eff.command {
+            .Some(c) => c.is_empty(),
+            .None => true,
+        }
+        if missing_cmd && cfg.remote_command is .Some(rc) {
+            eff.command = .Some(rc.clone())
+        }
+    }
+    eff.no_terminal = eff.no_terminal || eff.no_remote_command
+    if eff.control_master.is_none() {
+        eff.control_master = cfg.control_master
+    }
+    if !eff.control_path_explicit_none && eff.control_path.is_none() {
+        eff.control_path = cfg.control_path.clone()
+    }
+    if eff.control_persist.is_none() {
+        eff.control_persist = cfg.control_persist
+    }
+    if cfg.clear_all_forwardings {
+        eff.tunnel.clear()
+        eff.reverse_tunnel.clear()
+        eff.dynamic.clear()
+    }
+    if eff.jumphost.is_none() {
+        eff.jumphost = cfg.proxy_jump.clone()
+    }
+    eff.forward_ssh_agent = eff.forward_ssh_agent || cfg.forward_agent
+    if eff.forward_ssh_agent && eff.ssh_socket.is_none() {
+        if cfg.identity_agent is .Some(ia) {
+            if std.text.eq_ignore_ascii_case(ia, "none") {
+                eff.forward_ssh_agent = false
+            } else if ia != "SSH_AUTH_SOCK" {
+                if is_unsafe_identity_agent(ia) {
+                    fail et_bin.sys.msg_err("malformed SSH config: unsupported identityagent")
+                }
+                eff.ssh_socket = .Some(ia.clone())
+            }
+        }
+    }
+    eff.forward_x11 = (eff.forward_x11 || eff.trust_x11 || cfg.forward_x11) && !eff.disable_x11
+    eff.trust_x11 = (eff.trust_x11 || cfg.forward_x11_trusted) && !eff.disable_x11
+    eff
+}
+
+priv fn should_auto_name_session(args: et_cli.client.ClientArgs) -> bool {
+    args.session_name.is_none()
+        && !args.no_persist
+        && !args.no_terminal
+        && !args.no_pty
+        && !args.no_remote_command
+        && args.stdio_forward.is_none()
+        && args.jumphost.is_none()
+        && args.command.is_none()
+        && args.command_operands.len() == 0u64
+        && !args.ctl
+        && !args.background
+        && args.control_path.is_none()
+}
+
+priv fn run_client_inner(
+    args_in: et_cli.client.ClientArgs,
+    logger: et_bin.logging.Logger,
+) -> i32 needs {
+    std.sys.Net,
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Env,
+    std.os.Libc,
+    std.tasks.Tasks,
+    et_sys.posix.EtSys,
+    et_sys.sodium.Sodium,
+    et_bin.sys.EtBinSys,
+} fails { et_bin.sys.MsgError } {
+    // Fast-path mux passenger / `-O` controller when ControlPath was given on CLI.
+    if !args_in.print_config && args_in.control_path.is_some() && et_bin.local_mux.is_passenger(args_in) {
+        if et_bin.local_mux.try_run(args_in)? is .Some(code) {
+            return code
+        }
+    }
+
+    let store_dir: str = et_bin.session_store.default_store_dir()
+
+    if args_in.list_sessions {
+        let sessions: Vec<et_bin.session_store.SavedSession> =
+            et_bin.session_store.list_in_dir(store_dir)
+        let table: str = et_bin.session_store.format_session_table(sessions, et_bin.sys.unix_secs())
+        et_bin.sys.write_stdout_str(table)
+        return 0i32
+    }
+
+    if args_in.kill_named is .Some(q) {
+        return kill_saved_session(store_dir, q)
+    }
+
+    // Reattach saved session (`--attach <query>`)
+    if args_in.attach is .Some(query) {
+        let sess: et_bin.session_store.SavedSession =
+            match try et_bin.session_store.resolve_in_dir(store_dir, query) {
+                .Ok(s) => move s,
+                .Err(e) => fail et_bin.sys.msg_err(e.message()),
+            }
+        let local_fwds: Vec<et_cli.tunnel.PortForwardSourceRequest> =
+            match try et_cli.tunnel.parse_tunnels(args_in.tunnel) {
+                .Ok(v) => move v,
+                .Err(e) => fail et_bin.sys.msg_err(e.message()),
+            }
+        let reverse_fwds: Vec<et_cli.tunnel.PortForwardSourceRequest> =
+            match try et_cli.tunnel.parse_tunnels(args_in.reverse_tunnel) {
+                .Ok(v) => move v,
+                .Err(e) => fail et_bin.sys.msg_err(e.message()),
+            }
+        let dynamic_fwds: Vec<et_cli.tunnel.SocketEndpoint> = Vec.new<et_cli.tunnel.SocketEndpoint>()
+        for i: u64 in 0u64..args_in.dynamic.len() {
+            match try et_cli.tunnel.parse_dynamic_forward(args_in.dynamic[i]) {
+                .Ok(ep) => dynamic_fwds.push(ep),
+                .Err(e) => fail et_bin.sys.msg_err(e.message()),
+            }
+        }
+        let stdio_fwd: Option<et_cli.tunnel.SocketEndpoint> = match args_in.stdio_forward {
+            .Some(spec) => match try et_cli.tunnel.parse_stdio_forward(spec) {
+                .Ok(ep) => .Some(ep),
+                .Err(e) => fail et_bin.sys.msg_err(e.message()),
+            },
+            .None => .None,
+        }
+        et_bin.session_store.touch_in_dir(store_dir, sess.name, sess.id, et_bin.sys.unix_secs())
+        let params: SessionParams = SessionParams {
+            host: sess.host.clone(),
+            port: sess.port,
+            id: sess.id.clone(),
+            passkey: sess.passkey.clone(),
+            is_reattach: true,
+            jumphost_mode: false,
+            no_pty: args_in.no_pty,
+            no_shell: args_in.no_terminal || args_in.no_remote_command,
+            command: .None,
+            disconnect_timeout_seconds: .None,
+            flow_control: args_in.flow_control.protocol_value(),
+            keepalive_secs: args_in.keepalive,
+            close_on_hangup: args_in.close_on_hangup,
+            forward_ssh_agent: args_in.forward_ssh_agent,
+            ssh_socket: args_in.ssh_socket.clone(),
+            forward_x11: (args_in.forward_x11 || args_in.trust_x11) && !args_in.disable_x11,
+            trust_x11: args_in.trust_x11 && !args_in.disable_x11,
+            local_forwards: move local_fwds,
+            reverse_forwards: move reverse_fwds,
+            dynamic_forwards: move dynamic_fwds,
+            stdio_forward: move stdio_fwd,
+            env_vars: et_bin.ssh_config.collect_session_env(Vec.new<(str, str)>(), Vec.new<str>(), Vec.new<str>()),
+            saved_name: .Some(sess.name.clone()),
+            saved_dir: store_dir.clone(),
+            escape_byte: parse_escape_byte(args_in.escape_char),
+        }
+        let local_prep: Option<et_bin.local_session.Prepared> = et_bin.local_session.prepare(args_in)?
+        if move local_prep is .Some(prep) {
+            let est_res: Result<(
+                et_net.connection.Connection,
+                et_net.forward.ForwardEngine,
+                et_bin.agent_forward.AgentForward,
+                [u8; 32],
+            ), et_bin.sys.MsgError> = try establish_session(params, 0i32)
+            match move est_res {
+                .Ok((conn, forwarder, agent_fwd, key)) => {
+                    et_bin.local_daemon.detach()
+                    return et_bin.local_session.run(
+                        move conn,
+                        move forwarder,
+                        mut prep,
+                        args_in,
+                        sess.host,
+                        sess.port,
+                        sess.id,
+                        key,
+                        agent_fwd,
+                        .Some(sess.name),
+                        store_dir,
+                        parse_escape_byte(args_in.escape_char),
+                    )
+                }
+                .Err(e) => {
+                    prep.close()
+                    fail e
+                }
+            }
+        }
+        return run_connected_session(params, 0i32, 1i32, 2i32, true)?
+    }
+
+    let .Some(host_raw) = args_in.host else {
+        if args_in.control_command.is_some() {
+            fail et_bin.sys.msg_err("-O requires ControlPath/-S")
+        }
+        fail et_bin.sys.msg_err("a destination host is required")
+    }
+    let dest: et_cli.host.Destination =
+        match try et_cli.host.parse_positional_host(host_raw, args_in.port) {
+            .Ok(d) => move d,
+            .Err(e) => fail et_bin.sys.msg_err(e.message()),
+        }
+    let requested_user: Option<str> = match args_in.username {
+        .Some(u) => .Some(u.clone()),
+        .None => match args_in.login_name {
+            .Some(l) => .Some(l.clone()),
+            .None => match dest.user {
+                .Some(du) => if du.is_empty() { .None } else { .Some(du.clone()) },
+                .None => .None,
+            },
+        },
+    }
+    et_bin.bootstrap.validate_ssh_destination(dest.host, requested_user)?
+
+    // Validate `--ssh-config <path>` (fail closed on relative/symlink/non-regular).
+    let selected_cfg: Option<str> = if args_in.no_ssh_config {
+        .Some("none")
+    } else {
+        match args_in.ssh_config {
+            .None => .None,
+            .Some(p) => if std.text.eq_ignore_ascii_case(p, "none") {
+                .Some("none")
+            } else {
+                et_bin.ssh_config.validate_ssh_config_file(p)?
+                .Some(p.clone())
+            },
+        }
+    }
+
+    let query_opts: Vec<str> = session_ssh_options(args_in)
+    if args_in.jumphost is .Some(jh) {
+        validate_jumphost(jh)?
+        let with_pj: Vec<str> = Vec.with_capacity<str>(query_opts.len() + 1u64)
+        with_pj.push("ProxyJump=$jh")
+        for i: u64 in 0u64..query_opts.len() {
+            with_pj.push(query_opts[i].clone())
+        }
+        query_opts = move with_pj
+    }
+
+    // Resolve full OpenSSH configuration via `ssh -G -T`.
+    let resolved: et_bin.ssh_config.ResolvedSshConfig = et_bin.ssh_config.resolve(
+        dest.host,
+        requested_user,
+        args_in.ssh_port,
+        query_opts,
+        selected_cfg,
+        true,
+    )?
+    resolved.apply_session_options(args_in.session_options)?
+
+    if args_in.print_config {
+        et_bin.sys.write_stdout_str(resolved.dump)
+        return 0i32
+    }
+
+    let args: et_cli.client.ClientArgs = effective_ssh_args(args_in, resolved)?
+
+    // Second passenger / `-O` check after `~/.ssh/config` may have provided ControlPath/ControlMaster.
+    if et_bin.local_mux.is_passenger(args) {
+        if et_bin.local_mux.try_run(args)? is .Some(code) {
+            return code
+        }
+    }
+
+    validate_bootstrap_mode(args)?
+
+    // Reserve mux / `--ctl` local Unix sockets before SSH bootstrap.
+    let local_prep: Option<et_bin.local_session.Prepared> =
+        match try et_bin.local_session.prepare(args) {
+            .Ok(p) => move p,
+            .Err(err) => {
+                if args.control_master == .Some(.Auto) {
+                    if (try et_bin.local_mux.try_run(args)) is .Ok(.Some(code)) {
+                        return code
+                    }
+                }
+                fail err
+            }
+        }
+
+    // Parse & merge CLI tunnels with resolved SSH config forwards.
+    let local_fwds: Vec<et_cli.tunnel.PortForwardSourceRequest> =
+        match try et_cli.tunnel.parse_tunnels(args.tunnel) {
+            .Ok(v) => move v,
+            .Err(e) => {
+                if move local_prep is .Some(p) { p.close() }
+                fail et_bin.sys.msg_err(e.message())
+            }
+        }
+    for i: u64 in 0u64..resolved.local_forwards.len() {
+        local_fwds.push(resolved.local_forwards[i].clone())
+    }
+    let reverse_fwds: Vec<et_cli.tunnel.PortForwardSourceRequest> =
+        match try et_cli.tunnel.parse_tunnels(args.reverse_tunnel) {
+            .Ok(v) => move v,
+            .Err(e) => {
+                if move local_prep is .Some(p) { p.close() }
+                fail et_bin.sys.msg_err(e.message())
+            }
+        }
+    for i: u64 in 0u64..resolved.remote_forwards.len() {
+        reverse_fwds.push(resolved.remote_forwards[i].clone())
+    }
+    let dynamic_fwds: Vec<et_cli.tunnel.SocketEndpoint> = Vec.new<et_cli.tunnel.SocketEndpoint>()
+    for i: u64 in 0u64..args.dynamic.len() {
+        match try et_cli.tunnel.parse_dynamic_forward(args.dynamic[i]) {
+            .Ok(ep) => dynamic_fwds.push(ep),
+            .Err(e) => {
+                if move local_prep is .Some(p) { p.close() }
+                fail et_bin.sys.msg_err(e.message())
+            }
+        }
+    }
+    for i: u64 in 0u64..resolved.dynamic_forwards.len() {
+        dynamic_fwds.push(resolved.dynamic_forwards[i].clone())
+    }
+    let stdio_fwd: Option<et_cli.tunnel.SocketEndpoint> = match args.stdio_forward {
+        .Some(spec) => match try et_cli.tunnel.parse_stdio_forward(spec) {
+            .Ok(ep) => .Some(ep),
+            .Err(e) => {
+                if move local_prep is .Some(p) { p.close() }
+                fail et_bin.sys.msg_err(e.message())
+            }
+        },
+        .None => .None,
+    }
+
+    let resolved_user: Option<str> = match requested_user {
+        .Some(u) => .Some(u),
+        .None => resolved.user.clone(),
+    }
+    let resolved_ssh_port: Option<u16> = match args.ssh_port {
+        .Some(p) => .Some(p),
+        .None => .Some(resolved.port),
+    }
+
+    let remote_cmd: Option<str> = match args.command {
+        .Some(c) => if c.is_empty() { .None } else { .Some(c.clone()) },
+        .None => if args.command_operands.len() > 0u64 {
+            .Some(std.text.join(args.command_operands, " "))
+        } else {
+            .None
+        },
+    }
+
+    let term_env: str = match std.sys.Env.var("TERM") {
+        .Some(t) => if t.is_empty() { "xterm-256color" } else { t },
+        .None => "xterm-256color",
+    }
+    let no_shell: bool = args.no_terminal || args.no_remote_command || stdio_fwd.is_some()
+    let no_pty: bool = args.no_pty
+        || (!args.force_pty && remote_cmd.is_some() && !no_shell && !et_sys.posix.isatty(0i32))
+    let eff_dt: Option<i32> =
+        et_cli.client.effective_disconnect_timeout_seconds(args.disconnect_timeout_seconds(), no_shell)
+
+    // Generate provisional credentials and run SSH bootstrap (with Windows auto-probe fallback).
+    let creds: et_core.keys.IdPasskey = match try et_core.keys.gen_id_passkey() {
+        .Ok(c) => move c,
+        .Err(_) => {
+            if move local_prep is .Some(p) { p.close() }
+            fail et_bin.sys.msg_err("failed to generate session credentials")
+        }
+    }
+
+    let auto_detect_shell: bool = args.remote_shell.is_none() && !args.winserver
+    let remote_mode: RemoteMode = resolve_remote_mode(args, .None)
+    let session_shell: Option<str> = if remote_mode.terminal_shell == .Powershell {
+        .Some("powershell.exe")
+    } else {
+        .None
+    }
+
+    logger.log(1u8, "starting SSH bootstrap host=${dest.host} port=${dest.port}")
+
+    let boot_spec: et_bin.bootstrap.BootstrapSpec = et_bin.bootstrap.BootstrapSpec {
+        ssh_target: dest.host.clone(),
+        username: resolved_user.clone(),
+        ssh_port: resolved_ssh_port,
+        identity_files: args.identity_files.clone(),
+        ssh_config: selected_cfg.clone(),
+        no_ssh_config: args.no_ssh_config,
+        ssh_options: args.ssh_option.clone(),
+        cipher: args.cipher.clone(),
+        terminal_path: remote_mode.terminal_path.clone(),
+        serverfifo: args.serverfifo.clone(),
+        kill_other_sessions: args.kill_other_sessions,
+        verbose: args.verbose,
+        jump: false,
+        dsthost: .None,
+        dstport: dest.port,
+        macserver: args.macserver,
+        term: term_env.clone(),
+        remote_shell: remote_mode.bootstrap_shell,
+        session_shell,
+        jumphost: args.jumphost.clone(),
+    }
+    let boot_res: et_bin.bootstrap.BootstrapResult =
+        match try et_bin.bootstrap.run_ssh_bootstrap_capturing_auto(
+            boot_spec,
+            creds,
+            et_bin.bootstrap.BootstrapCaptureOpts {
+                auto_detect_shell,
+                capture_bind: args.forward_ssh_agent,
+            },
+            resolved.dump,
+        ) {
+            .Ok(br) => move br,
+            .Err(err) => {
+                if move local_prep is .Some(p) { p.close() }
+                fail err
+            }
+        }
+    let active_creds: et_core.keys.IdPasskey = boot_res.creds
+    let detected_shell: et_bin.bootstrap.RemoteShell = boot_res.detected_shell
+    let dest_agent_bind: Option<Vec<u8>> = boot_res.recorded_bind
+    let jump_agent_bind: Option<Vec<u8>> = .None
+
+    let connect_host: str = resolved.hostname.clone()
+    let connect_port: u16 = dest.port
+    let is_jump: bool = false
+
+    if args.jumphost is .Some(jh_raw) {
+        let jh: et_cli.host.ParsedHostString = et_cli.host.parse_host_string(jh_raw)
+        let jh_host_clean: str = jh.host.clone()
+        if jh_host_clean.starts_with("[") && jh_host_clean.ends_with("]") && jh_host_clean.len() >= 2u64 {
+            jh_host_clean = jh_host_clean[1u64..jh_host_clean.len() - 1u64].clone()
+        }
+        let jh_user: Option<str> = if jh.user.is_empty() { .None } else { .Some(jh.user.clone()) }
+        let jh_ssh_port: Option<u16> = if jh.port_suffix.starts_with(":") {
+            et_cli.parse_u16_exact(jh.port_suffix[1u64..jh.port_suffix.len()].clone())
+        } else {
+            .None
+        }
+        let jh_resolved: et_bin.ssh_config.ResolvedSshConfig =
+            match try et_bin.ssh_config.resolve(
+                jh_host_clean,
+                jh_user,
+                jh_ssh_port,
+                Vec.new<str>(),
+                selected_cfg,
+                false,
+            ) {
+                .Ok(jr) => move jr,
+                .Err(err) => {
+                    if move local_prep is .Some(p) { p.close() }
+                    fail err
+                }
+            }
+        let jump_spec: et_bin.bootstrap.BootstrapSpec = et_bin.bootstrap.BootstrapSpec {
+            ssh_target: jh_host_clean.clone(),
+            username: jh_user,
+            ssh_port: jh_ssh_port,
+            identity_files: Vec.new<str>(),
+            ssh_config: selected_cfg.clone(),
+            no_ssh_config: args.no_ssh_config,
+            ssh_options: Vec.new<str>(),
+            cipher: .None,
+            terminal_path: et_bin.bootstrap.jump_terminal_path(args.terminal_path, detected_shell),
+            serverfifo: args.jserverfifo.clone(),
+            kill_other_sessions: args.kill_other_sessions,
+            verbose: args.verbose,
+            jump: true,
+            dsthost: .Some(connect_host.clone()),
+            dstport: dest.port,
+            macserver: args.macserver,
+            term: term_env.clone(),
+            remote_shell: .Posix,
+            session_shell: .None,
+            jumphost: .None,
+        }
+        match try et_bin.bootstrap.run_ssh_bootstrap_capturing(
+            jump_spec,
+            active_creds,
+            args.forward_ssh_agent,
+            jh_resolved.dump,
+        ) {
+            .Ok((jcreds, jbind)) => {
+                active_creds = move jcreds
+                jump_agent_bind = move jbind
+            }
+            .Err(err) => {
+                if move local_prep is .Some(p) { p.close() }
+                fail et_bin.sys.msg_err("jumphost bootstrap failed: ${err.message}")
+            }
+        }
+        connect_host = jh_resolved.hostname
+        connect_port = args.jport
+        is_jump = true
+    }
+
+    // Jumphost binding belongs ahead of destination binding (`#879`).
+    let agent_binds: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    if move jump_agent_bind is .Some(jb) {
+        agent_binds.push(move jb)
+    }
+    if move dest_agent_bind is .Some(db) {
+        agent_binds.push(move db)
+    }
+
+    // Reserve environment variable names owned by reverse tunnels / X11 / agent.
+    let reserved_env: Vec<str> = Vec.new<str>()
+    if args.forward_ssh_agent {
+        reserved_env.push("SSH_AUTH_SOCK")
+    }
+    if args.forward_x11 {
+        reserved_env.push("DISPLAY")
+        reserved_env.push("XAUTHORITY")
+    }
+    for i: u64 in 0u64..reverse_fwds.len() {
+        if reverse_fwds[i].environmentvariable is .Some(ev) {
+            reserved_env.push(ev.clone())
+        }
+    }
+    let env_vars: Vec<(str, str)> =
+        et_bin.ssh_config.collect_session_env(resolved.set_env, resolved.send_env, reserved_env)
+
+    // Persist session metadata if named (not --no-persist / -j / -T) or auto-named interactive.
+    let saved_name: Option<str> = .None
+    let save_this: bool = match args.session_name {
+        .Some(_) => !is_jump && !no_pty && !args.no_persist,
+        .None => should_auto_name_session(args),
+    }
+    if save_this {
+        let now_s: i64 = et_bin.sys.unix_secs()
+        let sname: str = match args.session_name {
+            .Some(n) => n.clone(),
+            .None => et_bin.session_store.generate_default_name(now_s),
+        }
+        let rec: et_bin.session_store.SavedSession = et_bin.session_store.SavedSession {
+            name: sname.clone(),
+            host: connect_host.clone(),
+            port: connect_port,
+            username: resolved_user,
+            ssh_port: resolved_ssh_port,
+            jumphost: args.jumphost.clone(),
+            jport: if is_jump { .Some(args.jport) } else { .None },
+            id: active_creds.id.clone(),
+            passkey: active_creds.passkey.clone(),
+            created_at: now_s,
+            saved_at: now_s,
+            title: .None,
+        }
+        if (try et_bin.session_store.save_in_dir(store_dir, rec)).is_ok() {
+            saved_name = .Some(sname)
+        }
+    }
+
+    let esc_byte: Option<u8> = parse_escape_byte(args.escape_char)
+    let params: SessionParams = SessionParams {
+        host: connect_host.clone(),
+        port: connect_port,
+        id: active_creds.id.clone(),
+        passkey: active_creds.passkey.clone(),
+        is_reattach: false,
+        jumphost_mode: is_jump,
+        no_pty,
+        no_shell,
+        no_exit: args.no_exit,
+        command: move remote_cmd,
+        disconnect_timeout_seconds: eff_dt,
+        flow_control: args.flow_control.protocol_value(),
+        keepalive_secs: args.keepalive,
+        close_on_hangup: args.close_on_hangup,
+        forward_ssh_agent: args.forward_ssh_agent,
+        ssh_socket: args.ssh_socket.clone(),
+        agent_session_binds: move agent_binds,
+        forward_x11: args.forward_x11,
+        trust_x11: args.trust_x11,
+        local_forwards: move local_fwds,
+        reverse_forwards: move reverse_fwds,
+        dynamic_forwards: move dynamic_fwds,
+        stdio_forward: move stdio_fwd,
+        env_vars: move env_vars,
+        saved_name: saved_name.clone(),
+        saved_dir: store_dir.clone(),
+        escape_byte: esc_byte,
+    }
+
+    logger.log(1u8, "connecting ET session id=${active_creds.id} to $connect_host:$connect_port")
+
+    if move local_prep is .Some(prep) {
+        let est_res: Result<(
+            et_net.connection.Connection,
+            et_net.forward.ForwardEngine,
+            et_bin.agent_forward.AgentForward,
+            [u8; 32],
+        ), et_bin.sys.MsgError> = try establish_session(params, 0i32)
+        match move est_res {
+            .Ok((conn, forwarder, agent_fwd, key)) => {
+                et_bin.local_daemon.detach()
+                let code: i32 = et_bin.local_session.run(
+                    move conn,
+                    move forwarder,
+                    mut prep,
+                    args,
+                    connect_host,
+                    connect_port,
+                    active_creds.id.clone(),
+                    key,
+                    agent_fwd,
+                    saved_name.clone(),
+                    store_dir.clone(),
+                    esc_byte,
+                )
+                if saved_name is .Some(sn) {
+                    if !args.ctl {
+                        let _rm: bool = et_bin.session_store.remove_if_matches_in_dir(store_dir, sn, active_creds.id)
+                    }
+                }
+                return code
+            }
+            .Err(e) => {
+                prep.close()
+                fail e
+            }
+        }
+    }
+
+    let res: Result<i32, et_bin.sys.MsgError> = try run_connected_session(params, 0i32, 1i32, 2i32, true)
+    if saved_name is .Some(sn) {
+        if res.is_ok() {
+            let _rm: bool = et_bin.session_store.remove_if_matches_in_dir(store_dir, sn, active_creds.id)
+        }
+    }
+    match res {
+        .Ok(code) => code,
+        .Err(err) => fail err,
+    }
+}
+
+pub fn run(args: [str]) -> i32 needs {
+    std.sys.Net,
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Env,
+    std.os.Libc,
+    std.tasks.Tasks,
+    et_sys.posix.EtSys,
+    et_sys.sodium.Sodium,
+    et_bin.sys.EtBinSys,
+} {
+    et_bin.sys.ignore_sigpipe()
+    let parsed: et_cli.client.ClientArgs = match try et_cli.client.ClientArgs.parse_args(args) {
+        .Ok(p) => move p,
+        .Err(e) => {
+            let msg: str = e.message()
+            if e.is_stderr() {
+                et_bin.sys.write_stderr_str("$msg\n")
+            } else {
+                et_bin.sys.write_stdout_str("$msg\n")
+            }
+            return e.exit_code()
+        }
+    }
+
+    if parsed.ssh_version {
+        et_bin.sys.write_stdout_str("OpenSSH_9.9p1 EternalTerminal_0.2.0\n")
+        return 0i32
+    }
+
+    // Background re-exec daemonization for `-f` and `--ctl`.
+    match try et_bin.local_daemon.prepare(mut parsed, args) {
+        .Ok(.Some(code)) => return code,
+        .Ok(.None) => {}
+        .Err(e) => {
+            et_bin.sys.write_stderr_str("et: ${e.message}\n")
+            return 1i32
+        }
+    }
+
+    let eff_verbose: u8 = std.num.max<u8>(parsed.verbose, parsed.verbose_count)
+    parsed.verbose = eff_verbose
+    let logger: et_bin.logging.Logger = et_bin.logging.Logger.init(
+        "etclient",
+        et_bin.logging.LogConfig {
+            logdir: parsed.logdir.clone(),
+            logtostdout: parsed.logtostdout,
+            silent: parsed.silent,
+            verbose: eff_verbose,
+        },
+    )
+    defer logger.close()
+    if parsed.telemetry {
+        logger.log(1u8, "telemetry flag parsed for upstream compatibility; telemetry is always disabled")
+    }
+
+    match try run_client_inner(parsed, logger) {
+        .Ok(code) => code,
+        .Err(err) => {
+            et_bin.local_daemon.failed(err.message)
+            logger.log(0u8, "error: ${err.message}")
+            et_bin.sys.write_stderr_str("et: ${err.message}\n")
+            1i32
+        }
+    }
+}

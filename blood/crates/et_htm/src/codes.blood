@@ -1,0 +1,8 @@
+/// tmux control-mode DCS entry/exit escape sequences matching `et-htm/src/codes.rs`.
+namespace et_htm.codes
+
+/// DCS sequence (`ESC P 1 0 0 0 p`) that enters tmux/iTerm2 control mode.
+pub const ENTER_HTM_MODE: str = "\x1bP1000p"
+
+/// String Terminator (`ESC \`) that leaves tmux/iTerm2 control mode.
+pub const LEAVE_HTM_MODE: str = "\x1b\\"

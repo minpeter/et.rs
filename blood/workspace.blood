@@ -1,0 +1,11 @@
+Workspace {
+    members: [
+        "crates/et_sys",
+        "crates/et_core",
+        "crates/et_cli",
+        "crates/et_htm",
+        "crates/et_net",
+        "crates/et_server",
+        "crates/et_bin",
+    ]
+}

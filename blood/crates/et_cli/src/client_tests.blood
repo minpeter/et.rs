@@ -1,0 +1,548 @@
+namespace et_cli.tests
+
+test "client: ignored ssh options never turn operands into hosts" {
+    let args: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from([
+        "et",
+        "-4q",
+        "-B",
+        "interface",
+        "-Elogfile",
+        "-m",
+        "hmac",
+        "host",
+        "-B",
+        "remote",
+    ])?
+    assert args.host == .Some("host")
+    assert args.command == .Some("-B remote")
+
+    let missing_b: bool = try {
+        let _: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from(["et", "-B"])?
+        false
+    } catch {
+        e => e.exit_code() == 1i32 && e.is_stderr(),
+    }
+    assert missing_b
+
+    let unknown_long: bool = try {
+        let _: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from([
+            "et",
+            "--unknown=ignored",
+            "host",
+        ])?
+        false
+    } catch {
+        e => e.exit_code() == 1i32 && e.is_stderr(),
+    }
+    assert unknown_long
+
+    let help_ok: bool = try {
+        let _: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from(["et", "--help"])?
+        false
+    } catch {
+        et_cli.CliError.DisplayHelp { .. } => true,
+        e => { fail e },
+    }
+    assert help_ok
+
+    let fwd: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from([
+        "et",
+        "-NT",
+        "-W",
+        "localhost:80",
+        "host",
+    ])?
+    assert !fwd.no_pty
+}
+
+test "client: options after host are et options until -- separator" {
+    let quoted: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from([
+        "et",
+        "qa",
+        "--command",
+        "echo hi",
+    ])?
+    assert quoted.host == .Some("qa")
+    assert quoted.command == .Some("echo hi")
+    assert quoted.port == et_cli.client.DEFAULT_PORT
+
+    let interleaved: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from([
+        "et",
+        "--command",
+        "ignored",
+        "-v",
+        "host",
+        "printf",
+        "a b",
+        "--port",
+        "7",
+        "-v",
+        "world",
+    ])?
+    assert interleaved.host == .Some("host")
+    assert interleaved.command == .Some("printf a b world")
+    assert interleaved.port == 7u16
+    assert interleaved.verbose == 2u8
+
+    let separated: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from([
+        "et",
+        "qa",
+        "--",
+        "--command",
+        "echo",
+        "hi",
+    ])?
+    assert separated.host == .Some("qa")
+    assert separated.command == .Some("--command echo hi")
+    assert separated.port == et_cli.client.DEFAULT_PORT
+
+    let remote_flags: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from([
+        "et",
+        "host",
+        "--",
+        "echo",
+        "-v",
+        "--port",
+        "7",
+    ])?
+    assert remote_flags.command == .Some("echo -v --port 7")
+    assert remote_flags.verbose == 0u8
+    assert remote_flags.port == et_cli.client.DEFAULT_PORT
+
+    let unknown_dash: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from([
+        "et",
+        "host",
+        "echo",
+        "-n",
+        "hi",
+    ])?
+    assert unknown_dash.command == .Some("echo -n hi")
+    assert unknown_dash.verbose == 0u8
+
+    let verbosity: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from([
+        "et",
+        "host",
+        "echo",
+        "-v",
+    ])?
+    assert verbosity.command == .Some("echo")
+    assert verbosity.verbose == 1u8
+
+    let before_host: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from([
+        "et",
+        "--command",
+        "ls",
+        "--",
+        "host",
+    ])?
+    assert before_host.host == .Some("host")
+    assert before_host.command == .Some("ls")
+
+    let escaped: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from([
+        "et",
+        "--",
+        "-host",
+        "-V",
+    ])?
+    assert escaped.host == .Some("-host")
+    assert !escaped.ssh_version
+    assert escaped.command == .Some("-V")
+
+    let post_help: bool = try {
+        let _: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from(["et", "host", "--help"])?
+        false
+    } catch {
+        e => e.exit_code() == 0i32 && !e.is_stderr(),
+    }
+    assert post_help
+
+    let post_ver: bool = try {
+        let _: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from(["et", "host", "--version"])?
+        false
+    } catch {
+        et_cli.CliError.DisplayVersion { .. } => true,
+        e => { fail e },
+    }
+    assert post_ver
+
+    let post_h: bool = try {
+        let _: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from(["et", "host", "-h"])?
+        false
+    } catch {
+        et_cli.CliError.DisplayHelp { .. } => true,
+        e => { fail e },
+    }
+    assert post_h
+}
+
+test "client: short flags openssh meanings, last pty wins, first login wins" {
+    let args: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from([
+        "et",
+        "-fx",
+        "-luser",
+        "-c",
+        "aes256-ctr",
+        "-e",
+        "none",
+        "-i",
+        "/tmp/key",
+        "-Tt",
+        "-Jfirst",
+        "--jumphost",
+        "second",
+        "-N",
+        "host",
+    ])?
+    assert args.background && args.disable_x11 && args.force_pty && args.no_remote_command
+    assert !args.forward_ssh_agent && !args.kill_other_sessions && !args.no_exit && !args.no_pty
+    assert args.username == .Some("user")
+    assert args.cipher == .Some("aes256-ctr")
+    assert args.escape_char == .Some("none")
+    assert args.identity_files.len() == 1u64 && args.identity_files[0u64] == "/tmp/key"
+    assert args.jumphost == .Some("second")
+
+    let t_t: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from([
+        "et",
+        "-tT",
+        "host",
+        "true",
+    ])?
+    assert t_t.no_pty
+
+    let l_first: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from([
+        "et",
+        "-l",
+        "alice",
+        "-oUser=carol",
+        "bob@host",
+    ])?
+    assert l_first.username == .Some("alice")
+
+    let o_first: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from([
+        "et",
+        "-oUser=carol",
+        "-l",
+        "alice",
+        "bob@host",
+    ])?
+    assert o_first.username == .Some("carol")
+
+    // First login selector survives repeated -l flags
+    let rep1: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from([
+        "et",
+        "-lalice",
+        "-oUser=carol",
+        "-ldave",
+        "bob@host",
+    ])?
+    assert rep1.username == .Some("alice")
+
+    let rep2: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from([
+        "et",
+        "-oUser=alice",
+        "-lcarol",
+        "-ldave",
+        "bob@host",
+    ])?
+    assert rep2.username == .Some("alice")
+
+    let rep3: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from([
+        "et",
+        "-lalice",
+        "-lcarol",
+        "-oUser=dave",
+        "bob@host",
+    ])?
+    assert rep3.username == .Some("alice")
+}
+
+test "client: mux controls ordering, persist durations, and hostless queries" {
+    let args: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from([
+        "et",
+        "-M",
+        "-oControlMaster=auto",
+        "-S/tmp/first",
+        "-o",
+        "ControlPath = /tmp/second",
+        "-oControlPersist=37",
+        "-O",
+        "CHECK",
+    ])?
+    assert args.control_master == .Some(.Yes)
+    assert args.control_path == .Some("/tmp/first")
+    let cp: et_cli.client.ControlPersist = args.control_persist.get()?
+    assert cp.enabled && cp.seconds == 37u64
+    assert args.control_command == .Some("check")
+
+    let later: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from([
+        "et",
+        "-oControlMaster=no",
+        "-M",
+        "-Ocheck",
+    ])?
+    assert later.control_master == .Some(.Yes)
+
+    let v_flag: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from(["et", "-V"])?
+    assert v_flag.ssh_version
+
+    let dur: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from([
+        "et",
+        "-oControlPersist=1h30m",
+        "host",
+    ])?
+    assert dur.control_persist.get()?.seconds == 5400u64
+
+    let s_none: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from([
+        "et",
+        "-Snone",
+        "host",
+    ])?
+    assert s_none.control_path is .None
+    assert s_none.control_path_explicit_none
+
+    let neg_persist: bool = try {
+        let _: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from([
+            "et",
+            "-oControlPersist=-1",
+            "host",
+        ])?
+        false
+    } catch {
+        e => e.exit_code() == 1i32 && e.is_stderr(),
+    }
+    assert neg_persist
+
+    let empty_persist: bool = try {
+        let _: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from([
+            "et",
+            "-oControlPersist=",
+            "host",
+        ])?
+        false
+    } catch {
+        e => e.exit_code() == 1i32 && e.is_stderr(),
+    }
+    assert empty_persist
+
+    // -G still requires host
+    let g_no_host: bool = try {
+        let _: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from(["et", "-G"])?
+        false
+    } catch {
+        et_cli.CliError.MissingHost { .. } => true,
+        e => { fail e },
+    }
+    assert g_no_host
+
+    // Repeated -o mux options keep first; repeated -S keeps last
+    let rep: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from([
+        "et",
+        "-oControlPath=/first",
+        "-oControlPath=/second",
+        "-oControlMaster=auto",
+        "-oControlMaster=no",
+        "-oControlPersist=2m",
+        "-oControlPersist=3m",
+        "host",
+    ])?
+    assert rep.control_path == .Some("/first")
+    assert rep.control_master == .Some(.Auto)
+    assert rep.control_persist.get()?.seconds == 120u64
+
+    let rep_s: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from([
+        "et",
+        "-S/one",
+        "-oControlPath=/option",
+        "-S/two",
+        "host",
+    ])?
+    assert rep_s.control_path == .Some("/two")
+}
+
+test "client: #944 exit codes and stderr on missing host and invalid keepalive" {
+    let no_host_err: bool = try {
+        let _: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from(["et"])?
+        false
+    } catch {
+        e => e.exit_code() == 1i32 && e.is_stderr(),
+    }
+    assert no_host_err
+
+    let keepalive_zero: bool = try {
+        let _: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from(["et", "-k", "0", "host"])?
+        false
+    } catch {
+        e => e.exit_code() == 1i32 && e.is_stderr(),
+    }
+    assert keepalive_zero
+
+    let keepalive_six: bool = try {
+        let _: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from(["et", "--keepalive", "6", "host"])?
+        false
+    } catch {
+        e => e.exit_code() == 1i32 && e.is_stderr(),
+    }
+    assert keepalive_six
+
+    let k1: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from(["et", "-k", "1", "host"])?
+    assert k1.keepalive == 1u32 && k1.keepalive_explicit
+
+    let k5: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from(["et", "-k", "5", "host"])?
+    assert k5.keepalive == 5u32 && k5.keepalive_explicit
+
+    let def: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from(["et", "host"])?
+    assert def.keepalive == et_cli.client.MAX_KEEPALIVE && !def.keepalive_explicit
+}
+
+test "client: flow control, remote shell, terminal path, telemetry, tunnels, x11, ssh-config" {
+    let bp: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from([
+        "et",
+        "--flow-control",
+        "backpressure",
+        "host",
+    ])?
+    assert bp.flow_control == .Backpressure
+    assert bp.flow_control.protocol_value() == .Some(1i32)
+
+    let disc: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from([
+        "et",
+        "--flow-control",
+        "discard",
+        "host",
+    ])?
+    assert disc.flow_control == .Discard
+    assert disc.flow_control.protocol_value() == .Some(2i32)
+
+    let none_fc: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from(["et", "host"])?
+    assert none_fc.flow_control == .None
+    assert none_fc.flow_control.protocol_value() is .None
+
+    let win: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from(["et", "--winserver", "host"])?
+    assert win.effective_remote_shell() == .Cmd
+    assert win.remote_is_windows()
+    assert win.effective_terminal_path() == .Some("et.exe")
+
+    let ps: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from([
+        "et",
+        "--remote-shell",
+        "powershell",
+        "host",
+    ])?
+    assert ps.effective_remote_shell() == .Powershell
+    assert ps.remote_is_windows()
+    assert ps.effective_terminal_path() == .Some("et.exe")
+
+    let mac: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from(["et", "--macserver", "host"])?
+    assert mac.effective_terminal_path() == .Some("/usr/local/bin/etterminal")
+
+    let custom_term: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from([
+        "et",
+        "--macserver",
+        "--terminal-path",
+        "/opt/etterminal",
+        "host",
+    ])?
+    assert custom_term.effective_terminal_path() == .Some("/opt/etterminal")
+
+    // Telemetry optional bool
+    let tel1: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from([
+        "et",
+        "--telemetry=true",
+        "host",
+    ])?
+    assert tel1.telemetry
+    let tel2: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from([
+        "et",
+        "--telemetry",
+        "false",
+        "host",
+    ])?
+    assert !tel2.telemetry
+    let tel3: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from([
+        "et",
+        "--telemetry",
+        "host",
+    ])?
+    assert tel3.host == .Some("host") && tel3.telemetry
+
+    // -W conflicts with -T
+    let w_t_err: bool = try {
+        let _: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from([
+            "et",
+            "-W",
+            "h:1",
+            "-T",
+            "host",
+            "id",
+        ])?
+        false
+    } catch {
+        et_cli.CliError.Conflict { .. } => true,
+        e => { fail e },
+    }
+    assert w_t_err
+
+    // --ssh-config conflicts with --no-ssh-config
+    let ssh_cfg_conflict: bool = try {
+        let _: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from([
+            "et",
+            "--ssh-config",
+            "/etc/et/ssh_config",
+            "--no-ssh-config",
+            "host",
+        ])?
+        false
+    } catch {
+        et_cli.CliError.Conflict { .. } => true,
+        e => { fail e },
+    }
+    assert ssh_cfg_conflict
+
+    // X11 last option wins
+    let x_untrusted: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from(["et", "-YxX", "host"])?
+    assert x_untrusted.forward_x11 && !x_untrusted.trust_x11 && !x_untrusted.disable_x11
+
+    let x_trusted: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from(["et", "-XY", "host"])?
+    assert x_trusted.forward_x11 && x_trusted.trust_x11 && !x_trusted.disable_x11
+
+    let x_disabled: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from(["et", "-Yx", "host"])?
+    assert !x_disabled.forward_x11 && !x_disabled.trust_x11 && x_disabled.disable_x11
+
+    // Disconnect timeout & forward-only default
+    assert et_cli.client.effective_disconnect_timeout_seconds(.None, false) is .None
+    assert et_cli.client.effective_disconnect_timeout_seconds(.None, true)
+        == .Some(et_cli.client.FORWARD_ONLY_DISCONNECT_TIMEOUT_SECONDS)
+    let dt0: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from([
+        "et",
+        "--disconnect-timeout",
+        "0",
+        "host",
+    ])?
+    assert et_cli.client.effective_disconnect_timeout_seconds(dt0.disconnect_timeout_seconds(), true)
+        == .Some(0i32)
+
+    let dt2: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from([
+        "et",
+        "--disconnect-timeout",
+        "2",
+        "host",
+    ])?
+    assert dt2.disconnect_timeout_seconds() == .Some(120i32)
+
+    // Verbosity: -vvv vs explicit --verbose=2
+    let v3: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from(["et", "-vvv", "host"])?
+    assert v3.verbose == 3u8
+    let v_exp: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from([
+        "et",
+        "--verbose=2",
+        "-vvv",
+        "host",
+    ])?
+    assert v_exp.verbose == 2u8
+
+    // --list / --kill without host
+    let ls: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from(["et", "--list"])?
+    assert ls.list_sessions
+    let kl: et_cli.client.ClientArgs = et_cli.client.ClientArgs.try_parse_from(["et", "--kill", "work"])?
+    assert kl.kill_named == .Some("work") && !kl.kill_other_sessions
+}

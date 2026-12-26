@@ -1,0 +1,550 @@
+/// Bounded, same-user Unix IPC shared by OpenSSH PROTOCOL.mux v4 and `#819` local control.
+///
+/// Mirrors `et.rs/crates/et-bin/src/local_ipc.rs`:
+/// - `private_dir`: rejects non-root symlink ancestors, creates `0700` dir, verifies uid & mode.
+/// - `lock_directory`: advisory `flock` on `<dir>/.et-lock`.
+/// - `Listener`: binds `0600` Unix socket under lock, checks `peer_uid == geteuid()`,
+///   only unlinks stale sockets (`ECONNREFUSED`) owned by this user, verifies `(dev, ino)` on close.
+/// - OpenSSH mux framing (`[len: u32 BE][payload]`) and `#819` control framing
+///   (`[opcode: u8][len: u32 BE][payload]`).
+namespace et_bin.local_ipc
+
+pub const MAX_FRAME: u64 = 262_144u64
+pub const MAX_REPLY: u64 = 4_194_304u64
+pub const TIMEOUT_NS: u64 = 5_000_000_000u64
+pub const TIMEOUT_MS: i32 = 5000i32
+
+pub fn parent_dir(path: str) -> str {
+    if et_cli.rfind_byte(path, 47u8) is .Some(slash) {
+        if slash == 0u64 {
+            return "/"
+        }
+        return path[0u64..slash].clone()
+    }
+    "."
+}
+
+/// Ensure `path` is a private `0700` directory owned by the current effective UID,
+/// rejecting any user-controlled symlink ancestors.
+pub fn private_dir(path: str) needs { et_bin.sys.EtBinSys } fails { et_bin.sys.MsgError } {
+    if path.is_empty() || path == "." {
+        let st: et_bin.sys.LstatInfo = match try et_bin.sys.lstat_info(".") {
+            .Ok(s) => s,
+            .Err(_) => fail et_bin.sys.msg_err("cannot inspect local IPC directory"),
+        }
+        if st.file_type != et_bin.sys.STAT_DIR
+            || st.uid != et_bin.sys.geteuid()
+            || (st.mode & 0o077u32) != 0u32
+        {
+            fail et_bin.sys.msg_err("local IPC directory must be owned by this user and mode 0700")
+        }
+        return
+    }
+    // Check ancestors for non-root symlinks.
+    let walk: str = parent_dir(path)
+    while !walk.is_empty() && walk != "/" && walk != "." {
+        if (try et_bin.sys.lstat_info(walk)) is .Ok(ast) {
+            if ast.file_type == et_bin.sys.STAT_SYMLINK && ast.uid != 0u32 {
+                fail et_bin.sys.msg_err("unsafe IPC directory ancestor")
+            }
+        }
+        let next: str = parent_dir(walk)
+        if next == walk {
+            break
+        }
+        walk = next
+    }
+    // Create missing parent directories recursively, then target directory with mode 0700.
+    match try et_bin.sys.lstat_info(path) {
+        .Ok(_) => {}
+        .Err(e) => {
+            if e.errno_code != 2i32 {
+                fail et_bin.sys.msg_err("cannot inspect local IPC directory (errno ${e.errno_code})")
+            }
+            let par: str = parent_dir(path)
+            if !par.is_empty() && par != "/" && par != "." && par != path {
+                if (try et_bin.sys.lstat_info(par)).is_err() {
+                    private_dir(par)?
+                }
+            }
+            match try et_bin.sys.mkdir_mode(path, 0o700u32) {
+                .Ok(()) => {}
+                .Err(me) => {
+                    if me.errno_code != 17i32 {
+                        fail et_bin.sys.msg_err("cannot create local IPC directory (errno ${me.errno_code})")
+                    }
+                }
+            }
+        }
+    }
+    let st: et_bin.sys.LstatInfo = match try et_bin.sys.lstat_info(path) {
+        .Ok(s) => s,
+        .Err(e) => fail et_bin.sys.msg_err("cannot inspect local IPC directory (errno ${e.errno_code})"),
+    }
+    if st.file_type != et_bin.sys.STAT_DIR
+        || st.uid != et_bin.sys.geteuid()
+        || (st.mode & 0o077u32) != 0u32
+    {
+        fail et_bin.sys.msg_err("local IPC directory must be owned by this user and mode 0700")
+    }
+}
+
+/// Acquire an advisory exclusive flock on `<dir>/.et-lock`. Caller must close the returned fd.
+pub fn lock_directory(dir: str) -> i32 needs {
+    et_bin.sys.EtBinSys,
+    et_sys.posix.EtSys,
+} fails { et_bin.sys.MsgError } {
+    private_dir(dir)?
+    let lock_path: str = if dir == "/" { "/.et-lock" } else { "$dir/.et-lock" }
+    let deadline: u64 = et_net.deadline_after(std.perf.now_ns(), TIMEOUT_NS)
+    while true {
+        match try et_bin.sys.flock_open(lock_path) {
+            .Ok(fd) => {
+                // Verify lock file metadata (regular file, owned by us, 0600, nlink==1).
+                match try et_bin.sys.lstat_info(lock_path) {
+                    .Ok(st) => {
+                        if st.file_type != et_bin.sys.STAT_FILE
+                            || st.uid != et_bin.sys.geteuid()
+                            || (st.mode & 0o077u32) != 0u32
+                            || st.nlink != 1u64
+                        {
+                            et_sys.posix.close_quiet(fd)
+                            fail et_bin.sys.msg_err("unsafe local lock")
+                        }
+                        return fd
+                    }
+                    .Err(_) => {
+                        et_sys.posix.close_quiet(fd)
+                        fail et_bin.sys.msg_err("unsafe local lock")
+                    }
+                }
+            }
+            .Err(e) => {
+                if (e.errno_code == 11i32 || e.errno_code == 35i32) && std.perf.now_ns() < deadline {
+                    et_bin.sys.sleep_ms(5u32)
+                    continue
+                }
+                fail et_bin.sys.msg_err("failed acquiring local IPC lock (errno ${e.errno_code})")
+            }
+        }
+    }
+    fail et_bin.sys.msg_err("timed out acquiring local IPC lock")
+}
+
+pub fn authorized(sock_fd: i32) -> bool needs { et_bin.sys.EtBinSys } {
+    match try et_bin.sys.peer_uid(sock_fd) {
+        .Ok(uid) => uid == et_bin.sys.geteuid(),
+        .Err(_) => false,
+    }
+}
+
+pub struct Listener {
+    pub fd: i32,
+    pub path: str,
+    pub dev: u64,
+    pub ino: u64,
+}
+
+pub fn Listener.bind(path: str) -> Listener needs {
+    et_bin.sys.EtBinSys,
+    et_sys.posix.EtSys,
+} fails { et_bin.sys.MsgError } {
+    let dir: str = parent_dir(path)
+    let lock_fd: i32 = lock_directory(dir)?
+    defer et_sys.posix.close_quiet(lock_fd)
+
+    // Never unlink a live master, symlink, regular file, or another user's socket.
+    if (try et_bin.sys.lstat_info(path)) is .Ok(st) {
+        if st.file_type != et_bin.sys.STAT_SOCKET || st.uid != et_bin.sys.geteuid() {
+            fail et_bin.sys.msg_err("unsafe existing IPC path")
+        }
+        match try et_bin.sys.unix_connect(path, TIMEOUT_MS) {
+            .Ok(probe_fd) => {
+                et_sys.posix.close_quiet(probe_fd)
+                fail et_bin.sys.msg_err("local session already running")
+            }
+            .Err(e) => {
+                // ECONNREFUSED (111 on Linux, 61 on macOS) => stale socket, safe to unlink.
+                if e.errno_code == 111i32 || e.errno_code == 61i32 || e.errno_code == 2i32 {
+                    et_bin.sys.unlink_path(path)
+                } else {
+                    fail et_bin.sys.msg_err("existing IPC socket unavailable (errno ${e.errno_code})")
+                }
+            }
+        }
+    }
+
+    let listen_fd: i32 = match try et_bin.sys.unix_listen(path, 0o600u32) {
+        .Ok(fd) => fd,
+        .Err(e) => fail et_bin.sys.msg_err("failed binding local IPC socket $path (errno ${e.errno_code})"),
+    }
+    let st: et_bin.sys.LstatInfo = match try et_bin.sys.lstat_info(path) {
+        .Ok(s) => s,
+        .Err(_) => {
+            et_sys.posix.close_quiet(listen_fd)
+            fail et_bin.sys.msg_err("failed inspecting bound local IPC socket")
+        }
+    }
+    let _nb: Result<(), et_sys.posix.SysError> = try et_sys.posix.set_nonblock_raw(listen_fd, true)
+    Listener {
+        fd: listen_fd,
+        path: path.clone(),
+        dev: st.dev,
+        ino: st.ino,
+    }
+}
+
+pub fn Listener.accept(listener: Listener) -> Option<i32> needs {
+    et_bin.sys.EtBinSys,
+    et_sys.posix.EtSys,
+} fails { et_bin.sys.MsgError } {
+    if listener.fd < 0i32 {
+        return .None
+    }
+    let fd_opt: Option<i32> = match try et_bin.sys.unix_accept(listener.fd) {
+        .Ok(v) => v,
+        .Err(e) => fail et_bin.sys.msg_err("accept failed on IPC listener (errno ${e.errno_code})"),
+    }
+    let .Some(cfd) = fd_opt else { return .None }
+    if !authorized(cfd) {
+        et_sys.posix.close_quiet(cfd)
+        return .None
+    }
+    let _nb: Result<(), et_sys.posix.SysError> = try et_sys.posix.set_nonblock_raw(cfd, true)
+    .Some(cfd)
+}
+
+pub fn Listener.close(mut listener: Listener) needs {
+    et_bin.sys.EtBinSys,
+    et_sys.posix.EtSys,
+} {
+    if listener.fd >= 0i32 {
+        et_sys.posix.close_quiet(listener.fd)
+        listener.fd = -1i32
+    }
+    if listener.path.is_empty() {
+        return
+    }
+    let dir: str = parent_dir(listener.path)
+    if (try lock_directory(dir)) is .Ok(lock_fd) {
+        if (try et_bin.sys.lstat_info(listener.path)) is .Ok(st) {
+            if st.dev == listener.dev && st.ino == listener.ino {
+                et_bin.sys.unlink_path(listener.path)
+            }
+        }
+        et_sys.posix.close_quiet(lock_fd)
+    }
+    listener.path = ""
+}
+
+/// Connect to an existing same-user `0600` Unix IPC socket.
+/// Returns `Ok(fd)` on success, or `Err((errno_code, msg))`.
+pub fn connect_raw(path: str) -> Result<i32, (i32, str)> needs {
+    et_bin.sys.EtBinSys,
+    et_sys.posix.EtSys,
+} {
+    let dir: str = parent_dir(path)
+    if (try private_dir(dir)) is .Err(e) {
+        return .Err((13i32, e.message))
+    }
+    let st: et_bin.sys.LstatInfo = match try et_bin.sys.lstat_info(path) {
+        .Ok(s) => s,
+        .Err(e) => return .Err((e.errno_code, "IPC socket unavailable (errno ${e.errno_code})")),
+    }
+    if st.file_type != et_bin.sys.STAT_SOCKET
+        || st.uid != et_bin.sys.geteuid()
+        || (st.mode & 0o077u32) != 0u32
+    {
+        return .Err((13i32, "unsafe IPC socket"))
+    }
+    let fd: i32 = match try et_bin.sys.unix_connect(path, TIMEOUT_MS) {
+        .Ok(f) => f,
+        .Err(e) => return .Err((e.errno_code, "failed connecting to IPC socket (errno ${e.errno_code})")),
+    }
+    if !authorized(fd) {
+        et_sys.posix.close_quiet(fd)
+        return .Err((13i32, "permission denied"))
+    }
+    .Ok(fd)
+}
+
+pub fn connect(path: str) -> i32 needs {
+    et_bin.sys.EtBinSys,
+    et_sys.posix.EtSys,
+} fails { et_bin.sys.MsgError } {
+    match connect_raw(path) {
+        .Ok(fd) => fd,
+        .Err((_, msg)) => fail et_bin.sys.msg_err(msg),
+    }
+}
+
+// ── Big-Endian Codecs & Framing ──────────────────────────────────────────────
+
+pub fn push_u32_be(mut dst: Vec<u8>, v: u32) {
+    dst.push(((v >> 24u32) & 255u32).to_u8())
+    dst.push(((v >> 16u32) & 255u32).to_u8())
+    dst.push(((v >> 8u32) & 255u32).to_u8())
+    dst.push((v & 255u32).to_u8())
+}
+
+pub fn push_i64_be(mut dst: Vec<u8>, v: i64) {
+    let u: u64 = v.to_u64()
+    dst.push(((u >> 56u64) & 255u64).to_u8())
+    dst.push(((u >> 48u64) & 255u64).to_u8())
+    dst.push(((u >> 40u64) & 255u64).to_u8())
+    dst.push(((u >> 32u64) & 255u64).to_u8())
+    dst.push(((u >> 24u64) & 255u64).to_u8())
+    dst.push(((u >> 16u64) & 255u64).to_u8())
+    dst.push(((u >> 8u64) & 255u64).to_u8())
+    dst.push((u & 255u64).to_u8())
+}
+
+pub fn read_u32_be(src: [u8], off: u64) -> u32 {
+    (src[off].to_u32() << 24u32)
+        | (src[off + 1u64].to_u32() << 16u32)
+        | (src[off + 2u64].to_u32() << 8u32)
+        | src[off + 3u64].to_u32()
+}
+
+pub fn read_i64_be(src: [u8], off: u64) -> i64 {
+    let u: u64 = (src[off].to_u64() << 56u64)
+        | (src[off + 1u64].to_u64() << 48u64)
+        | (src[off + 2u64].to_u64() << 40u64)
+        | (src[off + 3u64].to_u64() << 32u64)
+        | (src[off + 4u64].to_u64() << 24u64)
+        | (src[off + 5u64].to_u64() << 16u64)
+        | (src[off + 6u64].to_u64() << 8u64)
+        | src[off + 7u64].to_u64()
+    u.to_i64()
+}
+
+pub fn push_mux_string(mut dst: Vec<u8>, data: [u8]) {
+    push_u32_be(mut dst, data.len.to_u32())
+    dst.push_bytes(data)
+}
+
+pub fn push_mux_str(mut dst: Vec<u8>, s: str) {
+    let raw: Vec<u8> = std.bytes.of_str(s)
+    push_mux_string(mut dst, raw)
+}
+
+pub fn mux_frame(payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(4u64 + payload.len)
+    push_u32_be(mut out, payload.len.to_u32())
+    out.push_bytes(payload)
+    out
+}
+
+/// `#819` control frame: `[opcode: u8][length: u32 BE][payload]`.
+pub fn control_frame(opcode: u8, payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(5u64 + payload.len)
+    out.push(opcode)
+    push_u32_be(mut out, payload.len.to_u32())
+    out.push_bytes(payload)
+    out
+}
+
+pub struct MuxDecoder {
+    pub data: Vec<u8>,
+    pub pos: u64,
+}
+
+pub fn MuxDecoder.new(move data: Vec<u8>) -> MuxDecoder {
+    MuxDecoder { data: move data, pos: 0u64 }
+}
+
+pub fn MuxDecoder.remaining(dec: MuxDecoder) -> u64 {
+    if dec.pos >= dec.data.len() { 0u64 } else { dec.data.len() - dec.pos }
+}
+
+pub fn MuxDecoder.next_u32(mut dec: MuxDecoder) -> u32 fails { et_bin.sys.MsgError } {
+    if dec.remaining() < 4u64 {
+        fail et_bin.sys.msg_err("short mux integer")
+    }
+    let v: [u8] = dec.data.view_of()
+    let val: u32 = read_u32_be(v, dec.pos)
+    dec.pos += 4u64
+    val
+}
+
+pub fn MuxDecoder.next_bytes(mut dec: MuxDecoder) -> Vec<u8> fails { et_bin.sys.MsgError } {
+    let n: u64 = dec.next_u32()?.to_u64()
+    if dec.remaining() < n {
+        fail et_bin.sys.msg_err("short mux string")
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let v: [u8] = dec.data.view_of()
+    out.push_bytes(v[dec.pos..dec.pos + n])
+    dec.pos += n
+    out
+}
+
+pub fn MuxDecoder.next_str(mut dec: MuxDecoder) -> str fails { et_bin.sys.MsgError } {
+    let raw: Vec<u8> = dec.next_bytes()?
+    et_bin.sys.bytes_to_str_lossy(raw)
+}
+
+/// Blocking bounded read of exactly `want` bytes from `fd` (supports optional timeout).
+pub fn read_exact_timeout(
+    fd: i32,
+    want: u64,
+    timeout_ns: Option<u64>,
+) -> Vec<u8> needs { et_bin.sys.EtBinSys, et_sys.posix.EtSys } fails { et_bin.sys.MsgError } {
+    let out: Vec<u8> = Vec.with_capacity<u8>(want)
+    let scratch: Vec<u8> = Vec.filled<u8>(8192u64, 0u8)
+    let dl: Option<u64> = match timeout_ns {
+        .Some(ns) => .Some(et_net.deadline_after(std.perf.now_ns(), ns)),
+        .None => .None,
+    }
+    while out.len() < want {
+        if dl is .Some(deadline) {
+            let now: u64 = std.perf.now_ns()
+            if now >= deadline {
+                fail et_bin.sys.msg_err("IPC read timed out")
+            }
+            let rem_ms: i32 = et_net.remaining_ns_to_poll_ms(deadline - now)
+            let fds: Vec<i32> = [fd]
+            let evs: Vec<i16> = [et_bin.sys.POLL_IN]
+            let revs: Vec<i16> = [0i16]
+            let _pr: Result<i32, et_bin.sys.BinSysError> =
+                try et_bin.sys.poll_many(fds, evs, mut revs, rem_ms)
+        } else {
+            let fds: Vec<i32> = [fd]
+            let evs: Vec<i16> = [et_bin.sys.POLL_IN]
+            let revs: Vec<i16> = [0i16]
+            let _pr: Result<i32, et_bin.sys.BinSysError> =
+                try et_bin.sys.poll_many(fds, evs, mut revs, 200i32)
+        }
+        let rem: u64 = want - out.len()
+        let chunk: u64 = std.num.min<u64>(rem, 8192u64)
+        match try et_sys.posix.read_raw(fd, mut scratch.items.slice_mut(0u64, chunk)) {
+            .Ok(0u64) => fail et_bin.sys.msg_err("unexpected EOF on IPC socket"),
+            .Ok(n) => {
+                let v: [u8] = scratch.view_of()
+                out.push_bytes(v[0u64..n])
+            }
+            .Err(e) => {
+                if e.errno_code == 11i32 || e.errno_code == 35i32 || e.errno_code == 4i32 {
+                    continue
+                }
+                fail et_bin.sys.msg_err("IPC read failed (errno ${e.errno_code})")
+            }
+        }
+    }
+    out
+}
+
+/// Blocking read of one OpenSSH mux frame payload `[len: u32 BE][body]`.
+pub fn read_mux_frame(
+    fd: i32,
+    timeout_ns: Option<u64>,
+) -> Vec<u8> needs { et_bin.sys.EtBinSys, et_sys.posix.EtSys } fails { et_bin.sys.MsgError } {
+    let hdr: Vec<u8> = read_exact_timeout(fd, 4u64, timeout_ns)?
+    let hv: [u8] = hdr.view_of()
+    let length: u64 = read_u32_be(hv, 0u64).to_u64()
+    if length < 4u64 || length > MAX_FRAME {
+        fail et_bin.sys.msg_err("bad mux frame length")
+    }
+    read_exact_timeout(fd, length, timeout_ns)?
+}
+
+/// Non-blocking incremental frame reader (reads exact target bytes so subsequent `SCM_RIGHTS`
+/// bytes are never over-consumed).
+pub struct FrameReader {
+    pub bytes: Vec<u8>,
+    pub control: bool,
+    pub started_ns: u64,
+}
+
+pub fn FrameReader.new(control: bool) -> FrameReader {
+    FrameReader {
+        bytes: Vec.new<u8>(),
+        control,
+        started_ns: std.perf.now_ns(),
+    }
+}
+
+pub fn FrameReader.poll_frame(
+    mut reader: FrameReader,
+    fd: i32,
+) -> Option<Vec<u8>> needs { et_sys.posix.EtSys } fails { et_bin.sys.MsgError } {
+    let header_len: u64 = if reader.control { 5u64 } else { 4u64 }
+    let scratch: Vec<u8> = Vec.filled<u8>(8192u64, 0u8)
+    while true {
+        let target: u64 = if reader.bytes.len() < header_len {
+            header_len
+        } else {
+            let v: [u8] = reader.bytes.view_of()
+            let len_off: u64 = header_len - 4u64
+            let body_len: u64 = read_u32_be(v, len_off).to_u64()
+            if body_len > MAX_FRAME || (!reader.control && body_len < 4u64) {
+                fail et_bin.sys.msg_err("IPC frame exceeds limit")
+            }
+            header_len + body_len
+        }
+        if reader.bytes.len() == target && target >= header_len {
+            reader.started_ns = std.perf.now_ns()
+            let out: Vec<u8> = Vec.with_capacity<u8>(reader.bytes.len())
+            let v: [u8] = reader.bytes.view_of()
+            out.push_bytes(v)
+            reader.bytes.clear()
+            return .Some(move out)
+        }
+        let want: u64 = std.num.min<u64>(8192u64, target - reader.bytes.len())
+        match try et_sys.posix.read_raw(fd, mut scratch.items.slice_mut(0u64, want)) {
+            .Ok(0u64) => fail et_bin.sys.msg_err("unexpected EOF"),
+            .Ok(n) => {
+                let v: [u8] = scratch.view_of()
+                reader.bytes.push_bytes(v[0u64..n])
+            }
+            .Err(e) => {
+                if e.errno_code == 4i32 {
+                    continue
+                }
+                if e.errno_code == 11i32 || e.errno_code == 35i32 {
+                    if reader.bytes.len() > 0u64 {
+                        let now: u64 = std.perf.now_ns()
+                        if now >= reader.started_ns && (now - reader.started_ns) > TIMEOUT_NS {
+                            fail et_bin.sys.msg_err("IPC frame read timed out")
+                        }
+                    }
+                    return .None
+                }
+                fail et_bin.sys.msg_err("IPC read error (errno ${e.errno_code})")
+            }
+        }
+    }
+    .None
+}
+
+/// Non-blocking flush of a queued byte vector to `fd`. Returns number of bytes flushed.
+pub fn flush_nonblock(fd: i32, mut queue: Vec<u8>) -> u64 needs {
+    et_sys.posix.EtSys,
+} fails { et_bin.sys.MsgError } {
+    if queue.len() == 0u64 {
+        return 0u64
+    }
+    let v: [u8] = queue.view_of()
+    match try et_sys.posix.write_raw(fd, v) {
+        .Ok(0u64) => fail et_bin.sys.msg_err("write returned zero"),
+        .Ok(n) => {
+            if n >= queue.len() {
+                queue.clear()
+            } else {
+                let rest: Vec<u8> = Vec.with_capacity<u8>(queue.len() - n)
+                let v2: [u8] = queue.view_of()
+                rest.push_bytes(v2[n..queue.len()])
+                queue.clear()
+                queue.push_bytes(rest)
+            }
+            n
+        }
+        .Err(e) => {
+            if e.errno_code == 11i32 || e.errno_code == 35i32 || e.errno_code == 4i32 {
+                0u64
+            } else {
+                fail et_bin.sys.msg_err("IPC write failed (errno ${e.errno_code})")
+            }
+        }
+    }
+}

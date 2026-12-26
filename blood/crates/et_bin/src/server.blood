@@ -1,0 +1,357 @@
+/// `etserver` role implementation: INI + CLI resolution, `--daemon`, `--pidfile`,
+/// `ETSERVER_READY` notification, and SIGINT/SIGTERM graceful shutdown.
+namespace et_bin.server
+
+priv const DAEMON_READY_TIMEOUT_NS: u64 = 15_000_000_000u64
+
+priv fn load_server_env() -> et_cli.server.ServerEnv needs { std.sys.Env } {
+    let home: Option<str> = std.sys.Env.var("HOME")
+    let xdg_state: Option<str> = std.sys.Env.var("XDG_STATE_HOME")
+    let tmp: str = match std.sys.Env.var("TMPDIR") {
+        .Some(v) => if v.is_empty() { "/tmp" } else { v },
+        .None => "/tmp",
+    }
+    let platform: et_cli.logging.HostPlatform = if std.os.target() is .MacOs {
+        .MacOs
+    } else if std.os.target() is .Windows {
+        .Windows
+    } else {
+        .Unix
+    }
+    let default_debug: str = et_cli.logging.resolve_default_debug_log_directory(
+        platform,
+        home,
+        xdg_state,
+        .None,
+        tmp,
+    )
+    et_cli.server.ServerEnv {
+        et_debug: std.sys.Env.var("ET_DEBUG"),
+        et_verbose: std.sys.Env.var("ET_VERBOSE"),
+        et_logdir: std.sys.Env.var("ET_LOGDIR"),
+        default_debug_logdir: default_debug,
+        temp_dir: tmp,
+    }
+}
+
+priv fn has_explicit_cfgfile(args: [str]) -> bool {
+    for i: u64 in 0u64..args.len {
+        let a: str = args[i]
+        if a == "--cfgfile" || a.starts_with("--cfgfile=") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn read_ini_if_needed(
+    cfgfile: str,
+    explicit: bool,
+) -> Option<str> needs { std.sys.Fs } fails { et_bin.sys.MsgError } {
+    let exists: bool = match try std.sys.Fs.exists(cfgfile) {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+    if !explicit && !exists {
+        return .None
+    }
+    let text: Result<str, std.sys.IoError> = try {
+        let raw: Vec<u8> = std.sys.Fs.read(cfgfile)?
+        et_bin.sys.bytes_to_str_lossy(raw)
+    }
+    match move text {
+        .Ok(s) => .Some(s),
+        .Err(_) => {
+            if !explicit {
+                .None
+            } else {
+                fail et_bin.sys.msg_err("etserver: could not read configuration file: $cfgfile")
+            }
+        }
+    }
+}
+
+priv fn spawn_daemon_child(raw_args: [str]) -> i32 needs {
+    et_bin.sys.EtBinSys,
+    et_sys.posix.EtSys,
+} {
+    let exe: str = match try et_bin.sys.self_exe() {
+        .Ok(p) => p,
+        .Err(_) => {
+            et_bin.sys.write_stderr_str("etserver: could not resolve self executable path\n")
+            return 1i32
+        }
+    }
+    let argv: Vec<str> = Vec.with_capacity<str>(raw_args.len + 3u64)
+    argv.push(exe)
+    argv.push("server")
+    argv.push("--daemon-child")
+    for i: u64 in 0u64..raw_args.len {
+        let a: str = raw_args[i]
+        if a != "--daemon" {
+            argv.push(a.clone())
+        }
+    }
+    let proc: et_bin.sys.SpawnedProc = match try et_bin.sys.spawn_exec(
+        argv,
+        et_bin.sys.STDIO_NULL,
+        et_bin.sys.STDIO_PIPE,
+        et_bin.sys.STDIO_PIPE,
+        true,
+    ) {
+        .Ok(p) => p,
+        .Err(e) => {
+            et_bin.sys.write_stderr_str("etserver: failed to spawn daemon child (errno ${e.errno_code})\n")
+            return 1i32
+        }
+    }
+
+    let deadline: u64 = et_net.deadline_after(std.perf.now_ns(), DAEMON_READY_TIMEOUT_NS)
+    let _nb: Result<(), et_sys.posix.SysError> =
+        try et_sys.posix.set_nonblock_raw(proc.stdout_fd, true)
+    let buf: Vec<u8> = Vec.new<u8>()
+    let scratch: Vec<u8> = Vec.filled<u8>(1024u64, 0u8)
+    let ready_line: Option<str> = .None
+
+    while std.perf.now_ns() < deadline {
+        let fds: Vec<i32> = [proc.stdout_fd]
+        let evs: Vec<i16> = [et_bin.sys.POLL_IN]
+        let revs: Vec<i16> = [0i16]
+        let rem_ms: i32 = et_net.remaining_ns_to_poll_ms(deadline - std.perf.now_ns())
+        let step: i32 = if rem_ms > 200i32 { 200i32 } else { rem_ms }
+        let _pr: Result<i32, et_bin.sys.BinSysError> =
+            try et_bin.sys.poll_many(fds, evs, mut revs, step)
+        if revs[0u64] != 0i16 {
+            let rr: Result<u64, et_sys.posix.SysError> =
+                try et_sys.posix.read_raw(proc.stdout_fd, mut scratch.items.slice_mut(0u64, 1024u64))
+            match rr {
+                .Ok(0u64) => break,
+                .Ok(n) => {
+                    let v: [u8] = scratch.view_of()
+                    buf.push_bytes(v[0u64..n])
+                    let text: str = et_bin.sys.bytes_to_str_lossy(buf)
+                    if et_cli.find_byte(text, 10u8) is .Some(nl) {
+                        let line: str = text[0u64..nl].clone()
+                        if line.starts_with("ETSERVER_READY ") {
+                            ready_line = .Some(line)
+                            break
+                        }
+                    }
+                }
+                .Err(e) => {
+                    if e.errno_code != 11i32 && e.errno_code != 35i32 {
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    et_sys.posix.close_quiet(proc.stdout_fd)
+    match ready_line {
+        .Some(line) => {
+            et_sys.posix.close_quiet(proc.stderr_fd)
+            et_bin.sys.write_stdout_str("$line\n")
+            0i32
+        }
+        .None => {
+            let err_bytes: Vec<u8> = et_bin.sys.read_all_fd_limited(
+                proc.stderr_fd,
+                4096u64,
+                .Some(et_net.deadline_after(std.perf.now_ns(), 500_000_000u64)),
+            )
+            et_sys.posix.close_quiet(proc.stderr_fd)
+            et_bin.sys.kill_pid(proc.pid, et_bin.sys.SIG_TERM)
+            let _w: Result<i32, et_bin.sys.BinSysError> = try et_bin.sys.waitpid_blocking(proc.pid)
+            let err_str: str = et_bin.sys.bytes_to_str_lossy(err_bytes)
+            if err_str.is_empty() {
+                et_bin.sys.write_stderr_str("etserver: daemon did not become ready\n")
+            } else {
+                et_bin.sys.write_stderr_str(err_str)
+            }
+            1i32
+        }
+    }
+}
+
+priv fn write_pidfile(path: str) needs { et_bin.sys.EtBinSys } fails { et_bin.sys.BinSysError } {
+    let pid: i32 = et_bin.sys.getpid()
+    let line: str = "${pid}\n"
+    let raw: Vec<u8> = std.bytes.of_str(line)
+    et_bin.sys.write_file_mode(path, raw, 0o644u32)?
+}
+
+pub fn run(args: [str]) -> i32 needs {
+    std.sys.Net,
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Env,
+    std.os.Libc,
+    std.tasks.Tasks,
+    et_sys.posix.EtSys,
+    et_sys.sodium.Sodium,
+    et_bin.sys.EtBinSys,
+} {
+    let parsed: et_cli.server.ServerArgs = match try et_cli.server.ServerArgs.parse_args(args) {
+        .Ok(p) => move p,
+        .Err(e) => {
+            let msg: str = e.message()
+            if e.is_stderr() {
+                et_bin.sys.write_stderr_str("$msg\n")
+            } else {
+                et_bin.sys.write_stdout_str("$msg\n")
+            }
+            return e.exit_code()
+        }
+    }
+
+    if parsed.daemon && !parsed.daemon_child {
+        return spawn_daemon_child(args)
+    }
+
+    let explicit_cfg: bool = has_explicit_cfgfile(args)
+    let ini_text: Option<str> = match try read_ini_if_needed(parsed.cfgfile, explicit_cfg) {
+        .Ok(v) => move v,
+        .Err(err) => {
+            et_bin.sys.write_stderr_str("${err.message}\n")
+            return 1i32
+        }
+    }
+
+    let env: et_cli.server.ServerEnv = load_server_env()
+    let resolved: et_cli.server.ServerConfig =
+        match try et_cli.server.resolve_config_with_env(parsed, ini_text, env) {
+            .Ok(c) => move c,
+            .Err(err) => {
+                et_bin.sys.write_stderr_str("etserver: ${err.message()}\n")
+                return 1i32
+            }
+        }
+
+    let logger: et_bin.logging.Logger = et_bin.logging.Logger.init(
+        "etserver",
+        et_bin.logging.LogConfig {
+            logdir: .Some(resolved.log_directory.clone()),
+            logtostdout: parsed.logtostdout,
+            silent: resolved.silent,
+            verbose: resolved.verbose,
+        },
+    )
+    defer logger.close()
+    logger.log(
+        1u8,
+        "etserver starting port=${resolved.port} backlog=${resolved.listen_backlog} log_size=${resolved.log_size} telemetry_cfg=${resolved.telemetry} (telemetry always disabled)",
+    )
+
+    let bind_ip_opt: Option<str> =
+        if parsed.bindip is .Some(_) || resolved.bind_ip != std.sys.IpAddr.V4(std.sys.Ipv4Addr.UNSPECIFIED) {
+            .Some(std.text.show<std.sys.IpAddr>(resolved.bind_ip))
+        } else {
+            .None
+        }
+
+    let rt_cfg: et_server.runtime.ServerConfig = et_server.runtime.ServerConfig {
+        port: resolved.port,
+        bind_ip: move bind_ip_opt,
+        router_path: resolved.server_fifo.clone(),
+        backlog: resolved.listen_backlog,
+        disconnect_timeout_seconds: resolved.disconnect_timeout_seconds,
+        recovery_grace_ns: et_core.RECOVERY_GRACE_NS,
+        xauthority_dir: .None,
+    }
+
+    let sig_fd: i32 = match try et_bin.sys.signals_init(et_bin.sys.SignalMask {
+        int_term: true,
+        winch: false,
+        hup: false,
+    }) {
+        .Ok(fd) => fd,
+        .Err(_) => -1i32,
+    }
+
+    let .Ok((rt, handle)) = try et_server.runtime.Runtime.bind(rt_cfg) else {
+        et_bin.sys.write_stderr_str("etserver: failed to bind server\n")
+        return 1i32
+    }
+
+    let pidfile_opt: Option<str> = parsed.pidfile.clone()
+    if pidfile_opt is .Some(pf) {
+        if (try write_pidfile(pf)).is_err() {
+            et_bin.sys.write_stderr_str("etserver: failed to write pidfile: $pf\n")
+            handle.release()
+            rt.close()
+            return 1i32
+        }
+    }
+
+    let local_addr: std.sys.SocketAddr = handle.local_addr()
+    let router_path: str = handle.router_path()
+    let addr_str: str = std.text.show<std.sys.SocketAddr>(local_addr)
+    et_bin.sys.write_stdout_str("ETSERVER_READY tcp=$addr_str router=$router_path\n")
+
+    if parsed.daemon_child {
+        et_bin.sys.redirect_stdio_devnull()
+    }
+
+    let sig_ch: std.sync.Channel<et_server.runtime.RuntimeHandle> =
+        std.sync.Channel.new<et_server.runtime.RuntimeHandle>(1u64)
+    match sig_ch.try_send(handle.share()) {
+        .Ok(_) => {}
+        .Err(.Full { item }) => item.release(),
+        .Err(.Closed { item }) => item.release(),
+    }
+    let stop_flag: std.sync.Shared<std.sync.Atomic<bool>> =
+        std.sync.Shared.new(std.sync.Atomic.new<bool>(false))
+
+    scope {
+        let watcher: std.tasks.Task<(), std.tasks.NoError> = fork {
+            let watcher_stop: std.sync.Shared<std.sync.Atomic<bool>> =
+                std.sync.Shared.share(stop_flag)
+            if (try sig_ch.recv()) is .Ok(sig_handle) {
+                while true {
+                    let stopped: bool = std.sync.Shared.with(watcher_stop, { a =>
+                        a.load(std.sync.Ordering.Acquire)
+                    })
+                    if stopped {
+                        break
+                    }
+                    let flags: i32 = et_bin.sys.signals_take_flags()
+                    if (flags & (et_bin.sys.SIG_FLAG_INT | et_bin.sys.SIG_FLAG_TERM)) != 0i32 {
+                        sig_handle.shutdown()
+                        break
+                    }
+                    if sig_fd >= 0i32 {
+                        let fds: Vec<i32> = [sig_fd]
+                        let evs: Vec<i16> = [et_bin.sys.POLL_IN]
+                        let revs: Vec<i16> = [0i16]
+                        let _pr: Result<i32, et_bin.sys.BinSysError> =
+                            try et_bin.sys.poll_many(fds, evs, mut revs, 100i32)
+                    } else {
+                        et_bin.sys.sleep_ms(100u32)
+                    }
+                }
+                sig_handle.release()
+            }
+            std.sync.Shared.release(move watcher_stop)
+        }
+        rt.run()
+        std.sync.Shared.with(stop_flag, { a =>
+            a.store(true, std.sync.Ordering.Release)
+        })
+        let _j: () = watcher.join_ok()
+    }
+
+    std.sync.Channel.close_drain<et_server.runtime.RuntimeHandle>(
+        move sig_ch,
+        { move h => h.release() },
+    )
+    std.sync.Shared.release(move stop_flag)
+    handle.release()
+    if pidfile_opt is .Some(pf) {
+        et_bin.sys.unlink_path(pf)
+    }
+    0i32
+}

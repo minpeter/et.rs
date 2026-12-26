@@ -1,0 +1,334 @@
+/// Pure state machine mirroring upstream `BackedReader`: reassembles 4-byte BE framed
+/// packets, decrypts them, and replays catchup packets before resuming live reads.
+namespace et_core.backed_reader
+
+pub const MIN_SOCKET_READ: u64 = 16u64 * 1024u64
+pub const MAX_SOCKET_READ: u64 = 256u64 * 1024u64
+pub const CLIENT_MAX_SOCKET_READ: u64 = 64u64 * 1024u64
+pub const SERVER_MAX_SOCKET_READ: u64 = 96u64 * 1024u64
+
+priv const KEEP_ALIVE: u8 = 0u8
+
+@derive(std.Eq)
+pub enum ReadItem {
+    Packet { packet: et_core.packet.Packet },
+    NeedMore,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum ReadError {
+    Frame { err: et_core.framing.FrameError },
+    Packet { err: et_core.packet.PacketError },
+    Crypto { err: et_core.crypto.DecryptError },
+    Unencrypted,
+}
+
+pub struct BackedReader {
+    priv crypto: et_core.crypto.CryptoHandler,
+    priv partial: Vec<u8>,
+    priv offset: u64,
+    priv filled: u64,
+    priv replay: std.VecDeque<et_core.packet.Packet>,
+    priv sequence: i64,
+    priv data_sequence: i64,
+    priv connected: bool,
+    priv read_hint: u64,
+    priv read_requested: u64,
+    priv last_frame_len: u64,
+    priv max_socket_read: u64,
+}
+
+pub fn BackedReader.new(move crypto: et_core.crypto.CryptoHandler, connected: bool) -> BackedReader {
+    BackedReader {
+        crypto: move crypto,
+        partial: Vec.new<u8>(),
+        offset: 0u64,
+        filled: 0u64,
+        replay: std.VecDeque.new<et_core.packet.Packet>(),
+        sequence: 0i64,
+        data_sequence: 0i64,
+        connected,
+        read_hint: MIN_SOCKET_READ,
+        read_requested: 0u64,
+        last_frame_len: 0u64,
+        max_socket_read: MAX_SOCKET_READ,
+    }
+}
+
+pub fn BackedReader.with_max_socket_read(move r: BackedReader, bytes: u64) -> BackedReader {
+    r.max_socket_read = std.num.max<u64>(bytes, MIN_SOCKET_READ)
+    r
+}
+
+priv fn BackedReader.ensure_read_space(mut r: BackedReader, min_space: u64) {
+    if r.offset == r.filled {
+        r.offset = 0u64
+        r.filled = 0u64
+    } else if r.offset > 0u64
+        && (r.partial.len() - r.filled < min_space
+            || r.offset >= 64u64 * 1024u64
+            || (r.filled - r.offset) <= 16u64 * 1024u64)
+    {
+        let remaining: u64 = r.filled - r.offset
+        let mut_view: [u8] = r.partial.view_of_mut()
+        std.slice.copy_within<u8>(mut mut_view, 0u64, r.offset, remaining)
+        r.offset = 0u64
+        r.filled = remaining
+    }
+    let required: u64 = r.filled + min_space
+    if r.partial.len() < required {
+        r.partial.resize_u8(required, 0u8)
+    }
+}
+
+pub fn BackedReader.prepare_read_slice(mut r: BackedReader, min_space: u64) -> [u8] {
+    r.ensure_read_space(min_space)
+    let full_len: u64 = r.partial.len()
+    r.partial.slice_mut(r.filled, full_len)
+}
+
+pub fn BackedReader.commit_read(mut r: BackedReader, count: u64) {
+    r.filled += count
+}
+
+pub fn BackedReader.feed(mut r: BackedReader, bytes: [u8]) {
+    if bytes.len == 0u64 {
+        return
+    }
+    let dst: [u8] = r.prepare_read_slice(bytes.len)
+    let _n: u64 = std.slice.copy_bytes(mut dst, bytes)
+    r.commit_read(bytes.len)
+}
+
+priv fn BackedReader.aligned_read_len(r: BackedReader, limit: u64) -> u64 {
+    let frame: u64 = r.last_frame_len
+    if frame < MIN_SOCKET_READ / 4u64 {
+        return limit
+    }
+    let pending_len: u64 = r.filled - r.offset
+    let rest: u64 = if pending_len == 0u64 {
+        0u64
+    } else if pending_len < 4u64 {
+        return limit
+    } else {
+        let pending: [u8] = r.partial.view_range(r.offset, r.filled)
+        let parsed: Result<u64, et_core.framing.FrameError> =
+            try et_core.framing.parse_be_u32_len(pending)
+        match parsed {
+            .Ok(len) => {
+                let total: u64 = 4u64 + len
+                if total > pending_len { total - pending_len } else { 0u64 }
+            }
+            .Err(_) => return limit,
+        }
+    }
+    if rest >= limit {
+        return rest
+    }
+    let whole: u64 = (limit - rest) / frame
+    if rest == 0u64 && whole == 0u64 {
+        return limit
+    }
+    rest + whole * frame
+}
+
+/// Prepare a mutable slice into the internal buffer sized for the next socket read.
+/// Report bytes actually read via `commit_socket_read`.
+pub fn BackedReader.prepare_socket_read(mut r: BackedReader) -> [u8] {
+    if r.offset == r.filled
+        && r.read_hint == MIN_SOCKET_READ
+        && r.partial.cap() > 4u64 * MIN_SOCKET_READ
+    {
+        r.partial = Vec.new<u8>()
+        r.offset = 0u64
+        r.filled = 0u64
+    }
+    let size: u64 = r.aligned_read_len(r.read_hint)
+    r.read_requested = size
+    r.ensure_read_space(size)
+    r.partial.slice_mut(r.filled, r.filled + size)
+}
+
+pub fn BackedReader.commit_socket_read(mut r: BackedReader, count: u64) {
+    r.commit_read(count)
+    if count >= r.read_requested {
+        r.read_hint = std.num.min<u64>(r.read_hint * 4u64, r.max_socket_read)
+    } else if count < r.read_hint / 4u64 {
+        r.read_hint = std.num.max<u64>(r.read_hint / 2u64, MIN_SOCKET_READ)
+    }
+}
+
+pub fn BackedReader.has_buffered_data(r: BackedReader) -> bool {
+    if !r.connected {
+        return false
+    }
+    if !r.replay.is_empty() {
+        return true
+    }
+    let avail_len: u64 = r.filled - r.offset
+    if avail_len < 4u64 {
+        return false
+    }
+    let avail: [u8] = r.partial.view_range(r.offset, r.filled)
+    let parsed: Result<u64, et_core.framing.FrameError> =
+        try et_core.framing.parse_be_u32_len(avail)
+    match parsed {
+        .Ok(len) => len < et_core.packet.HEADER_LEN || avail_len >= 4u64 + len,
+        .Err(_) => true,
+    }
+}
+
+priv fn decode_packet(
+    mut crypto: et_core.crypto.CryptoHandler,
+    serialized: [u8],
+) -> et_core.packet.Packet needs { et_sys.sodium.Sodium } fails { ReadError } {
+    if serialized.len < et_core.packet.HEADER_LEN {
+        fail ReadError.Packet { err: et_core.packet.PacketError.Short }
+    }
+    if serialized[0] == 0u8 {
+        fail ReadError.Unencrypted
+    }
+    let ct: [u8] = serialized[et_core.packet.HEADER_LEN..serialized.len]
+    let pt_res: Result<Vec<u8>, et_core.crypto.DecryptError> = try crypto.decrypt(ct)
+    match move pt_res {
+        .Ok(pt) => et_core.packet.Packet.raw(false, serialized[1], move pt),
+        .Err(e) => fail ReadError.Crypto { err: e },
+    }
+}
+
+priv fn BackedReader.note_data(mut r: BackedReader, packet: et_core.packet.Packet) {
+    if packet.header() != KEEP_ALIVE {
+        r.data_sequence = r.sequence
+    }
+}
+
+pub fn BackedReader.pop_live(
+    mut r: BackedReader,
+) -> ReadItem needs { et_sys.sodium.Sodium } fails { ReadError } {
+    if !r.connected {
+        return ReadItem.NeedMore
+    }
+    let avail_len: u64 = r.filled - r.offset
+    if avail_len < 4u64 {
+        return ReadItem.NeedMore
+    }
+    let len_res: Result<u64, et_core.framing.FrameError> =
+        try et_core.framing.parse_be_u32_len(r.partial.view_range(r.offset, r.filled))
+    let len: u64 = match len_res {
+        .Ok(n) => n,
+        .Err(e) => fail ReadError.Frame { err: e },
+    }
+    if len < et_core.packet.HEADER_LEN {
+        fail ReadError.Frame { err: et_core.framing.FrameError.TooSmall }
+    }
+    if avail_len < 4u64 + len {
+        return ReadItem.NeedMore
+    }
+    let start: u64 = r.offset + 4u64
+    let end: u64 = start + len
+    r.offset = end
+    r.last_frame_len = 4u64 + len
+    let pkt_res: Result<et_core.packet.Packet, ReadError> =
+        try decode_packet(mut r.crypto, r.partial.view_range(start, end))
+    if r.offset == r.filled {
+        r.offset = 0u64
+        r.filled = 0u64
+    }
+    let packet: et_core.packet.Packet = match move pkt_res {
+        .Ok(p) => move p,
+        .Err(e) => fail e,
+    }
+    r.sequence += 1i64
+    r.note_data(packet)
+    ReadItem.Packet { packet: move packet }
+}
+
+pub fn BackedReader.pop(
+    mut r: BackedReader,
+) -> ReadItem needs { et_sys.sodium.Sodium } fails { ReadError } {
+    if !r.connected {
+        return ReadItem.NeedMore
+    }
+    if r.replay.pop_front() is .Some(packet) {
+        return ReadItem.Packet { packet: move packet }
+    }
+    r.pop_live()?
+}
+
+pub fn BackedReader.reset(
+    mut r: BackedReader,
+    salt: [u8],
+) needs { et_sys.sodium.Sodium } fails { et_core.crypto.ProofError } {
+    r.crypto.rekey(salt)?
+    r.partial.clear()
+    r.offset = 0u64
+    r.filled = 0u64
+    r.replay.clear()
+    r.sequence = 0i64
+    r.data_sequence = 0i64
+    r.connected = false
+}
+
+pub fn BackedReader.revive(
+    mut r: BackedReader,
+    catchup: Vec<Vec<u8>>,
+) needs { et_sys.sodium.Sodium } fails { ReadError } {
+    let staged_crypto: et_core.crypto.CryptoHandler = r.crypto.clone()
+    let decoded: Vec<et_core.packet.Packet> = Vec.with_capacity<et_core.packet.Packet>(catchup.len())
+    let carries_data: bool = false
+    let i: u64 = 0u64
+    while i < catchup.len() {
+        let pkt: et_core.packet.Packet = decode_packet(mut staged_crypto, catchup[i])?
+        if pkt.header() != KEEP_ALIVE {
+            carries_data = true
+        }
+        decoded.push(move pkt)
+        i += 1u64
+    }
+    let n: i64 = catchup.len().to_i64()
+    r.partial.clear()
+    r.offset = 0u64
+    r.filled = 0u64
+    r.crypto = move staged_crypto
+    let j: u64 = 0u64
+    while j < decoded.len() {
+        r.replay.push_back(decoded[j].clone())
+        j += 1u64
+    }
+    r.sequence += n
+    if carries_data {
+        r.data_sequence = r.sequence
+    }
+    r.connected = true
+}
+
+pub fn BackedReader.unread(mut r: BackedReader, move packet: et_core.packet.Packet) {
+    r.replay.push_back(move packet)
+}
+
+pub fn BackedReader.invalidate(mut r: BackedReader) {
+    r.partial.clear()
+    r.offset = 0u64
+    r.filled = 0u64
+    r.connected = false
+}
+
+pub fn BackedReader.sequence(r: BackedReader) -> i64 {
+    r.sequence
+}
+
+pub fn BackedReader.data_sequence(r: BackedReader) -> i64 {
+    r.data_sequence
+}
+
+pub fn BackedReader.connected(r: BackedReader) -> bool {
+    r.connected
+}
+
+pub fn BackedReader.buffered_unread(r: BackedReader) -> u64 {
+    r.filled - r.offset
+}
+
+pub fn BackedReader.partial_capacity(r: BackedReader) -> u64 {
+    r.partial.cap()
+}

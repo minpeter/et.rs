@@ -1,0 +1,119 @@
+/// Multi-call Eternal Terminal binary entrypoint (`et`, `etserver`, `etterminal`, `htm`, `htmd`).
+///
+/// Dispatches by `argv[0]` basename (busybox-style symlinks) or leading positional
+/// subcommand (`et client|server|terminal|htm|htmd`).
+namespace et_bin
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Role {
+    Client,
+    Server,
+    Terminal,
+    Htm,
+    Htmd,
+}
+
+/// Extract basename of `argv[0]`, stripping directory prefix and optional `.exe` suffix.
+pub fn prog_basename(argv0: str) -> str {
+    let base: str = argv0.clone()
+    if et_cli.rfind_byte(base, 47u8) is .Some(slash) {
+        base = base[slash + 1u64..base.len()].clone()
+    }
+    if et_cli.rfind_byte(base, 92u8) is .Some(bs) {
+        base = base[bs + 1u64..base.len()].clone()
+    }
+    if base.ends_with(".exe") && base.len() > 4u64 {
+        base = base[0u64..base.len() - 4u64].clone()
+    }
+    base
+}
+
+/// Resolve the active role and remaining argument vector from `argv[0]` and `args`.
+pub fn resolve_dispatch(argv0: str, args: [str]) -> (Role, Vec<str>) {
+    let base: str = prog_basename(argv0)
+    let copy_all: Vec<str> = Vec.with_capacity<str>(args.len)
+    for i: u64 in 0u64..args.len {
+        copy_all.push(args[i].clone())
+    }
+    if base == "etserver" {
+        return (.Server, move copy_all)
+    } else if base == "etterminal" {
+        return (.Terminal, move copy_all)
+    } else if base == "htm" {
+        return (.Htm, move copy_all)
+    } else if base == "htmd" {
+        return (.Htmd, move copy_all)
+    }
+
+    if args.len > 0u64 {
+        let first: str = args[0u64]
+        let tail: Vec<str> = Vec.with_capacity<str>(args.len - 1u64)
+        for i: u64 in 1u64..args.len {
+            tail.push(args[i].clone())
+        }
+        if first == "server" {
+            return (.Server, move tail)
+        } else if first == "terminal" {
+            return (.Terminal, move tail)
+        } else if first == "htm" {
+            return (.Htm, move tail)
+        } else if first == "htmd" {
+            return (.Htmd, move tail)
+        } else if first == "client" {
+            return (.Client, move tail)
+        }
+    }
+    (.Client, move copy_all)
+}
+
+pub fn dispatch_role(role: Role, args: [str]) -> i32 needs {
+    std.sys.Net,
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Env,
+    std.os.Libc,
+    std.tasks.Tasks,
+    et_sys.posix.EtSys,
+    et_sys.sodium.Sodium,
+    et_htm.sys.HtmSys,
+    et_bin.sys.EtBinSys,
+} {
+    match role {
+        .Server => et_bin.server.run(args),
+        .Terminal => et_bin.terminal.run(args),
+        .Htm => et_bin.htm.run_client(args),
+        .Htmd => et_bin.htm.run_daemon(args),
+        .Client => et_bin.client.run(args),
+    }
+}
+
+priv fn exit_code_to_u8(code: i32) -> u8 {
+    if code < 0i32 {
+        1u8
+    } else if code > 255i32 {
+        (code & 255i32).to_u8()
+    } else {
+        code.to_u8()
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.tasks.PoolTasks,
+        et_sys.posix.EtSys,
+        et_sys.sodium.Sodium,
+        et_htm.sys.HtmSys,
+        et_bin.sys.EtBinSys,
+    } {
+        let prog: str = et_bin.sys.argv0()
+        let args: Vec<str> = std.os.args()
+        let (role, role_args): (Role, Vec<str>) = resolve_dispatch(prog, args)
+        let code: i32 = dispatch_role(role, role_args)
+        exit_code_to_u8(code)
+    }
+}

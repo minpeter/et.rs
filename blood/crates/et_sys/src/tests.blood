@@ -1,0 +1,233 @@
+/// Unit tests for `et_sys`: libsodium crypto, SCM_RIGHTS fd transfer, PTY shell, and pipe cmd.
+namespace et_sys.tests
+
+priv fn run_sodium_suite() needs { et_sys.sodium.Sodium } fails { et_sys.sodium.SodiumError } {
+    et_sys.sodium.init()?
+
+    let key: Vec<u8> = Vec.filled<u8>(32u64, 0x42u8)
+    let nonce: Vec<u8> = Vec.filled<u8>(24u64, 0u8)
+    nonce[0] = 1u8
+    let msg: Vec<u8> = std.bytes.of_str("hello eternal terminal")
+
+    let ct: Vec<u8> = et_sys.sodium.secretbox_easy(msg, nonce, key)?
+    assert ct.len() == msg.len() + et_sys.sodium.MAC_LEN
+
+    let pt: Vec<u8> = et_sys.sodium.secretbox_open_easy(ct, nonce, key)?
+    assert pt == msg
+
+    // Empty plaintext roundtrip
+    let empty: Vec<u8> = Vec.new<u8>()
+    let ct_empty: Vec<u8> = et_sys.sodium.secretbox_easy(empty, nonce, key)?
+    assert ct_empty.len() == et_sys.sodium.MAC_LEN
+    let pt_empty: Vec<u8> = et_sys.sodium.secretbox_open_easy(ct_empty, nonce, key)?
+    assert pt_empty.len() == 0u64
+
+    // Prefix encrypt + in-place decrypt
+    let prefix: Vec<u8> = [0u8, 0u8, 0u8, 38u8, 1u8, 7u8]
+    let framed: Vec<u8> = et_sys.sodium.secretbox_with_prefix(prefix, msg, nonce, key)?
+    assert framed.len() == prefix.len() + ct.len()
+    assert framed[4] == 1u8
+    assert framed[5] == 7u8
+    let framed_len: u64 = framed.len()
+    let ct_slice: [u8] = framed.slice_mut(6u64, framed_len)
+    let pt_len: u64 = et_sys.sodium.secretbox_open_in_place(mut ct_slice, nonce, key)?
+    assert pt_len == msg.len()
+    assert std.slice.eq<u8>(framed.view_of()[6u64..6u64 + pt_len], msg.view_of())
+
+    // Tamper detection
+    let bad: Vec<u8> = ct.clone()
+    bad[0] = bad[0] ^ 0xffu8
+    let bad_res: Result<Vec<u8>, et_sys.sodium.SodiumError> = try et_sys.sodium.secretbox_open_easy(bad, nonce, key)
+    assert bad_res.is_err()
+
+    // Keyed BLAKE2b-256 golden vector from et-core/src/crypto.rs
+    let gkey: Vec<u8> = Vec.filled<u8>(32u64, 0x66u8)
+    let gsalt: Vec<u8> = Vec.filled<u8>(32u64, 0x77u8)
+    let digest: Vec<u8> = et_sys.sodium.generichash(gkey, gsalt)?
+    let want: Vec<u8> = [
+        0x1au8, 0xadu8, 0x8du8, 0x08u8, 0xcfu8, 0x2eu8, 0xcbu8, 0x6cu8,
+        0x81u8, 0x90u8, 0x29u8, 0xc6u8, 0x5bu8, 0x9fu8, 0xa2u8, 0x8cu8,
+        0xe1u8, 0xf1u8, 0x56u8, 0x2eu8, 0xd1u8, 0x4cu8, 0x2du8, 0x80u8,
+        0x8fu8, 0xb0u8, 0x41u8, 0xfbu8, 0x9eu8, 0xe8u8, 0xd1u8, 0xfeu8,
+    ]
+    assert digest == want
+    assert et_sys.sodium.memcmp_eq(digest, want)
+    assert !et_sys.sodium.memcmp_eq(digest, gkey)
+}
+
+test "sodium secretbox roundtrip, in-place, prefix, tamper, blake2b, and memcmp" {
+    provide { et_sys.sodium.Sodium } {
+        let res: Result<(), et_sys.sodium.SodiumError> = try run_sodium_suite()
+        assert res.is_ok()
+    }
+}
+
+priv fn unix_pair_raw() -> (i32, i32) needs { std.sys.Unix } fails { et_sys.posix.SysError } {
+    try {
+        let (a, b) = std.sys.Unix.pair()?
+        (std.os.into_raw(move a), std.os.into_raw(move b))
+    } catch {
+        _ => fail et_sys.posix.SysError { errno_code: 1i32 }
+    }
+}
+
+priv fn run_scm_rights_suite() needs { std.sys.Unix, et_sys.posix.EtSys } fails { et_sys.posix.SysError } {
+    let (ctl_a, ctl_b) = unix_pair_raw()?
+    defer et_sys.posix.close_quiet(ctl_a)
+    defer et_sys.posix.close_quiet(ctl_b)
+
+    let (data_local, data_pass) = unix_pair_raw()?
+    defer et_sys.posix.close_quiet(data_local)
+    defer et_sys.posix.close_quiet(data_pass)
+
+    // Probe empty socket: WouldBlock (both recv_peek and non-blocking read_raw)
+    assert et_sys.posix.recv_peek_nonblock(ctl_b)? == et_sys.posix.RecvPeekResult.WouldBlock
+    et_sys.posix.set_nonblock_raw(ctl_b, true)?
+    let nb_buf: Vec<u8> = Vec.filled<u8>(8u64, 0u8)
+    match try et_sys.posix.read_raw(ctl_b, mut nb_buf) {
+        .Err(e) => {
+            assert e.is_wouldblock()
+            assert et_sys.posix.is_wouldblock(e.errno_code)
+            assert et_sys.posix.is_wouldblock(-e.errno_code)
+        }
+        .Ok(_) => assert false,
+    }
+    assert !et_sys.posix.is_wouldblock(0i32)
+    et_sys.posix.set_nonblock_raw(ctl_b, false)?
+
+    // Send type byte 13 (TERMINAL_SOCKET_CONNECT) + fd
+    let tag: Vec<u8> = [13u8]
+    assert et_sys.posix.send_fd(ctl_a, tag, data_pass)? == 1u64
+
+    // Probe non-empty socket: Readable
+    assert et_sys.posix.recv_peek_nonblock(ctl_b)? == et_sys.posix.RecvPeekResult.Readable
+
+    let recvd: et_sys.posix.RecvFdResult = et_sys.posix.recv_fd(ctl_b, 8u64)?
+    assert !recvd.eof
+    assert recvd.tag == tag
+    let .Some(passed_fd) = recvd.fd else {
+        assert false
+        return
+    }
+    defer et_sys.posix.close_quiet(passed_fd)
+    assert passed_fd != data_pass
+
+    // Write through data_local and read from passed_fd to prove fd identity
+    let payload: Vec<u8> = std.bytes.of_str("scm_rights_ok")
+    assert et_sys.posix.write_raw(data_local, payload)? == payload.len()
+
+    let rbuf: Vec<u8> = Vec.filled<u8>(32u64, 0u8)
+    assert et_sys.posix.read_raw(passed_fd, mut rbuf)? == payload.len()
+    rbuf.truncate(payload.len())
+    assert rbuf == payload
+
+    // POLLNVAL probe: valid fd -> false; closed fd -> true
+    assert !et_sys.posix.poll_nval_probe(data_local)?
+    let dup_fd: i32 = et_sys.posix.dup(data_local)?
+    et_sys.posix.close_raw(dup_fd)?
+    assert et_sys.posix.poll_nval_probe(dup_fd)?
+}
+
+test "SCM_RIGHTS fd transfer over unix socketpair and recv_peek" {
+    provide { std.sys.Host, std.os.Libc, et_sys.posix.EtSys } {
+        let res = try run_scm_rights_suite()
+        assert res.is_ok()
+    }
+}
+
+priv fn drain_fd_until_eof(fd: i32, mut out: std.bytes.Bytes) needs { et_sys.posix.EtSys } fails { et_sys.posix.SysError } {
+    let tmp: Vec<u8> = Vec.filled<u8>(1024u64, 0u8)
+    let rounds: u64 = 0u64
+    while rounds < 200u64 {
+        let ready: bool = et_sys.posix.poll_readable(fd, 5000i32)?
+        if !ready { break }
+        let rd_res: Result<u64, et_sys.posix.SysError> = try et_sys.posix.read_raw(fd, mut tmp)
+        match rd_res {
+            .Ok(n) => {
+                if n == 0u64 { break }
+                out.push_bytes(tmp.view_of()[0u64..n])
+            }
+            .Err(_) => {
+                // On Linux, reading a PTY master after the slave closes returns EIO.
+                break
+            }
+        }
+        rounds += 1u64
+    }
+}
+
+priv fn run_pty_suite() needs { et_sys.posix.EtSys } fails { et_sys.posix.SysError } {
+    let info: et_sys.posix.UserShellInfo = et_sys.posix.get_home_user_shell()?
+    assert !info.home.is_empty()
+    assert !info.shell.is_empty()
+
+    let spec: et_sys.posix.SpawnSpec = et_sys.posix.SpawnSpec {
+        shell: "/bin/sh",
+        home: "/tmp",
+        cmd: "printf 'PTY_READY\\n'; read line; printf 'ECHO:%s\\n' \"$$line\"; exit 7",
+    }
+    let pty: et_sys.posix.PtySpawn = et_sys.posix.spawn_pty_shell(spec, et_sys.posix.PtySize {})?
+    defer et_sys.posix.close_quiet(pty.master_fd)
+    assert et_sys.posix.isatty(pty.master_fd)
+    assert et_sys.posix.fd_is_readable(pty.master_fd)
+
+    // Resize PTY and verify TIOCGWINSZ updated
+    et_sys.posix.resize_pty(pty.master_fd, et_sys.posix.PtySize { rows: 42u16, cols: 132u16 })?
+    assert et_sys.posix.get_pty_winsize(pty.master_fd)? == et_sys.posix.PtyWinsize { rows: 42u16, cols: 132u16 }
+
+    // Non-blocking wait while shell waits on stdin should report Running or Exited cleanly
+    let _ws_probe: et_sys.posix.WaitStatus = et_sys.posix.waitpid_nonblock(pty.child_pid)?
+
+    // Send input line and drain until slave closes
+    let line_in: Vec<u8> = std.bytes.of_str("blood_ok\n")
+    assert et_sys.posix.write_raw(pty.master_fd, line_in)? == line_in.len()
+
+    let collected: std.bytes.Bytes = std.bytes.Bytes.new()
+    drain_fd_until_eof(pty.master_fd, mut collected)?
+    let exit_code: i32 = et_sys.posix.waitpid_blocking(pty.child_pid)?
+
+    let out_str: str = collected.into_str_lossy()
+    assert out_str.contains("PTY_READY")
+    assert out_str.contains("ECHO:blood_ok")
+    assert exit_code == 7i32
+}
+
+test "pty shell spawn, echo, resize, and reap" {
+    provide { et_sys.posix.EtSys } {
+        let res: Result<(), et_sys.posix.SysError> = try run_pty_suite()
+        assert res.is_ok()
+    }
+}
+
+priv fn run_pipe_suite() needs { et_sys.posix.EtSys } fails { et_sys.posix.SysError } {
+    let spec: et_sys.posix.SpawnSpec = et_sys.posix.SpawnSpec {
+        shell: "/bin/sh",
+        home: "/tmp",
+        cmd: "cat; printf 'ERR_LINE' >&2; exit 9",
+    }
+    let p: et_sys.posix.PipeSpawn = et_sys.posix.spawn_pipe_cmd(spec)?
+    defer et_sys.posix.close_quiet(p.stdout_fd)
+    defer et_sys.posix.close_quiet(p.stderr_fd)
+
+    let payload: Vec<u8> = std.bytes.of_str("PIPE_IN_DATA")
+    assert et_sys.posix.write_raw(p.stdin_fd, payload)? == payload.len()
+    // Close stdin so `cat` sees EOF and exits
+    et_sys.posix.close_quiet(p.stdin_fd)
+
+    let out_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let err_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    drain_fd_until_eof(p.stdout_fd, mut out_buf)?
+    drain_fd_until_eof(p.stderr_fd, mut err_buf)?
+    let exit_code: i32 = et_sys.posix.waitpid_blocking(p.child_pid)?
+
+    assert out_buf.into_str_lossy() == "PIPE_IN_DATA"
+    assert err_buf.into_str_lossy() == "ERR_LINE"
+    assert exit_code == 9i32
+}
+
+test "pipe cmd spawn (-T) separates stdout and stderr and returns exit code" {
+    provide { et_sys.posix.EtSys } {
+        let res: Result<(), et_sys.posix.SysError> = try run_pipe_suite()
+        assert res.is_ok()
+    }
+}

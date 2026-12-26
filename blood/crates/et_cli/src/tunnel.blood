@@ -1,0 +1,411 @@
+/// Tunnel argument parsing, matching upstream `TunnelUtils.cpp` and `et-cli/src/tunnel.rs`
+/// (`parseRangesToRequests`, `processEtStyleTunnelArg`, `parseSshTunnelArg`, `-D`, `-W`).
+///
+/// Supported forms:
+/// - `port:port` (comma-separated lists allowed)
+/// - `startPort-endPort:startPort-endPort` inclusive ranges
+/// - Unix sockets: `/local.sock:/remote.sock`, `8080:/remote.sock`, `/local.sock:8080`
+/// - Named-pipe forwarding through an environment variable: `ENVVAR:name`
+/// - OpenSSH-style `-L`/`-R`: `[bind_address:]port:host:hostport` with IPv6 in `[...]`
+/// - Dynamic SOCKS forwarding `-D [bind_address:]port` (#849)
+/// - Stdio forwarding `-W host:port` or `/unix/socket` (#849)
+namespace et_cli.tunnel
+
+pub const MAX_TUNNEL_REQUESTS: u64 = 65535u64
+pub const MAX_UNIX_SOCKET_PATH: u64 = 107u64
+
+/// Wire-compatible socket endpoint (mirrors `ETerminal.proto` `SocketEndpoint`).
+/// Plain TCP destinations carry only `port` (`name: .None`), Unix endpoints carry only `name`,
+/// and ssh-style endpoints carry both `name` and `port` verbatim.
+@derive(std.Eq)
+pub struct SocketEndpoint {
+    pub name: Option<str>,
+    pub port: Option<i32>,
+}
+
+/// Wire-compatible tunnel request (mirrors `ETerminal.proto` `PortForwardSourceRequest`).
+@derive(std.Eq)
+pub struct PortForwardSourceRequest {
+    pub source: Option<SocketEndpoint>,
+    pub destination: Option<SocketEndpoint>,
+    pub environmentvariable: Option<str>,
+}
+
+@derive(std.Eq)
+pub enum TunnelError {
+    InvalidSyntax { pub value: str },
+    InvalidEndpoint { pub value: str },
+    MismatchedRanges,
+    TooManyRequests,
+}
+
+pub fn TunnelError.message(e: TunnelError) -> str {
+    match e {
+        .InvalidSyntax { value } => "invalid tunnel syntax: $value",
+        .InvalidEndpoint { value } => "invalid tunnel endpoint: $value",
+        .MismatchedRanges => "tunnel port ranges must have equal length",
+        .TooManyRequests => "tunnel expands to too many requests",
+    }
+}
+
+@derive(Copy, std.Eq)
+priv struct PortRange {
+    priv start: u16,
+    priv end: u16,
+}
+
+priv fn PortRange.count(r: PortRange) -> u64 {
+    (r.end - r.start).to_u64() + 1u64
+}
+
+priv fn PortRange.at(r: PortRange, offset: u64) -> u16 {
+    (r.start.to_u64() + offset).to_u16()
+}
+
+/// Parse one or more `-L`/`--tunnel` or `-R`/`-r`/`--reversetunnel` flag values.
+pub fn parse_tunnels(arguments: [str]) -> Vec<PortForwardSourceRequest> fails { TunnelError } {
+    let requests: Vec<PortForwardSourceRequest> = Vec.new<PortForwardSourceRequest>()
+    for i: u64 in 0u64..arguments.len() {
+        parse_argument(arguments[i], mut requests)?
+    }
+    requests
+}
+
+/// One `--tunnel`/`-L` or `--reversetunnel`/`-r`/`-R` value (post-#789 comma splitting).
+priv fn parse_argument(
+    argument: str,
+    mut requests: Vec<PortForwardSourceRequest>,
+) fails { TunnelError } {
+    let elements: Vec<str> = et_cli.split_byte(argument, 44u8)
+    if elements.len() > 1u64 {
+        for i: u64 in 0u64..elements.len() {
+            let elem: str = elements[i].clone()
+            let parts: Vec<str> = et_cli.split_byte(elem, 58u8)
+            if parts.len() <= 2u64 {
+                parse_et_style(parts, elem, mut requests)?
+            } else {
+                parse_ssh_style(elem, mut requests)?
+            }
+        }
+        return ()
+    }
+    let parts: Vec<str> = et_cli.split_byte(argument, 58u8)
+    if parts.len() <= 2u64 {
+        parse_et_style(parts, argument, mut requests)?
+    } else {
+        parse_ssh_style(argument, mut requests)?
+    }
+}
+
+priv fn is_numeric_or_dash(s: str) -> bool {
+    let n: u64 = s.len()
+    for i: u64 in 0u64..n {
+        let b: u8 = s.byte(i)
+        if !((b >= 48u8 && b <= 57u8) || b == 45u8) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_et_style(
+    parts: Vec<str>,
+    input: str,
+    mut requests: Vec<PortForwardSourceRequest>,
+) fails { TunnelError } {
+    if parts.len() < 2u64 {
+        fail TunnelError.InvalidSyntax { value: input.clone() }
+    }
+    let source: str = parts[0u64].clone()
+    let destination: str = parts[1u64].clone()
+
+    let source_is_socket: bool = source.len() > 0u64 && source.byte(0u64) == 47u8
+    let source_is_numeric: bool = is_numeric_or_dash(source)
+    let destination_is_socket: bool = destination.len() > 0u64 && destination.byte(0u64) == 47u8
+    let destination_is_numeric: bool = is_numeric_or_dash(destination)
+
+    if source_is_socket || (destination_is_socket && source_is_numeric) {
+        let source_endpoint: SocketEndpoint = if source_is_socket {
+            unix_endpoint(source)?
+        } else {
+            tcp_endpoint("localhost", parse_single_port(source)?)
+        }
+        let destination_endpoint: SocketEndpoint = if destination_is_socket {
+            unix_endpoint(destination)?
+        } else {
+            tcp_port_endpoint(parse_single_port(destination)?)
+        }
+        push_request(
+            mut requests,
+            PortForwardSourceRequest {
+                source: .Some(move source_endpoint),
+                destination: .Some(move destination_endpoint),
+                environmentvariable: .None,
+            },
+        )?
+        return ()
+    }
+
+    if !source_is_numeric && !destination_is_numeric {
+        // Named-pipe forwarding through an environment variable: source stays unset.
+        push_request(
+            mut requests,
+            PortForwardSourceRequest {
+                source: .None,
+                destination: .Some(SocketEndpoint {
+                    name: .Some(destination),
+                    port: .None,
+                }),
+                environmentvariable: .Some(source),
+            },
+        )?
+        return ()
+    }
+
+    let source_has_range: bool = et_cli.find_byte(source, 45u8) is .Some(_)
+    let destination_has_range: bool = et_cli.find_byte(destination, 45u8) is .Some(_)
+    if source_has_range != destination_has_range {
+        fail TunnelError.InvalidSyntax { value: input.clone() }
+    }
+
+    let source_range: PortRange = parse_port_range(source)?
+    let destination_range: PortRange = parse_port_range(destination)?
+    let count: u64 = source_range.count()
+    if count != destination_range.count() {
+        fail TunnelError.MismatchedRanges
+    }
+    ensure_capacity(requests.len(), count)?
+    for offset: u64 in 0u64..count {
+        let sp: u16 = source_range.at(offset)
+        let dp: u16 = destination_range.at(offset)
+        requests.push(PortForwardSourceRequest {
+            source: .Some(tcp_endpoint("localhost", sp)),
+            destination: .Some(tcp_port_endpoint(dp)),
+            environmentvariable: .None,
+        })
+    }
+}
+
+/// Upstream `parseSshTunnelArg`: split on colons outside `[...]` brackets and
+/// accept `port:host:hostport` or `bind_address:port:host:hostport`.
+priv fn parse_ssh_style(
+    input: str,
+    mut requests: Vec<PortForwardSourceRequest>,
+) fails { TunnelError } {
+    let parts: Vec<str> = Vec.new<str>()
+    let current: str = ""
+    let in_brackets: bool = false
+    let n: u64 = input.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = input.byte(i)
+        if b == 91u8 {
+            in_brackets = true
+            i += 1u64
+        } else if b == 93u8 {
+            in_brackets = false
+            i += 1u64
+        } else if b == 58u8 && !in_brackets {
+            parts.push(current)
+            current = ""
+            i += 1u64
+        } else {
+            let dec: std.text.Decoded = std.text.decode_char(input, i)
+            let next_i: u64 = i + dec.len
+            current.push(input[i..next_i].clone())
+            i = next_i
+        }
+    }
+    parts.push(current)
+
+    let bind_addr: str = ""
+    let src_port_s: str = ""
+    let dst_host: str = ""
+    let dst_port_s: str = ""
+
+    if parts.len() == 3u64 {
+        bind_addr = "localhost"
+        src_port_s = parts[0u64].clone()
+        dst_host = parts[1u64].clone()
+        dst_port_s = parts[2u64].clone()
+    } else if parts.len() == 4u64 {
+        bind_addr = parts[0u64].clone()
+        src_port_s = parts[1u64].clone()
+        dst_host = parts[2u64].clone()
+        dst_port_s = parts[3u64].clone()
+    } else {
+        fail TunnelError.InvalidSyntax { value: input.clone() }
+    }
+
+    if dst_host.len() == 0u64 {
+        fail TunnelError.InvalidSyntax { value: input.clone() }
+    }
+
+    let src_port: u16 = parse_single_port(src_port_s)?
+    let dst_port: u16 = parse_single_port(dst_port_s)?
+    push_request(
+        mut requests,
+        PortForwardSourceRequest {
+            source: .Some(SocketEndpoint {
+                name: .Some(bind_addr),
+                port: .Some(src_port.to_i32()),
+            }),
+            destination: .Some(SocketEndpoint {
+                name: .Some(dst_host),
+                port: .Some(dst_port.to_i32()),
+            }),
+            environmentvariable: .None,
+        },
+    )?
+}
+
+priv fn tcp_endpoint(name: str, port: u16) -> SocketEndpoint {
+    SocketEndpoint {
+        name: .Some(name.clone()),
+        port: .Some(port.to_i32()),
+    }
+}
+
+priv fn tcp_port_endpoint(port: u16) -> SocketEndpoint {
+    SocketEndpoint {
+        name: .None,
+        port: .Some(port.to_i32()),
+    }
+}
+
+priv fn unix_endpoint(path: str) -> SocketEndpoint fails { TunnelError } {
+    let n: u64 = path.len()
+    if n == 0u64 || path.byte(0u64) != 47u8 || n > MAX_UNIX_SOCKET_PATH || path == "/" {
+        fail TunnelError.InvalidEndpoint { value: path.clone() }
+    }
+    if et_cli.find_byte(path, 0u8) is .Some(_) {
+        fail TunnelError.InvalidEndpoint { value: path.clone() }
+    }
+    SocketEndpoint {
+        name: .Some(path.clone()),
+        port: .None,
+    }
+}
+
+priv fn parse_single_port(value: str) -> u16 fails { TunnelError } {
+    let .Some(port) = et_cli.parse_u16_exact(value) else {
+        fail TunnelError.InvalidEndpoint { value: value.clone() }
+    }
+    if port == 0u16 {
+        fail TunnelError.InvalidEndpoint { value: value.clone() }
+    }
+    port
+}
+
+priv fn parse_port_range(value: str) -> PortRange fails { TunnelError } {
+    let parts: Vec<str> = et_cli.split_byte(value, 45u8)
+    if parts.len() == 1u64 {
+        let p: u16 = parse_single_port(parts[0u64])?
+        return PortRange { start: p, end: p }
+    }
+    if parts.len() == 2u64 {
+        let start: u16 = parse_single_port(parts[0u64])?
+        let end: u16 = parse_single_port(parts[1u64])?
+        if start > end {
+            fail TunnelError.InvalidEndpoint { value: value.clone() }
+        }
+        return PortRange { start, end }
+    }
+    fail TunnelError.InvalidEndpoint { value: value.clone() }
+}
+
+priv fn push_request(
+    mut requests: Vec<PortForwardSourceRequest>,
+    move request: PortForwardSourceRequest,
+) fails { TunnelError } {
+    ensure_capacity(requests.len(), 1u64)?
+    requests.push(move request)
+}
+
+priv fn ensure_capacity(current: u64, additional: u64) fails { TunnelError } {
+    let total: u64 = try {
+        current.checked_add(additional)?
+    } catch {
+        std.Overflow { .. } => fail TunnelError.TooManyRequests,
+    }
+    if total > MAX_TUNNEL_REQUESTS {
+        fail TunnelError.TooManyRequests
+    }
+}
+
+/// Parse `-D [bind_address:]port` into a listen endpoint (EternalTerminal #849).
+pub fn parse_dynamic_forward(input: str) -> SocketEndpoint fails { TunnelError } {
+    let n: u64 = input.len()
+    if n == 0u64 {
+        fail TunnelError.InvalidSyntax { value: "Dynamic forward (-D) requires [bind:]port" }
+    }
+    if input.byte(0u64) == 91u8 {
+        let .Some(close) = et_cli.find_byte(input, 93u8) else {
+            fail TunnelError.InvalidSyntax {
+                value: "Dynamic forward IPv6 bind must look like [::1]:1080",
+            }
+        }
+        if close + 1u64 >= n || input.byte(close + 1u64) != 58u8 {
+            fail TunnelError.InvalidSyntax {
+                value: "Dynamic forward IPv6 bind must look like [::1]:1080",
+            }
+        }
+        let host: str = input[1u64..close].clone()
+        let port_s: str = input[close + 2u64..n].clone()
+        return tcp_endpoint(host, parse_single_port(port_s)?)
+    }
+    if et_cli.rfind_byte(input, 58u8) is .Some(colon) {
+        let host: str = if colon == 0u64 { "0.0.0.0" } else { input[0u64..colon].clone() }
+        let port_s: str = input[colon + 1u64..n].clone()
+        return tcp_endpoint(host, parse_single_port(port_s)?)
+    }
+    tcp_endpoint("127.0.0.1", parse_single_port(input)?)
+}
+
+/// Parse `-W host:port` or a Unix path into a destination endpoint (EternalTerminal #849).
+pub fn parse_stdio_forward(input: str) -> SocketEndpoint fails { TunnelError } {
+    let n: u64 = input.len()
+    if n == 0u64 {
+        fail TunnelError.InvalidSyntax { value: "Stdio forward (-W) requires host:port" }
+    }
+    if input.byte(0u64) == 47u8 {
+        return unix_endpoint(input)?
+    }
+    if input.byte(0u64) == 91u8 {
+        let .Some(close) = et_cli.find_byte(input, 93u8) else {
+            fail TunnelError.InvalidSyntax {
+                value: "Stdio forward IPv6 destination must look like [::1]:8080",
+            }
+        }
+        if close + 1u64 >= n || input.byte(close + 1u64) != 58u8 {
+            fail TunnelError.InvalidSyntax {
+                value: "Stdio forward IPv6 destination must look like [::1]:8080",
+            }
+        }
+        let host: str = input[1u64..close].clone()
+        if host.len() == 0u64 {
+            fail TunnelError.InvalidSyntax { value: "Stdio forward host must not be empty" }
+        }
+        let port_s: str = input[close + 2u64..n].clone()
+        let port: u16 = parse_single_port(port_s)?
+        return SocketEndpoint {
+            name: .Some(host),
+            port: .Some(port.to_i32()),
+        }
+    }
+    let .Some(colon) = et_cli.rfind_byte(input, 58u8) else {
+        fail TunnelError.InvalidSyntax {
+            value: "Stdio forward (-W) requires host:port or a Unix path",
+        }
+    }
+    let host: str = input[0u64..colon].clone()
+    if host.len() == 0u64 {
+        fail TunnelError.InvalidSyntax { value: "Stdio forward host must not be empty" }
+    }
+    let port_s: str = input[colon + 1u64..n].clone()
+    let port: u16 = parse_single_port(port_s)?
+    SocketEndpoint {
+        name: .Some(host),
+        port: .Some(port.to_i32()),
+    }
+}

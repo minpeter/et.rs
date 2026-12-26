@@ -1,0 +1,704 @@
+/// Unit and end-to-end tests for `et_bin`:
+/// - `argv[0]` basename & leading subcommand dispatch
+/// - Version and help output across all 5 roles (`et`, `etserver`, `etterminal`, `htm`, `htmd`)
+/// - Saved-session store (`YYYYMMDD-xxxx`, OSC 0/2 title parser, substring lookup, table formatting)
+/// - SSH bootstrap (POSIX + Windows `cmd.exe`, shell probe, jump path guard, operational options)
+/// - Full `ssh -G` / `~/.ssh/config` parser, `-o` session options, `SetEnv`/`SendEnv`, `--ssh-config` validation
+/// - `#828` SSH agent proxy symlink lifecycle, `KeepaliveClock` 2-step dead-link detection
+/// - OpenSSH `PROTOCOL.mux` v4 (`ExitMarker`, `-O` codec) & `#819` local control (`History`, `Control` opcodes 1..7)
+/// - MOTD + `~/.hushlogin` + logging (`--logdir`/`--silent`) + `-e` escape char parsing
+/// - Live ephemeral loopback `etserver` + `etterminal` + `et` round-trip (`-T` pipe + fast-exit + PTY)
+namespace et_bin.tests
+
+priv const TEST_ID: str = "AbCdEfGh12345678"
+priv const TEST_PASSKEY: str = "0123456789abcdef0123456789abcdef"
+
+test "dispatch: argv0 basename and leading subcommand routing" {
+    assert et_bin.prog_basename("/usr/local/bin/etserver") == "etserver"
+    assert et_bin.prog_basename("target/bin/etterminal") == "etterminal"
+    assert et_bin.prog_basename("C:\\bin\\htm.exe") == "htm"
+
+    let (r1, a1): (et_bin.Role, Vec<str>) = et_bin.resolve_dispatch("etserver", ["--port", "3022"])
+    assert r1 == .Server
+    assert a1.len() == 2u64 && a1[0u64] == "--port"
+
+    let (r2, a2): (et_bin.Role, Vec<str>) = et_bin.resolve_dispatch("/opt/bin/etterminal", ["-v", "2"])
+    assert r2 == .Terminal
+    assert a2.len() == 2u64 && a2[0u64] == "-v"
+
+    let (r3, _): (et_bin.Role, Vec<str>) = et_bin.resolve_dispatch("htm", ["--version"])
+    assert r3 == .Htm
+
+    let (r4, _): (et_bin.Role, Vec<str>) = et_bin.resolve_dispatch("htmd", ["--ready-stdout"])
+    assert r4 == .Htmd
+
+    let (r5, a5): (et_bin.Role, Vec<str>) = et_bin.resolve_dispatch("et-blood", ["server", "--help"])
+    assert r5 == .Server
+    assert a5.len() == 1u64 && a5[0u64] == "--help"
+
+    let (r6, a6): (et_bin.Role, Vec<str>) = et_bin.resolve_dispatch("et", ["terminal", "--version"])
+    assert r6 == .Terminal
+    assert a6.len() == 1u64 && a6[0u64] == "--version"
+
+    let (r7, a7): (et_bin.Role, Vec<str>) = et_bin.resolve_dispatch("et", ["client", "myhost"])
+    assert r7 == .Client
+    assert a7.len() == 1u64 && a7[0u64] == "myhost"
+
+    let (r8, a8): (et_bin.Role, Vec<str>) = et_bin.resolve_dispatch("et", ["user@host"])
+    assert r8 == .Client
+    assert a8.len() == 1u64 && a8[0u64] == "user@host"
+}
+
+test "cli: version, help, escape char, and etterminal -v/#943 parity" {
+    let client_ver: bool = match try et_cli.client.ClientArgs.parse_args(["--version"]) {
+        .Err(et_cli.CliError.DisplayVersion { text }) => text.contains("et.blood"),
+        _ => false,
+    }
+    assert client_ver
+
+    let server_ver: bool = match try et_cli.server.ServerArgs.parse_args(["--version"]) {
+        .Err(et_cli.CliError.DisplayVersion { text }) => text.contains("et.blood"),
+        _ => false,
+    }
+    assert server_ver
+
+    let term_ver: bool = match try et_cli.terminal.TerminalArgs.parse_args(["-V"]) {
+        .Err(et_cli.CliError.DisplayVersion { text }) => text == et_cli.VERSION,
+        _ => false,
+    }
+    assert term_ver
+
+    let term_v: bool = match try et_cli.terminal.TerminalArgs.parse_args(["-v", "2"]) {
+        .Ok(p) => p.verbose == 2u8,
+        _ => false,
+    }
+    assert term_v
+
+    let htm_ver: bool = match try et_cli.htm.HtmArgs.parse_args(["--version"]) {
+        .Err(et_cli.CliError.DisplayVersion { text }) => text.contains("et.blood"),
+        _ => false,
+    }
+    assert htm_ver
+
+    let htmd_help: bool = match try et_cli.htm.HtmdArgs.parse_args(["--help"]) {
+        .Err(et_cli.CliError.DisplayHelp { text }) => text.contains("htmd"),
+        _ => false,
+    }
+    assert htmd_help
+
+    // -e escape character parsing
+    assert et_bin.client.parse_escape_byte(.None) == .Some(126u8)
+    assert et_bin.client.parse_escape_byte(.Some("none")) == .None
+    assert et_bin.client.parse_escape_byte(.Some("%")) == .Some(37u8)
+    assert et_bin.client.parse_escape_byte(.Some("^a")) == .Some(1u8)
+}
+
+test "session_store: naming, persistence, substring lookup, table, and OSC title parser" {
+    provide { std.sys.Host, et_bin.sys.EtBinSys } {
+        let gen_name: str = et_bin.session_store.generate_default_name(1709210096i64)
+        assert gen_name.starts_with("20240229-")
+        assert gen_name.len() == 13u64
+
+        let tp: et_bin.session_store.TitleParser = et_bin.session_store.TitleParser.new()
+        let osc0: Vec<u8> = [0x1bu8, 93u8, 48u8, 59u8, 100u8, 101u8, 118u8, 7u8]
+        assert tp.feed(osc0) == .Some("dev")
+        let osc2: Vec<u8> = [0x1bu8, 93u8, 50u8, 59u8, 98u8, 117u8, 105u8, 108u8, 100u8, 0x1bu8, 92u8]
+        assert tp.feed(osc2) == .Some("build")
+
+        let dir: str = "/tmp/et_bin_store_test_${std.perf.now_ns()}"
+        defer {
+            et_bin.sys.unlink_path("$dir/prod-api.json")
+            et_bin.sys.unlink_path("$dir/staging-db.json")
+            let _r: Result<(), std.sys.IoError> = try std.sys.Fs.remove(dir)
+        }
+
+        let s1: et_bin.session_store.SavedSession = et_bin.session_store.SavedSession {
+            name: "prod-api",
+            host: "10.0.0.10",
+            port: 2022u16,
+            username: .Some("deploy"),
+            id: TEST_ID,
+            passkey: TEST_PASSKEY,
+            created_at: 1000i64,
+            saved_at: 1000i64,
+            title: .Some("vim server.blood"),
+        }
+        let s2: et_bin.session_store.SavedSession = et_bin.session_store.SavedSession {
+            name: "staging-db",
+            host: "10.0.0.20",
+            port: 2022u16,
+            username: .None,
+            id: "ZyXwVuTs87654321",
+            passkey: TEST_PASSKEY,
+            created_at: 2000i64,
+            saved_at: 2000i64,
+            title: .None,
+        }
+        assert (try et_bin.session_store.save_in_dir(dir, s1)).is_ok()
+        assert (try et_bin.session_store.save_in_dir(dir, s2)).is_ok()
+
+        let listed: Vec<et_bin.session_store.SavedSession> = et_bin.session_store.list_in_dir(dir)
+        assert listed.len() == 2u64
+        assert listed[0u64].name == "staging-db"
+        assert listed[1u64].name == "prod-api"
+
+        let by_name: Result<et_bin.session_store.SavedSession, et_bin.session_store.ResolveError> =
+            try et_bin.session_store.resolve_in_dir(dir, "API")
+        assert by_name is .Ok(found) && found.name == "prod-api"
+
+        let by_title: Result<et_bin.session_store.SavedSession, et_bin.session_store.ResolveError> =
+            try et_bin.session_store.resolve_in_dir(dir, "server.blood")
+        assert by_title is .Ok(found2) && found2.name == "prod-api"
+
+        let ambig: Result<et_bin.session_store.SavedSession, et_bin.session_store.ResolveError> =
+            try et_bin.session_store.resolve_in_dir(dir, "10.0.0.")
+        assert ambig is .Err(et_bin.session_store.ResolveError.Ambiguous { .. })
+
+        let table: str = et_bin.session_store.format_session_table(listed, 2060i64)
+        assert table.contains("NAME")
+        assert table.contains("prod-api")
+        assert table.contains("deploy@10.0.0.10:2022")
+
+        assert !et_bin.session_store.remove_if_matches_in_dir(dir, "prod-api", "WrongId123456789")
+        assert et_bin.session_store.remove_if_matches_in_dir(dir, "prod-api", TEST_ID)
+        assert et_bin.session_store.load_in_dir(dir, "prod-api").is_none()
+    }
+}
+
+test "bootstrap: POSIX, Windows cmd.exe, shell probe, jump path guard, and IDPASSKEY" {
+    assert et_bin.bootstrap.shell_quote("/opt/it's/etterminal") == "'/opt/it'\\''s/etterminal'"
+    let spec: et_bin.bootstrap.BootstrapSpec = et_bin.bootstrap.BootstrapSpec {
+        ssh_target: "example.internal",
+        username: .Some("alice"),
+        ssh_port: .Some(2222u16),
+        identity_files: ["/home/alice/.ssh/id_ed25519"],
+        ssh_config: .None,
+        no_ssh_config: true,
+        ssh_options: [
+            "StrictHostKeyChecking=no",
+            "ControlMaster=auto",
+            "ControlPath=/tmp/ignored",
+            "ClearAllForwardings=no",
+        ],
+        cipher: .None,
+        terminal_path: .Some("/usr/local/bin/etterminal"),
+        serverfifo: .Some("/tmp/custom.fifo"),
+        kill_other_sessions: true,
+        verbose: 2u8,
+        jump: false,
+        dsthost: .None,
+        dstport: 2022u16,
+        macserver: false,
+        term: "xterm-256color",
+    }
+    let remote: str = et_bin.bootstrap.build_remote_command(spec)
+    assert remote.contains("pkill -u")
+    assert remote.contains("'/usr/local/bin/etterminal'")
+    assert remote.contains("--verbose=2")
+    assert remote.contains("--serverfifo='/tmp/custom.fifo'")
+
+    let ssh_argv: Vec<str> = et_bin.bootstrap.build_ssh_argv(spec, remote)
+    assert ssh_argv[0u64] == "ssh"
+    assert ssh_argv.contains("-oClearAllForwardings=yes")
+    assert !ssh_argv.contains("ControlMaster=auto")
+    assert !ssh_argv.contains("ControlPath=/tmp/ignored")
+    assert !ssh_argv.contains("ClearAllForwardings=no")
+    assert ssh_argv.contains("2222")
+    assert ssh_argv.contains("alice")
+
+    // Windows cmd.exe bootstrap & shell probe parsing
+    let win_spec: et_bin.bootstrap.BootstrapSpec = et_bin.bootstrap.BootstrapSpec {
+        ssh_target: "winbox",
+        username: .Some("user"),
+        ssh_port: .None,
+        identity_files: Vec.new<str>(),
+        ssh_config: .None,
+        no_ssh_config: false,
+        ssh_options: Vec.new<str>(),
+        cipher: .None,
+        terminal_path: .Some("C:\\Users\\user\\bin\\et.exe"),
+        serverfifo: .None,
+        kill_other_sessions: true,
+        verbose: 1u8,
+        jump: false,
+        dsthost: .None,
+        dstport: 2022u16,
+        macserver: false,
+        term: "xterm-256color",
+        remote_shell: .Cmd,
+        session_shell: .Some("powershell.exe"),
+        jumphost: .None,
+    }
+    let creds: et_core.keys.IdPasskey = et_core.keys.IdPasskey { id: TEST_ID, passkey: TEST_PASSKEY }
+    let wcmd: str = et_bin.bootstrap.build_cmd_remote_command(win_spec, creds)
+    assert wcmd.contains("set \"ET_SHELL=powershell.exe\" & ")
+    assert wcmd.contains("taskkill")
+    assert wcmd.contains("echo $TEST_ID/${TEST_PASSKEY}_xterm-256color| \"C:\\Users\\user\\bin\\et.exe\" terminal")
+
+    assert et_bin.bootstrap.parse_shell_probe("banner\r\n__ET_COMSPEC__C:\\Windows\\System32\\cmd.exe\r\n") == .Some(.Cmd)
+    assert et_bin.bootstrap.parse_shell_probe("__ET_COMSPEC__%ComSpec%\n") == .Some(.Posix)
+    assert et_bin.bootstrap.parse_shell_probe("__ET_COMSPEC__powershell\n") == .None
+
+    assert et_bin.bootstrap.jump_terminal_path(.Some("C:\\bin\\et.exe"), .Cmd) == .None
+    assert et_bin.bootstrap.jump_terminal_path(.Some("/opt/bin/etterminal"), .Posix) == .Some("/opt/bin/etterminal")
+
+    let scraped: Option<et_core.keys.IdPasskey> = et_bin.bootstrap.parse_idpasskey_marker(
+        "Welcome to host\nIDPASSKEY:$TEST_ID/$TEST_PASSKEY\n",
+    )
+    assert scraped is .Some(pair) && pair.id == TEST_ID && pair.passkey == TEST_PASSKEY
+}
+
+test "ssh_config: full parser, additive -o session options, ClearAllForwardings, and validation" {
+    provide { std.sys.Host, et_bin.sys.EtBinSys } {
+        let sample: str = "hostname 192.168.1.50\nuser bob\nport 2200\nforwardagent yes\nidentityagent /tmp/custom-agent.sock\nforwardx11 yes\nforwardx11trusted yes\nlocalforward 8080 127.0.0.1:80\nremoteforward [::1]:9000 [db.internal]:5432\ndynamicforward [127.0.0.1]:1080\nremotecommand echo configured\nserveraliveinterval 3\nbatchmode yes\ncontrolmaster auto\ncontrolpath /tmp/et-master.sock\ncontrolpersist 17\nsendenv APP_* LC_*\nsetenv APP_FIXED=file\n"
+        let .Ok(cfg) = try et_bin.ssh_config.parse_ssh_config_text(sample, true) else {
+            assert false
+            return
+        }
+        assert cfg.hostname == "192.168.1.50"
+        assert cfg.user == .Some("bob")
+        assert cfg.port == 2200u16
+        assert cfg.forward_agent
+        assert cfg.identity_agent == .Some("/tmp/custom-agent.sock")
+        assert cfg.forward_x11 && cfg.forward_x11_trusted
+        assert cfg.local_forwards.len() == 1u64
+        assert cfg.remote_forwards.len() == 1u64
+        assert cfg.dynamic_forwards.len() == 1u64
+        assert cfg.remote_command == .Some("echo configured")
+        assert cfg.server_alive_interval == 3u32
+        assert cfg.batch_mode
+        assert cfg.control_master == .Some(.Auto)
+        assert cfg.control_path == .Some("/tmp/et-master.sock")
+        assert cfg.control_persist is .Some(cp) && cp.enabled && cp.seconds == 17u64
+
+        assert (try cfg.apply_session_options([
+            "LocalForward=8001:81",
+            "RemoteForward=9001:db.other:5433",
+            "DynamicForward=127.0.0.1:1081",
+            "SendEnv=-LC_* CUSTOM_?",
+            "SetEnv=APP_FIXED=cli EMPTY=",
+        ])).is_ok()
+        assert cfg.local_forwards.len() == 2u64
+        assert cfg.remote_forwards.len() == 2u64
+        assert cfg.dynamic_forwards.len() == 2u64
+        assert cfg.send_env.len() == 2u64
+        assert cfg.dump.contains("setenv APP_FIXED=cli\n")
+        assert !cfg.dump.contains("setenv APP_FIXED=file\n")
+
+        // Verify effective_ssh_args honors -x (disables ForwardX11 from config) and ServerAliveInterval
+        let .Ok(cli_args) = try et_cli.client.ClientArgs.parse_args(["-x", "myhost"]) else {
+            assert false
+            return
+        }
+        let .Ok(eff) = try et_bin.client.effective_ssh_args(cli_args, cfg) else {
+            assert false
+            return
+        }
+        assert !eff.forward_x11 && !eff.trust_x11
+        assert eff.keepalive == 3u32
+        assert eff.forward_ssh_agent
+        assert eff.ssh_socket == .Some("/tmp/custom-agent.sock")
+        assert eff.control_path == .Some("/tmp/et-master.sock")
+
+        // Reject relative --ssh-config path
+        assert (try et_bin.ssh_config.validate_ssh_config_file("relative/ssh_config")).is_err()
+        assert et_bin.ssh_config.environment_pattern_matches("A*B?C", "AXYBZBQC")
+        assert !et_bin.ssh_config.environment_pattern_matches("A*B?C", "AXYBQCZ")
+    }
+}
+
+test "keepalive_clock: two-step probe and RX-timeout dead-link verdict" {
+    let t0: u64 = 10_000_000_000u64
+    let clock: et_bin.keepalive_clock.KeepaliveClock =
+        et_bin.keepalive_clock.KeepaliveClock.new(2u32, t0)
+    // interval=2s -> verdict=4s, probe_after=3s, reply_window=1s
+    assert !clock.probe_due(t0 + 2_500_000_000u64)
+    assert clock.probe_due(t0 + 3_000_000_000u64)
+    clock.probe_sent(t0 + 3_000_000_000u64)
+    assert !clock.dead(t0 + 3_500_000_000u64, true)
+    assert !clock.dead(t0 + 4_100_000_000u64, false)
+    assert clock.dead(t0 + 4_000_000_000u64, true)
+    clock.alive(t0 + 4_000_000_000u64)
+    assert !clock.dead(t0 + 4_500_000_000u64, true)
+}
+
+test "agent_forward: #828 stable 0700 proxy symlink lifecycle and missing agent error" {
+    provide { std.sys.Host, et_bin.sys.EtBinSys } {
+        let target_sock: str = "/tmp/et_test_real_agent_${std.perf.now_ns()}.sock"
+        let .Ok(af) = try et_bin.agent_forward.AgentForward.prepare(TEST_ID, .Some(target_sock)) else {
+            assert false
+            return
+        }
+        assert af.active
+        assert af.socket_path.ends_with("/et-agent-$TEST_ID/agent.sock")
+        let st: Result<et_bin.sys.LstatInfo, et_bin.sys.BinSysError> =
+            try et_bin.sys.lstat_info(af.socket_path)
+        assert st is .Ok(info) && info.file_type == et_bin.sys.STAT_SYMLINK
+        af.cleanup_if_unestablished()
+        assert (try et_bin.sys.lstat_info(af.dir_path)).is_err()
+    }
+}
+
+test "local_mux & local_control: ExitMarker chunking, History cursors, and Control opcodes" {
+    provide { std.sys.Host, et_bin.sys.EtBinSys } {
+        let em: et_bin.local_mux.ExitMarker = et_bin.local_mux.ExitMarker.new()
+        let cmd: str = em.command("echo hi; exit 7")
+        assert cmd.contains("(eval 'echo hi; exit 7')")
+        let full: str = "hello\n${em.marker_str}7\n"
+        let mid: u64 = full.len() / 2u64
+        let (o1, s1): (Vec<u8>, Option<u32>) = em.consume(std.bytes.of_str(full[0u64..mid].clone()))
+        assert s1 == .None
+        let (o2, s2): (Vec<u8>, Option<u32>) = em.consume(std.bytes.of_str(full[mid..full.len()].clone()))
+        assert s2 == .Some(7u32)
+        let combined: Vec<u8> = Vec.new<u8>()
+        combined.push_bytes(o1)
+        combined.push_bytes(o2)
+        assert et_bin.sys.bytes_to_str_lossy(combined) == "hello\n"
+
+        // #819 Control state machine
+        let ctl: et_bin.local_control.Control = et_bin.local_control.Control.new("testhost")
+        ctl.observe_output(std.bytes.of_str("out-abc"))
+        let .Ok((status_frame, _)) = try ctl.handle_request(4u8, Vec.new<u8>(), true) else {
+            assert false
+            return
+        }
+        assert status_frame[0u64] == 67u8
+        let sv: [u8] = status_frame.view_of()
+        let status_body: str = et_bin.sys.bytes_to_str_lossy(sv[5u64..sv.len])
+        assert status_body.contains("alive=1")
+        assert status_body.contains("host=testhost")
+        assert status_body.contains("headCursor=7")
+
+        let cursor0: Vec<u8> = Vec.filled<u8>(8u64, 0u8)
+        let .Ok((out_frame, _)) = try ctl.handle_request(3u8, cursor0, true) else {
+            assert false
+            return
+        }
+        assert out_frame[0u64] == 66u8
+        let ov: [u8] = out_frame.view_of()
+        assert et_bin.sys.bytes_to_str_lossy(ov[14u64..ov.len]) == "out-abc"
+    }
+}
+
+test "terminal_motd & logging: MOTD, hushlogin, and --logdir/--silent" {
+    provide { std.sys.Host, et_bin.sys.EtBinSys, et_sys.posix.EtSys } {
+        let dir: str = "/tmp/et_motd_log_test_${std.perf.now_ns()}"
+        let _mk: Result<(), et_bin.sys.BinSysError> = try et_bin.sys.mkdir_mode(dir, 0o700u32)
+        let motd_file: str = "$dir/motd"
+        assert (try et_bin.sys.write_file_mode(motd_file, std.bytes.of_str("Welcome Test\n"), 0o600u32)).is_ok()
+        let _se: Result<(), et_bin.sys.BinSysError> = try et_bin.sys.setenv_str("ET_MOTD_PATH", motd_file)
+        let greet: Vec<u8> = et_bin.terminal_motd.load_startup_greeting(dir, et_bin.sys.geteuid())
+        assert et_bin.sys.bytes_to_str_lossy(greet).contains("Welcome Test\r\n")
+        // .hushlogin suppresses greeting
+        assert (try et_bin.sys.write_file_mode("$dir/.hushlogin", Vec.new<u8>(), 0o600u32)).is_ok()
+        let hushed: Vec<u8> = et_bin.terminal_motd.load_startup_greeting(dir, et_bin.sys.geteuid())
+        assert hushed.len() == 0u64
+        et_bin.sys.unsetenv_str("ET_MOTD_PATH")
+
+        // Logging to --logdir
+        let log_dir: str = "$dir/logs"
+        let logger: et_bin.logging.Logger = et_bin.logging.Logger.init(
+            "testrole",
+            et_bin.logging.LogConfig {
+                logdir: .Some(log_dir.clone()),
+                logtostdout: false,
+                silent: false,
+                verbose: 1u8,
+            },
+        )
+        logger.log(1u8, "hello-log-line")
+        logger.close()
+        let log_path: str = "$log_dir/testrole-${et_bin.sys.getpid()}.log"
+        let log_data: Option<Vec<u8>> = et_bin.sys.read_regular_nonblock(log_path, 4096u64)
+        assert log_data is .Some(ld) && et_bin.sys.bytes_to_str_lossy(ld).contains("hello-log-line")
+
+        et_bin.sys.unlink_path(log_path)
+        et_bin.sys.rmdir_path(log_dir)
+        et_bin.sys.unlink_path("$dir/.hushlogin")
+        et_bin.sys.unlink_path(motd_file)
+        et_bin.sys.rmdir_path(dir)
+    }
+}
+
+test "e2e: ephemeral loopback etserver + etterminal + et client (-T pipe, stdin EOF, PTY)" {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.tasks.PoolTasks,
+        et_sys.posix.EtSys,
+        et_sys.sodium.Sodium,
+        et_htm.sys.HtmSys,
+        et_bin.sys.EtBinSys,
+    } {
+        let tmp_dir: str = "/tmp/et_bin_e2e_${std.perf.now_ns()}"
+        let mk_res: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir_mode(tmp_dir, 0o700u32)
+        assert mk_res.is_ok()
+        let router_path: str = "$tmp_dir/router.sock"
+
+        let srv_cfg: et_server.runtime.ServerConfig = et_server.runtime.ServerConfig {
+            port: 0u16,
+            bind_ip: .Some("127.0.0.1"),
+            router_path: .Some(router_path.clone()),
+            backlog: 16i32,
+            disconnect_timeout_seconds: 0i32,
+            recovery_grace_ns: et_core.RECOVERY_GRACE_NS,
+            xauthority_dir: .None,
+        }
+        let .Ok((rt, handle)) = try et_server.runtime.Runtime.bind(srv_cfg) else {
+            assert false
+            return
+        }
+        let srv_port: u16 = match handle.local_addr() {
+            .V4 { ip: _, port } => port,
+            .V6 { ip: _, port, scope_id: _ } => port,
+        }
+
+        let creds_pipe: et_bin.terminal.CredentialInput = et_bin.terminal.CredentialInput {
+            id: TEST_ID,
+            passkey: TEST_PASSKEY,
+            term: "xterm-256color",
+        }
+        let creds_pty: et_bin.terminal.CredentialInput = et_bin.terminal.CredentialInput {
+            id: "PtYsEsSiOn123456",
+            passkey: TEST_PASSKEY,
+            term: "xterm-256color",
+        }
+
+        let pipe_stdout: Vec<u8> = Vec.new<u8>()
+        let pipe_stderr: Vec<u8> = Vec.new<u8>()
+        let pipe_exit: i32 = -1i32
+        let pty_stdout: Vec<u8> = Vec.new<u8>()
+        let pty_exit: i32 = -1i32
+
+        let term_router_1: str = router_path.clone()
+        let term_router_2: str = router_path.clone()
+        let rt_ch: std.sync.Channel<et_server.runtime.Runtime> =
+            std.sync.Channel.new<et_server.runtime.Runtime>(1u64)
+        match rt_ch.try_send(move rt) {
+            .Ok(_) => {}
+            .Err(.Full { item }) => {
+                item.close()
+                std.sync.Channel.close_drain<et_server.runtime.Runtime>(
+                    move rt_ch,
+                    { move r => r.close() },
+                )
+                handle.release()
+                assert false
+                return
+            }
+            .Err(.Closed { item }) => {
+                item.close()
+                std.sync.Channel.close_drain<et_server.runtime.Runtime>(
+                    move rt_ch,
+                    { move r => r.close() },
+                )
+                handle.release()
+                assert false
+                return
+            }
+        }
+
+        scope {
+            let srv_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                if (try rt_ch.recv()) is .Ok(srv_rt) {
+                    srv_rt.run()
+                }
+            }
+            let term_task_1: std.tasks.Task<i32, std.tasks.NoError> = fork {
+                et_bin.terminal.run_registered_session(term_router_1, creds_pipe.clone(), .None)
+            }
+            let term_task_2: std.tasks.Task<i32, std.tasks.NoError> = fork {
+                et_bin.terminal.run_registered_session(term_router_2, creds_pty.clone(), .None)
+            }
+
+            assert handle.wait_registered(TEST_ID, 5_000_000_000u64)
+            assert handle.wait_registered("PtYsEsSiOn123456", 5_000_000_000u64)
+
+            // Test 1: -T pipe mode with closed stdin (EOF -> empty TerminalBuffer),
+            // verifies remote command still finishes cleanly and returns exit 42!
+            let .Ok((in_r, in_w)) = try et_htm.sys.pipe() else {
+                assert false
+                return
+            }
+            let _ws: Result<(), et_sys.posix.SysError> = try et_bin.sys.write_all_fd(in_w, std.bytes.of_str("stdin-ok\n"))
+            et_htm.sys.close_fd(in_w)
+            let .Ok((out_r, out_w)) = try et_htm.sys.pipe() else {
+                assert false
+                return
+            }
+            let .Ok((err_r, err_w)) = try et_htm.sys.pipe() else {
+                assert false
+                return
+            }
+
+            let params_pipe: et_bin.client.SessionParams = et_bin.client.SessionParams {
+                host: "127.0.0.1",
+                port: srv_port,
+                id: TEST_ID,
+                passkey: TEST_PASSKEY,
+                is_reattach: false,
+                jumphost_mode: false,
+                no_pty: true,
+                no_shell: false,
+                command: .Some("cat; printf 'hello-pipe-out\\n'; printf 'hello-pipe-err\\n' >&2; exit 42"),
+                disconnect_timeout_seconds: .None,
+                flow_control: .None,
+                keepalive_secs: 5u32,
+                close_on_hangup: false,
+                forward_ssh_agent: false,
+                forward_x11: false,
+                trust_x11: false,
+                local_forwards: Vec.new<et_cli.tunnel.PortForwardSourceRequest>(),
+                reverse_forwards: Vec.new<et_cli.tunnel.PortForwardSourceRequest>(),
+                dynamic_forwards: Vec.new<et_cli.tunnel.SocketEndpoint>(),
+                stdio_forward: .None,
+                env_vars: Vec.new<(str, str)>(),
+                saved_name: .None,
+                saved_dir: tmp_dir.clone(),
+            }
+            let c1_res: Result<i32, et_bin.sys.MsgError> =
+                try et_bin.client.run_connected_session(params_pipe, in_r, out_w, err_w, false)
+            et_htm.sys.close_fd(in_r)
+            et_htm.sys.close_fd(out_w)
+            et_htm.sys.close_fd(err_w)
+            pipe_stdout = et_bin.sys.read_all_fd_limited(out_r, 8192u64, .None)
+            pipe_stderr = et_bin.sys.read_all_fd_limited(err_r, 8192u64, .None)
+            et_htm.sys.close_fd(out_r)
+            et_htm.sys.close_fd(err_r)
+            match c1_res {
+                .Ok(code) => pipe_exit = code,
+                .Err(_) => pipe_exit = -2i32,
+            }
+
+            // Test 2: PTY client session
+            let .Ok((pin_r, pin_w)) = try et_htm.sys.pipe() else {
+                assert false
+                return
+            }
+            et_htm.sys.close_fd(pin_w)
+            let .Ok((pout_r, pout_w)) = try et_htm.sys.pipe() else {
+                assert false
+                return
+            }
+            let .Ok((perr_r, perr_w)) = try et_htm.sys.pipe() else {
+                assert false
+                return
+            }
+
+            let params_pty: et_bin.client.SessionParams = et_bin.client.SessionParams {
+                host: "127.0.0.1",
+                port: srv_port,
+                id: "PtYsEsSiOn123456",
+                passkey: TEST_PASSKEY,
+                is_reattach: false,
+                jumphost_mode: false,
+                no_pty: false,
+                no_shell: false,
+                command: .Some("printf 'hello-pty-ok\\n'"),
+                disconnect_timeout_seconds: .None,
+                flow_control: .None,
+                keepalive_secs: 5u32,
+                close_on_hangup: false,
+                forward_ssh_agent: false,
+                forward_x11: false,
+                trust_x11: false,
+                local_forwards: Vec.new<et_cli.tunnel.PortForwardSourceRequest>(),
+                reverse_forwards: Vec.new<et_cli.tunnel.PortForwardSourceRequest>(),
+                dynamic_forwards: Vec.new<et_cli.tunnel.SocketEndpoint>(),
+                stdio_forward: .None,
+                env_vars: Vec.new<(str, str)>(),
+                saved_name: .None,
+                saved_dir: tmp_dir.clone(),
+            }
+            let c2_res: Result<i32, et_bin.sys.MsgError> =
+                try et_bin.client.run_connected_session(params_pty, pin_r, pout_w, perr_w, false)
+            et_htm.sys.close_fd(pin_r)
+            et_htm.sys.close_fd(pout_w)
+            et_htm.sys.close_fd(perr_w)
+            pty_stdout = et_bin.sys.read_all_fd_limited(pout_r, 8192u64, .None)
+            et_htm.sys.close_fd(pout_r)
+            et_htm.sys.close_fd(perr_r)
+            match c2_res {
+                .Ok(code) => pty_exit = code,
+                .Err(_) => pty_exit = -2i32,
+            }
+
+            let _t1: i32 = term_task_1.join_ok()
+            let _t2: i32 = term_task_2.join_ok()
+            handle.shutdown()
+            let _s: () = srv_task.join_ok()
+        }
+
+        std.sync.Channel.close_drain<et_server.runtime.Runtime>(
+            move rt_ch,
+            { move r => r.close() },
+        )
+        handle.release()
+        et_bin.sys.unlink_path(router_path)
+        et_bin.sys.unlink_path(et_net.local_ipc.capability_path(router_path))
+        let _rm: Result<(), std.sys.IoError> = try std.sys.Fs.remove(tmp_dir)
+
+        assert pipe_exit == 42i32
+        assert et_bin.sys.bytes_to_str_lossy(pipe_stdout) == "stdin-ok\nhello-pipe-out\n"
+        assert et_bin.sys.bytes_to_str_lossy(pipe_stderr) == "hello-pipe-err\n"
+
+        assert pty_exit == 0i32
+        assert et_bin.sys.bytes_to_str_lossy(pty_stdout).contains("hello-pty-ok")
+    }
+}
+
+test "terminal_motd OutputShaper & bootstrap identity_agent_socket / recorder options" {
+    provide { std.sys.Host, et_bin.sys.EtBinSys } {
+        // OutputShaper elides split \r\n, \r\r\n, and \n after MOTD prefix.
+        let s1: et_bin.terminal_motd.OutputShaper = et_bin.terminal_motd.OutputShaper.new(true)
+        assert s1.shape(std.bytes.of_str("\r")).is_empty()
+        assert et_bin.sys.bytes_to_str_lossy(s1.shape(std.bytes.of_str("\nprompt$ "))) == "prompt$ "
+
+        let s2: et_bin.terminal_motd.OutputShaper = et_bin.terminal_motd.OutputShaper.new(true)
+        assert s2.shape(std.bytes.of_str("\r")).is_empty()
+        assert s2.shape(std.bytes.of_str("\r")).is_empty()
+        assert et_bin.sys.bytes_to_str_lossy(s2.shape(std.bytes.of_str("\nok"))) == "ok"
+
+        let s3: et_bin.terminal_motd.OutputShaper = et_bin.terminal_motd.OutputShaper.new(true)
+        assert et_bin.sys.bytes_to_str_lossy(s3.shape(std.bytes.of_str("hello"))) == "hello"
+
+        let s4: et_bin.terminal_motd.OutputShaper = et_bin.terminal_motd.OutputShaper.new(true)
+        assert s4.shape(std.bytes.of_str("\r")).is_empty()
+        assert et_bin.sys.bytes_to_str_lossy(s4.finish()) == "\r"
+
+        // OpenSSH IdentityAgent rules + recorder argv prepend ordering.
+        et_bin.sys.setenv_str("ET_TEST_AGENT", "/tmp/var-agent.sock")?
+        assert et_bin.bootstrap.identity_agent_socket("identityagent none\n").is_none()
+        assert et_bin.bootstrap.identity_agent_socket("identityagent /tmp/custom agent\n")
+            == .Some("/tmp/custom agent")
+        assert et_bin.bootstrap.identity_agent_socket("identityagent $$ET_TEST_AGENT\n")
+            == .Some("/tmp/var-agent.sock")
+        et_bin.sys.unsetenv_str("ET_TEST_AGENT")
+
+        let base: et_bin.bootstrap.BootstrapSpec = et_bin.bootstrap.BootstrapSpec {
+            ssh_target: "example.com",
+            username: .None,
+            ssh_port: .None,
+            identity_files: Vec.new<str>(),
+            ssh_config: .None,
+            no_ssh_config: false,
+            ssh_options: ["ControlMaster=yes"],
+            cipher: .None,
+            terminal_path: .None,
+            serverfifo: .None,
+            kill_other_sessions: false,
+            verbose: 0u8,
+            jump: false,
+            dsthost: .None,
+            dstport: 2022u16,
+            macserver: false,
+            term: "xterm",
+        }
+        let rec: et_bin.bootstrap.BootstrapSpec =
+            et_bin.bootstrap.with_agent_recorder(base, "/tmp/rec.sock")
+        let argv: Vec<str> = et_bin.bootstrap.build_ssh_argv(rec, "true")
+        assert argv[0u64] == "ssh"
+        assert argv[1u64] == "-oIdentityAgent=/tmp/rec.sock"
+        assert argv[2u64] == "-oControlMaster=no"
+    }
+}

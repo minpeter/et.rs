@@ -1,0 +1,1292 @@
+/// Daemon-owned identities, sessions, PTYs and ordered window/layout state
+/// (`et-htm/src/state.rs` parity).
+namespace et_htm.state
+
+pub const MAX_SESSIONS: u64 = 32u64
+pub const MAX_PANES: u64 = 64u64
+pub const MAX_BUFFERS: u64 = 32u64
+pub const MAX_OPTIONS: u64 = 256u64
+pub const MAX_PANE_GATES: u64 = 4096u64
+pub const MAX_OPTION_LEN: u64 = 65536u64
+
+@derive(std.Eq, std.Show)
+pub struct HtmError {
+    pub message: str,
+}
+
+pub fn htm_err(msg: str) -> HtmError {
+    HtmError { message: msg.clone() }
+}
+
+/// Format `<4-hex-checksum>,<body_str>` matching tmux / `et-htm`.
+pub fn checksum(body: str) -> str {
+    let sum: str = et_htm.layout.checksum(body)
+    "$sum,$body"
+}
+
+pub struct Pane {
+    pub id: u32,
+    pub terminal: et_htm.terminal_handler.TerminalHandler,
+    pub screen: et_htm.screen.PaneScreen,
+    pub rect: et_htm.layout.Rect,
+    pub title: str,
+}
+
+pub struct Window {
+    pub id: u32,
+    pub session: u32,
+    pub name: str,
+    pub order: u64,
+    pub automatic_rename: bool,
+    pub layout: et_htm.layout.Layout,
+    pub rect: et_htm.layout.Rect,
+    pub active: u32,
+    pub zoom: Option<u32>,
+}
+
+pub struct Session {
+    pub id: u32,
+    pub name: str,
+    pub active: u32,
+    pub windows: Vec<u32>,
+}
+
+pub struct OptionEntry {
+    pub scope: u8,
+    pub target: u32,
+    pub key: str,
+    pub value: str,
+}
+
+pub struct BufferEntry {
+    pub name: str,
+    pub value: str,
+}
+
+@derive(Copy)
+pub struct PaneGateEntry {
+    pub pane: u32,
+    pub paused: bool,
+}
+
+pub struct MultiplexerState {
+    pub panes: Vec<Pane>,
+    pub windows: Vec<Window>,
+    pub sessions: Vec<Session>,
+    pub active: u32,
+    pub client_cols: u16,
+    pub client_rows: u16,
+    pub options: Vec<OptionEntry>,
+    pub buffers: Vec<BufferEntry>,
+    pub notifications: Vec<u8>,
+    pub pane_gates: Vec<PaneGateEntry>,
+    priv next_pane: u32,
+    priv next_window: u32,
+    priv next_session: u32,
+    priv initial_attach_sent: bool,
+}
+
+pub fn MultiplexerState.new() -> MultiplexerState needs { et_htm.sys.HtmSys } fails { HtmError } {
+    let state: MultiplexerState = MultiplexerState {
+        panes: Vec.new<Pane>(),
+        windows: Vec.new<Window>(),
+        sessions: Vec.new<Session>(),
+        active: 0u32,
+        client_cols: 80u16,
+        client_rows: 24u16,
+        options: Vec.new<OptionEntry>(),
+        buffers: Vec.new<BufferEntry>(),
+        notifications: Vec.new<u8>(),
+        pane_gates: Vec.new<PaneGateEntry>(),
+        next_pane: 0u32,
+        next_window: 0u32,
+        next_session: 1u32,
+        initial_attach_sent: false,
+    }
+    let _: u32 = state.new_session("htm")?
+    state.notifications.clear()
+    state
+}
+
+pub fn MultiplexerState.pane_index(this: MultiplexerState, id: u32) -> Option<u64> {
+    for i: u64 in 0u64..this.panes.len() {
+        if this.panes[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn MultiplexerState.window_index(this: MultiplexerState, id: u32) -> Option<u64> {
+    for i: u64 in 0u64..this.windows.len() {
+        if this.windows[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn MultiplexerState.session_index(this: MultiplexerState, id: u32) -> Option<u64> {
+    for i: u64 in 0u64..this.sessions.len() {
+        if this.sessions[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn MultiplexerState.has_pane(this: MultiplexerState, id: u32) -> bool {
+    this.pane_index(id) is .Some(_)
+}
+
+pub fn MultiplexerState.has_window(this: MultiplexerState, id: u32) -> bool {
+    this.window_index(id) is .Some(_)
+}
+
+pub fn MultiplexerState.has_session(this: MultiplexerState, id: u32) -> bool {
+    this.session_index(id) is .Some(_)
+}
+
+pub fn MultiplexerState.pane_rects_map(this: MultiplexerState) -> std.BTreeMap<u32, et_htm.layout.Rect> {
+    let m: std.BTreeMap<u32, et_htm.layout.Rect> = std.BTreeMap.new<u32, et_htm.layout.Rect>()
+    for i: u64 in 0u64..this.panes.len() {
+        m.insert(this.panes[i].id, this.panes[i].rect)
+    }
+    m
+}
+
+pub fn MultiplexerState.get_option(this: MultiplexerState, scope: u8, target: u32, key: str) -> Option<str> {
+    for i: u64 in 0u64..this.options.len() {
+        if this.options[i].scope == scope && this.options[i].target == target && this.options[i].key == key {
+            return .Some(this.options[i].value.clone())
+        }
+    }
+    .None
+}
+
+pub fn MultiplexerState.set_option(
+    mut this: MultiplexerState,
+    scope: u8,
+    target: u32,
+    key: str,
+    value: str,
+) fails { HtmError } {
+    if value.len() > MAX_OPTION_LEN {
+        fail htm_err("option too long")
+    }
+    for i: u64 in 0u64..this.options.len() {
+        if this.options[i].scope == scope && this.options[i].target == target && this.options[i].key == key {
+            this.options[i].value = value.clone()
+            return ()
+        }
+    }
+    if this.options.len() >= MAX_OPTIONS {
+        fail htm_err("option limit reached")
+    }
+    this.options.push(OptionEntry {
+        scope,
+        target,
+        key: key.clone(),
+        value: value.clone(),
+    })
+}
+
+pub fn MultiplexerState.remove_option(mut this: MultiplexerState, scope: u8, target: u32, key: str) {
+    let kept: Vec<OptionEntry> = Vec.with_capacity<OptionEntry>(this.options.len())
+    for i: u64 in 0u64..this.options.len() {
+        if !(this.options[i].scope == scope && this.options[i].target == target && this.options[i].key == key) {
+            kept.push(OptionEntry {
+                scope: this.options[i].scope,
+                target: this.options[i].target,
+                key: this.options[i].key.clone(),
+                value: this.options[i].value.clone(),
+            })
+        }
+    }
+    this.options = move kept
+}
+
+priv fn retain_options_without(mut this: MultiplexerState, scope: u8, target: u32) {
+    let kept: Vec<OptionEntry> = Vec.with_capacity<OptionEntry>(this.options.len())
+    for i: u64 in 0u64..this.options.len() {
+        if !(this.options[i].scope == scope && this.options[i].target == target) {
+            kept.push(OptionEntry {
+                scope: this.options[i].scope,
+                target: this.options[i].target,
+                key: this.options[i].key.clone(),
+                value: this.options[i].value.clone(),
+            })
+        }
+    }
+    this.options = move kept
+}
+
+pub fn MultiplexerState.get_buffer(this: MultiplexerState, name: str) -> Option<str> {
+    for i: u64 in 0u64..this.buffers.len() {
+        if this.buffers[i].name == name {
+            return .Some(this.buffers[i].value.clone())
+        }
+    }
+    .None
+}
+
+pub fn MultiplexerState.set_buffer(
+    mut this: MultiplexerState,
+    name: str,
+    value: str,
+) fails { HtmError } {
+    for i: u64 in 0u64..this.buffers.len() {
+        if this.buffers[i].name == name {
+            this.buffers[i].value = value.clone()
+            return ()
+        }
+    }
+    if this.buffers.len() >= MAX_BUFFERS {
+        fail htm_err("buffer limit reached")
+    }
+    this.buffers.push(BufferEntry { name: name.clone(), value: value.clone() })
+}
+
+pub fn MultiplexerState.is_pane_paused(this: MultiplexerState, pane: u32) -> bool {
+    for i: u64 in 0u64..this.pane_gates.len() {
+        if this.pane_gates[i].pane == pane {
+            return this.pane_gates[i].paused
+        }
+    }
+    false
+}
+
+pub fn MultiplexerState.set_pane_gate(mut this: MultiplexerState, pane: u32, paused: bool) fails { HtmError } {
+    for i: u64 in 0u64..this.pane_gates.len() {
+        if this.pane_gates[i].pane == pane {
+            this.pane_gates[i].paused = paused
+            return ()
+        }
+    }
+    if this.pane_gates.len() >= MAX_PANE_GATES {
+        fail htm_err("pane gate limit reached")
+    }
+    this.pane_gates.push(PaneGateEntry { pane, paused })
+}
+
+pub fn MultiplexerState.clear_pane_gate(mut this: MultiplexerState, pane: u32) {
+    let kept: Vec<PaneGateEntry> = Vec.with_capacity<PaneGateEntry>(this.pane_gates.len())
+    for i: u64 in 0u64..this.pane_gates.len() {
+        if this.pane_gates[i].pane != pane {
+            kept.push(PaneGateEntry {
+                pane: this.pane_gates[i].pane,
+                paused: this.pane_gates[i].paused,
+            })
+        }
+    }
+    this.pane_gates = move kept
+}
+
+pub fn MultiplexerState.notify(mut this: MultiplexerState, text: str) {
+    this.notifications.push_bytes(std.bytes.of_str(text))
+}
+
+pub fn MultiplexerState.notify_bytes(mut this: MultiplexerState, bytes: [u8]) {
+    this.notifications.push_bytes(bytes)
+}
+
+pub fn MultiplexerState.emit_session_changed(mut this: MultiplexerState) {
+    let id: u32 = this.active
+    if this.session_index(id) is .Some(si) {
+        let name_esc: Vec<u8> = et_htm.framing.escape(std.bytes.of_str(this.sessions[si].name))
+        this.notify("%session-changed $$$id ")
+        this.notify_bytes(name_esc)
+        this.notify("\n")
+    }
+}
+
+pub fn MultiplexerState.active_window(this: MultiplexerState) -> u32 {
+    match this.session_index(this.active) {
+        .Some(si) => this.sessions[si].active,
+        .None => 0u32,
+    }
+}
+
+pub fn MultiplexerState.active_pane(this: MultiplexerState) -> u32 {
+    let aw: u32 = this.active_window()
+    match this.window_index(aw) {
+        .Some(wi) => this.windows[wi].active,
+        .None => 0u32,
+    }
+}
+
+pub fn MultiplexerState.new_session(
+    mut this: MultiplexerState,
+    name: str,
+) -> u32 needs { et_htm.sys.HtmSys } fails { HtmError } {
+    if this.sessions.len() >= MAX_SESSIONS {
+        fail htm_err("session limit reached")
+    }
+    let id: u32 = this.next_session
+    this.next_session += 1u32
+    let eff_name: str = if name.len() == 0u64 { "$id" } else { name.clone() }
+    this.sessions.push(Session {
+        id,
+        name: eff_name,
+        active: 0u32,
+        windows: Vec.new<u32>(),
+    })
+    let previous: u32 = this.active
+    this.active = id
+    let created_err: Option<HtmError> = try {
+        let _: u32 = this.new_window(.None, .None)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    this.active = if previous == 0u32 { id } else { previous }
+    if created_err is .Some(err) {
+        remove_session_entry(mut this, id)
+        fail err
+    }
+    this.notify("%sessions-changed\n")
+    id
+}
+
+priv fn remove_session_entry(mut this: MultiplexerState, id: u32) {
+    let kept: Vec<Session> = Vec.with_capacity<Session>(this.sessions.len())
+    for i: u64 in 0u64..this.sessions.len() {
+        if this.sessions[i].id != id {
+            let ws: Vec<u32> = Vec.with_capacity<u32>(this.sessions[i].windows.len())
+            for k: u64 in 0u64..this.sessions[i].windows.len() {
+                ws.push(this.sessions[i].windows[k])
+            }
+            kept.push(Session {
+                id: this.sessions[i].id,
+                name: this.sessions[i].name.clone(),
+                active: this.sessions[i].active,
+                windows: move ws,
+            })
+        }
+    }
+    this.sessions = move kept
+}
+
+pub fn MultiplexerState.session_target(this: MultiplexerState, target: Option<str>) -> u32 fails { HtmError } {
+    let id: u32 = this.parse_session_target(target)?
+    if this.has_session(id) {
+        id
+    } else {
+        fail htm_err("can't find session: $$$id")
+    }
+}
+
+pub fn MultiplexerState.parse_session_target(this: MultiplexerState, target: Option<str>) -> u32 fails { HtmError } {
+    let t: str = match target {
+        .Some(s) => s.clone(),
+        .None => "",
+    }
+    if t.len() > 0u64 && t.byte(0u64) == 36u8 {
+        return numeric_id(t[1u64..t.len()].clone())?
+    }
+    for i: u64 in 0u64..this.sessions.len() {
+        if this.sessions[i].name == t {
+            return this.sessions[i].id
+        }
+    }
+    this.active
+}
+
+pub fn MultiplexerState.window_of(this: MultiplexerState, pane: u32) -> u32 fails { HtmError } {
+    for i: u64 in 0u64..this.windows.len() {
+        if this.windows[i].layout.contains(pane) {
+            return this.windows[i].id
+        }
+    }
+    fail htm_err("can't find pane: %$pane")
+}
+
+pub fn MultiplexerState.pane_target(this: MultiplexerState, target: Option<str>) -> u32 fails { HtmError } {
+    let id: u32 = this.parse_pane_target(target)?
+    if this.has_pane(id) {
+        id
+    } else {
+        fail htm_err("can't find pane: %$id")
+    }
+}
+
+pub fn MultiplexerState.parse_pane_target(this: MultiplexerState, target: Option<str>) -> u32 fails { HtmError } {
+    let t: str = match target {
+        .Some(s) => s.clone(),
+        .None => "",
+    }
+    if t.len() == 0u64 {
+        return this.active_pane()
+    }
+    if t.byte(0u64) == 37u8 {
+        return numeric_id(t[1u64..t.len()].clone())?
+    }
+    if t.byte(0u64) == 64u8 {
+        let wid: u32 = numeric_id(t[1u64..t.len()].clone())?
+        let .Some(wi) = this.window_index(wid) else {
+            fail htm_err("can't find window")
+        }
+        return this.windows[wi].active
+    }
+    let n: u32 = numeric_id(t)?
+    if this.has_pane(n) { n } else { this.active_pane() }
+}
+
+pub fn MultiplexerState.window_target(this: MultiplexerState, target: Option<str>) -> u32 fails { HtmError } {
+    let id: u32 = this.parse_window_target(target)?
+    if this.has_window(id) {
+        id
+    } else {
+        fail htm_err("can't find window: @$id")
+    }
+}
+
+pub fn MultiplexerState.parse_window_target(this: MultiplexerState, target: Option<str>) -> u32 fails { HtmError } {
+    let t: str = match target {
+        .Some(s) => s.clone(),
+        .None => "",
+    }
+    let at_pos: Option<u64> = find_byte_idx(t, 64u8)
+    if at_pos is .Some(at) {
+        if at + 1u64 < t.len() {
+            return numeric_id(t[at + 1u64..t.len()].clone())?
+        }
+    }
+    if t.len() > 0u64 && t.byte(0u64) == 37u8 {
+        let pid: u32 = this.pane_target(.Some(t))?
+        return this.window_of(pid)?
+    }
+    this.active_window()
+}
+
+priv fn spawn_pane(
+    mut this: MultiplexerState,
+    cwd: Option<str>,
+) -> u32 needs { et_htm.sys.HtmSys } fails { HtmError } {
+    if this.panes.len() >= MAX_PANES {
+        fail htm_err("pane limit reached")
+    }
+    let cols: u16 = this.client_cols
+    let rows: u16 = this.client_rows
+    let screen: et_htm.screen.PaneScreen = et_htm.screen.PaneScreen.new(cols, rows)
+    let terminal: et_htm.terminal_handler.TerminalHandler = try {
+        et_htm.terminal_handler.TerminalHandler.start_in_size(cwd, cols, rows)?
+    } catch {
+        e => fail htm_err(e.message()),
+    }
+    let id: u32 = this.next_pane
+    this.next_pane += 1u32
+    this.panes.push(Pane {
+        id,
+        terminal: move terminal,
+        screen: move screen,
+        rect: et_htm.layout.Rect { cols, rows, x: 0u16, y: 0u16 },
+        title: "",
+    })
+    id
+}
+
+priv fn window_from_pane(
+    mut this: MultiplexerState,
+    pane: u32,
+    session: u32,
+    name: Option<str>,
+) -> u32 needs { et_htm.sys.HtmSys } fails { HtmError } {
+    let id: u32 = this.next_window
+    this.next_window += 1u32
+    let .Some(si) = this.session_index(session) else {
+        fail htm_err("can't find session: $$$session")
+    }
+    let order: u64 = this.sessions[si].windows.len()
+    let win_name: str = match name {
+        .Some(s) => if s.len() > 0u64 { s.clone() } else { "$order" },
+        .None => "$order",
+    }
+    this.windows.push(Window {
+        id,
+        session,
+        name: win_name,
+        order,
+        automatic_rename: true,
+        layout: et_htm.layout.Layout.Pane { id: pane },
+        rect: et_htm.layout.Rect {
+            cols: this.client_cols,
+            rows: this.client_rows,
+            x: 0u16,
+            y: 0u16,
+        },
+        active: pane,
+        zoom: .None,
+    })
+    this.sessions[si].windows.push(id)
+    this.sessions[si].active = id
+    this.resize(id)?
+    if order > 0u64 {
+        this.notify("%session-window-changed $$$session @$id\n")
+    }
+    this.notify("%window-add @$id\n")
+    id
+}
+
+pub fn MultiplexerState.new_window(
+    mut this: MultiplexerState,
+    name: Option<str>,
+    cwd: Option<str>,
+) -> u32 needs { et_htm.sys.HtmSys } fails { HtmError } {
+    let eff_cwd: Option<str> = match cwd {
+        .Some(d) => if d.len() > 0u64 { .Some(d.clone()) } else { .None },
+        .None => .None,
+    }
+    if eff_cwd is .None {
+        if this.session_index(this.active) is .Some(si) {
+            if this.sessions[si].windows.len() > 0u64 {
+                let ap: u32 = this.active_pane()
+                if this.pane_index(ap) is .Some(pi) {
+                    eff_cwd = .Some(this.panes[pi].terminal.cwd())
+                }
+            }
+        }
+    }
+    let p: u32 = spawn_pane(mut this, eff_cwd)?
+    window_from_pane(mut this, p, this.active, name)?
+}
+
+pub fn MultiplexerState.split(
+    mut this: MultiplexerState,
+    source: u32,
+    axis: et_htm.layout.Axis,
+    cwd: Option<str>,
+) -> u32 needs { et_htm.sys.HtmSys } fails { HtmError } {
+    let wid: u32 = this.window_of(source)?
+    let eff_cwd: Option<str> = match cwd {
+        .Some(d) => if d.len() > 0u64 { .Some(d.clone()) } else { .None },
+        .None => .None,
+    }
+    if eff_cwd is .None {
+        if this.pane_index(source) is .Some(pi) {
+            eff_cwd = .Some(this.panes[pi].terminal.cwd())
+        }
+    }
+    let p: u32 = spawn_pane(mut this, eff_cwd)?
+    if this.window_index(wid) is .Some(wi) {
+        this.windows[wi].layout.insert(source, p, axis, .Append)
+        this.windows[wi].active = p
+    }
+    this.resize(wid)?
+    this.notify("%window-pane-changed @$wid %$p\n")
+    this.layout_changed(wid)
+    p
+}
+
+pub fn MultiplexerState.resize(mut this: MultiplexerState, id: u32) needs { et_htm.sys.HtmSys } fails { HtmError } {
+    let .Some(wi) = this.window_index(id) else {
+        fail htm_err("can't find window: @$id")
+    }
+    let geometry: Vec<(u32, et_htm.layout.Rect)> = Vec.new<(u32, et_htm.layout.Rect)>()
+    if this.windows[wi].zoom is .Some(zp) {
+        geometry.push((zp, this.windows[wi].rect))
+    } else {
+        let _: str = this.windows[wi].layout.geometry(this.windows[wi].rect, mut geometry)
+    }
+    for i: u64 in 0u64..geometry.len() {
+        let (pid, rect): (u32, et_htm.layout.Rect) = geometry[i]
+        if this.pane_index(pid) is .Some(pi) {
+            this.panes[pi].rect = rect
+            this.panes[pi].screen.resize(rect.cols, rect.rows)
+            this.panes[pi].terminal.update_terminal_size(rect.cols.to_i32(), rect.rows.to_i32())
+        }
+    }
+}
+
+pub fn MultiplexerState.resize_pane(
+    mut this: MultiplexerState,
+    pane: u32,
+    cols: Option<u16>,
+    rows: Option<u16>,
+) needs { et_htm.sys.HtmSys } fails { HtmError } {
+    let id: u32 = this.window_of(pane)?
+    let rects: std.BTreeMap<u32, et_htm.layout.Rect> = this.pane_rects_map()
+    let .Some(wi) = this.window_index(id) else {
+        fail htm_err("can't find window: @$id")
+    }
+    let changed: bool = this.windows[wi].layout is .Pane { .. }
+    if cols is .Some(want_c) {
+        match this.windows[wi].layout.absolute(pane, .Horizontal, want_c, rects) {
+            .Some(did) => { changed = changed || did },
+            .None => {
+                if this.windows[wi].rect.cols != want_c {
+                    changed = true
+                    this.windows[wi].rect.cols = want_c
+                }
+            },
+        }
+    }
+    if rows is .Some(want_r) {
+        match this.windows[wi].layout.absolute(pane, .Vertical, want_r, rects) {
+            .Some(did) => { changed = changed || did },
+            .None => {
+                if this.windows[wi].rect.rows != want_r {
+                    changed = true
+                    this.windows[wi].rect.rows = want_r
+                }
+            },
+        }
+    }
+    if changed {
+        this.resize(id)?
+        this.layout_changed(id)
+    }
+}
+
+pub fn MultiplexerState.resize_direction(
+    mut this: MultiplexerState,
+    pane: u32,
+    dir: et_htm.layout.ResizeDir,
+    amount: i32,
+) needs { et_htm.sys.HtmSys } fails { HtmError } {
+    let id: u32 = this.window_of(pane)?
+    let rects: std.BTreeMap<u32, et_htm.layout.Rect> = this.pane_rects_map()
+    let .Some(wi) = this.window_index(id) else {
+        fail htm_err("can't find window: @$id")
+    }
+    if this.windows[wi].layout.directional(pane, dir, amount, rects) {
+        this.resize(id)?
+        this.layout_changed(id)
+    }
+}
+
+pub fn MultiplexerState.layout(this: MultiplexerState, id: u32, visible: bool) -> str {
+    let .Some(wi) = this.window_index(id) else { return "" }
+    if visible {
+        if this.windows[wi].zoom is .Some(pane) {
+            let cols: u16 = this.windows[wi].rect.cols
+            let rows: u16 = this.windows[wi].rect.rows
+            return checksum("${cols}x${rows},0,0,$pane")
+        }
+    }
+    let rects: std.BTreeMap<u32, et_htm.layout.Rect> = this.pane_rects_map()
+    checksum(this.windows[wi].layout.dump(rects))
+}
+
+pub fn MultiplexerState.window_flags_raw(this: MultiplexerState, id: u32) -> str {
+    let .Some(wi) = this.window_index(id) else { return "" }
+    let sid: u32 = this.windows[wi].session
+    let active_mark: str = match this.session_index(sid) {
+        .Some(si) => if this.sessions[si].active == id { "*" } else { "" },
+        .None => "",
+    }
+    let zoom_mark: str = if this.windows[wi].zoom is .Some(_) { "Z" } else { "" }
+    "$active_mark$zoom_mark"
+}
+
+pub fn MultiplexerState.layout_changed(mut this: MultiplexerState, id: u32) {
+    let flags: str = this.window_flags_raw(id)
+    let full: str = this.layout(id, false)
+    let vis: str = this.layout(id, true)
+    this.notify("%layout-change @$id $full $vis $flags\n")
+}
+
+priv fn unlink_pane(mut this: MultiplexerState, pane: u32) -> (u32, bool) fails { HtmError } {
+    let id: u32 = this.window_of(pane)?
+    let .Some(wi) = this.window_index(id) else {
+        fail htm_err("can't find window: @$id")
+    }
+    if this.windows[wi].layout.clone_tree().remove(pane) is .Some(tree) {
+        let first_pane: u32 = tree.panes()[0u64]
+        this.windows[wi].layout = move tree
+        if this.windows[wi].active == pane || this.windows[wi].zoom == .Some(pane) {
+            this.windows[wi].active = first_pane
+        }
+        if this.windows[wi].zoom == .Some(pane) {
+            this.windows[wi].zoom = .None
+        }
+        (id, false)
+    } else {
+        (id, true)
+    }
+}
+
+priv fn remove_pane_entry(mut this: MultiplexerState, pane: u32) needs { et_htm.sys.HtmSys } {
+    let idx_opt: Option<u64> = this.pane_index(pane)
+    let .Some(idx) = idx_opt else { return () }
+    this.panes[idx].terminal.stop()
+    let last_idx: u64 = this.panes.len() - 1u64
+    let i: u64 = idx
+    while i < last_idx {
+        this.panes.swap(i, i + 1u64)
+        i += 1u64
+    }
+    this.panes.truncate(last_idx)
+}
+
+pub fn MultiplexerState.close(mut this: MultiplexerState, pane: u32) needs { et_htm.sys.HtmSys } fails { HtmError } {
+    if !this.has_pane(pane) {
+        return ()
+    }
+    let (wid, empty): (u32, bool) = unlink_pane(mut this, pane)?
+    remove_pane_entry(mut this, pane)
+    this.clear_pane_gate(pane)
+    retain_options_without(mut this, 112u8, pane) // 'p'
+    if empty {
+        remove_window(mut this, wid)
+    } else {
+        this.resize(wid)?
+        this.layout_changed(wid)
+        if this.window_index(wid) is .Some(wi) {
+            let ap: u32 = this.windows[wi].active
+            this.notify("%window-pane-changed @$wid %$ap\n")
+        }
+    }
+}
+
+priv fn remove_window(mut this: MultiplexerState, id: u32) {
+    let .Some(wi) = this.window_index(id) else { return () }
+    let sid: u32 = this.windows[wi].session
+    let last_w: u64 = this.windows.len() - 1u64
+    let k: u64 = wi
+    while k < last_w {
+        this.windows.swap(k, k + 1u64)
+        k += 1u64
+    }
+    this.windows.truncate(last_w)
+    retain_options_without(mut this, 119u8, id) // 'w'
+
+    let .Some(si) = this.session_index(sid) else { return () }
+    let kept_ws: Vec<u32> = Vec.with_capacity<u32>(this.sessions[si].windows.len())
+    for j: u64 in 0u64..this.sessions[si].windows.len() {
+        if this.sessions[si].windows[j] != id {
+            kept_ws.push(this.sessions[si].windows[j])
+        }
+    }
+    this.sessions[si].windows = move kept_ws
+    if this.sessions[si].windows.len() == 0u64 {
+        this.notify("%unlinked-window-close @$id\n")
+        remove_session_entry(mut this, sid)
+        retain_options_without(mut this, 32u8, sid) // ' '
+        this.notify("%sessions-changed\n")
+        if this.active == sid {
+            if this.sessions.len() > 0u64 {
+                this.active = this.sessions[0u64].id
+                this.emit_session_changed()
+            } else {
+                this.active = 0u32
+            }
+        }
+    } else {
+        if this.sessions[si].active == id {
+            let new_active: u32 = this.sessions[si].windows[this.sessions[si].windows.len() - 1u64]
+            this.sessions[si].active = new_active
+            this.notify("%session-window-changed $$$sid @$new_active\n")
+        }
+        this.notify("%unlinked-window-close @$id\n")
+    }
+}
+
+pub fn MultiplexerState.close_window(mut this: MultiplexerState, id: u32) needs { et_htm.sys.HtmSys } {
+    let .Some(wi) = this.window_index(id) else { return () }
+    let ps: Vec<u32> = this.windows[wi].layout.panes()
+    for i: u64 in 0u64..ps.len() {
+        let p: u32 = ps[i]
+        remove_pane_entry(mut this, p)
+        this.clear_pane_gate(p)
+        retain_options_without(mut this, 112u8, p)
+    }
+    remove_window(mut this, id)
+}
+
+pub fn MultiplexerState.swap(mut this: MultiplexerState, a: u32, b: u32) needs { et_htm.sys.HtmSys } fails { HtmError } {
+    if a == b || !this.has_pane(a) || !this.has_pane(b) {
+        return ()
+    }
+    let wa: u32 = this.window_of(a)?
+    let wb: u32 = this.window_of(b)?
+    let ids: Vec<u32> = Vec.new<u32>()
+    ids.push(wa)
+    if wb != wa {
+        ids.push(wb)
+    }
+    for i: u64 in 0u64..ids.len() {
+        let wid: u32 = ids[i]
+        if this.window_index(wid) is .Some(wi) {
+            this.windows[wi].layout.swap(a, b)
+            if !this.windows[wi].layout.contains(this.windows[wi].active) {
+                this.windows[wi].active = if wid == wa { b } else { a }
+            }
+            if this.windows[wi].zoom is .Some(zp) {
+                if !this.windows[wi].layout.contains(zp) {
+                    this.windows[wi].zoom = .None
+                }
+            }
+            this.resize(wid)?
+            this.layout_changed(wid)
+        }
+    }
+}
+
+pub fn MultiplexerState.move_pane(
+    mut this: MultiplexerState,
+    src: u32,
+    dest: u32,
+    axis: et_htm.layout.Axis,
+    before: bool,
+) needs { et_htm.sys.HtmSys } fails { HtmError } {
+    if src == dest || !this.has_pane(src) || !this.has_pane(dest) {
+        return ()
+    }
+    let destination: u32 = this.window_of(dest)?
+    let (source, empty): (u32, bool) = unlink_pane(mut this, src)?
+    if !empty && source != destination {
+        this.resize(source)?
+        this.layout_changed(source)
+        if this.window_index(source) is .Some(swi) {
+            let ap: u32 = this.windows[swi].active
+            this.notify("%window-pane-changed @$source %$ap\n")
+        }
+    }
+    let pos: et_htm.layout.InsertPosition = if before { .Before } else { .After }
+    if this.window_index(destination) is .Some(dwi) {
+        this.windows[dwi].layout.insert(dest, src, axis, pos)
+        this.windows[dwi].active = src
+    }
+    this.resize(destination)?
+    this.layout_changed(destination)
+    this.notify("%window-pane-changed @$destination %$src\n")
+    if empty && source != destination {
+        remove_window(mut this, source)
+    }
+}
+
+pub fn MultiplexerState.break_pane(
+    mut this: MultiplexerState,
+    pane: u32,
+) -> u32 needs { et_htm.sys.HtmSys } fails { HtmError } {
+    if !this.has_pane(pane) {
+        return 0u32
+    }
+    let source: u32 = this.window_of(pane)?
+    let .Some(swi) = this.window_index(source) else { return 0u32 }
+    if this.windows[swi].layout.panes().len() == 1u64 {
+        return source
+    }
+    let session: u32 = this.windows[swi].session
+    let _: (u32, bool) = unlink_pane(mut this, pane)?
+    this.resize(source)?
+    this.layout_changed(source)
+    let id: u32 = window_from_pane(mut this, pane, session, .None)?
+    this.layout_changed(id)
+    id
+}
+
+pub fn MultiplexerState.move_window(mut this: MultiplexerState, id: u32, session: u32) {
+    let .Some(wi) = this.window_index(id) else { return () }
+    if !this.has_session(session) {
+        return ()
+    }
+    let old: u32 = this.windows[wi].session
+    if this.session_index(old) is .Some(osi) {
+        let kept: Vec<u32> = Vec.with_capacity<u32>(this.sessions[osi].windows.len())
+        for j: u64 in 0u64..this.sessions[osi].windows.len() {
+            if this.sessions[osi].windows[j] != id {
+                kept.push(this.sessions[osi].windows[j])
+            }
+        }
+        this.sessions[osi].windows = move kept
+        if this.sessions[osi].active == id {
+            let new_act: u32 = if this.sessions[osi].windows.len() > 0u64 {
+                this.sessions[osi].windows[this.sessions[osi].windows.len() - 1u64]
+            } else {
+                0u32
+            }
+            this.sessions[osi].active = new_act
+            if this.sessions[osi].windows.len() > 0u64 {
+                this.notify("%session-window-changed $$$old @$new_act\n")
+            }
+        }
+    }
+    let new_order: u64 = match this.session_index(session) {
+        .Some(nsi) => this.sessions[nsi].windows.len(),
+        .None => 0u64,
+    }
+    if this.window_index(id) is .Some(wi2) {
+        this.windows[wi2].session = session
+        this.windows[wi2].order = new_order
+    }
+    if this.session_index(session) is .Some(nsi) {
+        this.sessions[nsi].windows.push(id)
+        this.sessions[nsi].active = id
+    }
+    this.notify("%session-window-changed $$$session @$id\n")
+    if old != session {
+        let old_empty: bool = match this.session_index(old) {
+            .Some(osi) => this.sessions[osi].windows.len() == 0u64,
+            .None => false,
+        }
+        if old_empty {
+            remove_session_entry(mut this, old)
+            retain_options_without(mut this, 32u8, old)
+            this.notify("%sessions-changed\n")
+            if this.active == old {
+                this.active = session
+                this.emit_session_changed()
+            }
+        }
+    }
+}
+
+@derive(std.Eq, Copy)
+pub struct PollConfig {
+    pub suppress_output: bool,
+    pub extended_output: bool,
+    pub pause_on_output: bool,
+}
+
+pub fn MultiplexerState.poll(
+    mut this: MultiplexerState,
+    cfg: PollConfig,
+) -> Vec<u8> needs { et_htm.sys.HtmSys } {
+    let output: Vec<u8> = Vec.new<u8>()
+    let exited: Vec<u32> = Vec.new<u32>()
+    for pi: u64 in 0u64..this.panes.len() {
+        let pid: u32 = this.panes[pi].id
+        let bytes: Vec<u8> = this.panes[pi].terminal.poll_user_terminal()
+        if bytes.len() > 0u64 {
+            this.panes[pi].screen.feed(bytes)
+            if !cfg.suppress_output && !this.is_pane_paused(pid) {
+                let prefix: str = if cfg.extended_output {
+                    "%extended-output %$pid 0 : "
+                } else {
+                    "%output %$pid "
+                }
+                output.push_bytes(std.bytes.of_str(prefix))
+                output.push_bytes(et_htm.framing.escape(bytes))
+                output.push(10u8)
+                if cfg.pause_on_output {
+                    let _: bool = try {
+                        this.set_pane_gate(pid, true)?
+                        true
+                    } catch {
+                        HtmError { .. } => false,
+                    }
+                    output.push_bytes(std.bytes.of_str("%pause %$pid\n"))
+                }
+            }
+        } else if !this.panes[pi].terminal.is_running() {
+            exited.push(pid)
+        }
+
+        // Automatic window rename based on foreground command, escaped against injection.
+        let fg_cmd: str = this.panes[pi].terminal.foreground_command()
+        if fg_cmd.len() > 0u64 {
+            for wi: u64 in 0u64..this.windows.len() {
+                if this.windows[wi].active == pid && this.windows[wi].automatic_rename {
+                    if this.windows[wi].name != fg_cmd {
+                        this.windows[wi].name = fg_cmd.clone()
+                        let wid: u32 = this.windows[wi].id
+                        this.notify("%window-renamed @$wid ")
+                        this.notify_bytes(et_htm.framing.escape(std.bytes.of_str(fg_cmd)))
+                        this.notify("\n")
+                    }
+                }
+            }
+        }
+    }
+    for i: u64 in 0u64..exited.len() {
+        let _: bool = try {
+            this.close(exited[i])?
+            true
+        } catch {
+            HtmError { .. } => false,
+        }
+    }
+    output
+}
+
+pub fn MultiplexerState.stop_all(mut this: MultiplexerState) needs { et_htm.sys.HtmSys } {
+    for pane in mut this.panes {
+        pane.terminal.stop()
+    }
+    this.panes.clear()
+}
+
+pub fn MultiplexerState.attach_notifications(mut this: MultiplexerState) {
+    let .Some(si) = this.session_index(this.active) else { return () }
+    if !this.initial_attach_sent {
+        let wins: Vec<u32> = Vec.with_capacity<u32>(this.sessions[si].windows.len())
+        for i: u64 in 0u64..this.sessions[si].windows.len() {
+            wins.push(this.sessions[si].windows[i])
+        }
+        for i: u64 in 0u64..wins.len() {
+            let wid: u32 = wins[i]
+            this.notify("%window-add @$wid\n")
+        }
+        this.notify("%sessions-changed\n")
+        this.initial_attach_sent = true
+    }
+    this.emit_session_changed()
+}
+
+priv fn hex_digit_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 55u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 87u8) }
+    .None
+}
+
+priv fn decode_affinities_raw(raw: str) -> Vec<u8> {
+    let n: u64 = raw.len()
+    if n >= 2u64 && raw.byte(0u64) == 97u8 && raw.byte(1u64) == 95u8 && (n - 2u64) % 2u64 == 0u64 {
+        let out: Vec<u8> = Vec.with_capacity<u8>((n - 2u64) / 2u64)
+        let i: u64 = 2u64
+        let ok: bool = true
+        while i < n {
+            if hex_digit_val(raw.byte(i)) is .Some(hi) {
+                if hex_digit_val(raw.byte(i + 1u64)) is .Some(lo) {
+                    out.push(hi * 16u8 + lo)
+                } else {
+                    ok = false
+                    break
+                }
+            } else {
+                ok = false
+                break
+            }
+            i += 2u64
+        }
+        if ok {
+            return out
+        }
+    }
+    std.bytes.of_str(raw)
+}
+
+priv fn sort_u32_vec(mut xs: Vec<u32>) {
+    let n: u64 = xs.len()
+    for i: u64 in 1u64..n {
+        let key: u32 = xs[i]
+        let j: u64 = i
+        while j > 0u64 && xs[j - 1u64] > key {
+            xs[j] = xs[j - 1u64]
+            j -= 1u64
+        }
+        xs[j] = key
+    }
+}
+
+priv fn parse_u64_digits(bytes: [u8]) -> Option<u64> {
+    if bytes.len == 0u64 { return .None }
+    let acc: u64 = 0u64
+    for i: u64 in 0u64..bytes.len {
+        let b: u8 = bytes[i]
+        if b < 48u8 || b > 57u8 { return .None }
+        let next: Option<u64> = try {
+            let m: u64 = acc.checked_mul(10u64)?
+            .Some(m.checked_add((b - 48u8).to_u64())?)
+        } catch {
+            std.Overflow { .. } => .None,
+        }
+        let .Some(v) = next else { return .None }
+        acc = v
+    }
+    .Some(acc)
+}
+
+pub fn format_affinities(raw: str) -> str {
+    let decoded: Vec<u8> = decode_affinities_raw(raw)
+    let groups: Vec<Vec<u32>> = Vec.new<Vec<u32>>()
+    let n: u64 = decoded.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || decoded[i] == 32u8 {
+            // Split part before ';'
+            let semi: u64 = i
+            for k: u64 in start..i {
+                if decoded[k] == 59u8 {
+                    semi = k
+                    break
+                }
+            }
+            let ids: Vec<u32> = Vec.new<u32>()
+            let cstart: u64 = start
+            let j: u64 = start
+            while j <= semi {
+                if j == semi || decoded[j] == 44u8 {
+                    if parse_u64_digits(decoded[cstart..j]) is .Some(v) {
+                        ids.push((v & 0xffffffffu64).to_u32())
+                    }
+                    cstart = j + 1u64
+                }
+                j += 1u64
+            }
+            if ids.len() > 0u64 {
+                sort_u32_vec(mut ids)
+                groups.push(move ids)
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+
+    // Sort groups by first element.
+    let gn: u64 = groups.len()
+    for a: u64 in 0u64..gn {
+        let min_i: u64 = a
+        for b: u64 in (a + 1u64)..gn {
+            if groups[b][0u64] < groups[min_i][0u64] {
+                min_i = b
+            }
+        }
+        if min_i != a {
+            groups.swap(a, min_i)
+        }
+    }
+
+    let rendered: Vec<str> = Vec.with_capacity<str>(gn)
+    for g: u64 in 0u64..gn {
+        let parts: Vec<str> = Vec.with_capacity<str>(groups[g].len())
+        for m: u64 in 0u64..groups[g].len() {
+            let v: u32 = groups[g][m]
+            parts.push("$v")
+        }
+        let inner: str = std.text.join(parts, ",")
+        rendered.push("[$inner]")
+    }
+    let body: str = std.text.join(rendered, ",")
+    "[$body]"
+}
+
+pub fn MultiplexerState.dump_panes(this: MultiplexerState) -> str fails { HtmError } {
+    let raw: str = match this.get_option(32u8, this.active, "@affinities") {
+        .Some(v) => if v.len() > 0u64 {
+            v
+        } else {
+            match this.get_option(103u8, 0u32, "@affinities") {
+                .Some(gv) => gv,
+                .None => "",
+            }
+        },
+        .None => match this.get_option(103u8, 0u32, "@affinities") {
+            .Some(gv) => gv,
+            .None => "",
+        },
+    }
+    let groups_str: str = format_affinities(raw)
+    let out: str = "# affinities: $groups_str\n"
+    for si: u64 in 0u64..this.sessions.len() {
+        let sess_active: u32 = this.sessions[si].active
+        for wi_pos: u64 in 0u64..this.sessions[si].windows.len() {
+            let wid: u32 = this.sessions[si].windows[wi_pos]
+            if this.window_index(wid) is .Some(wi) {
+                let wname: str = this.windows[wi].name.clone()
+                let wactive: u32 = this.windows[wi].active
+                let ps: Vec<u32> = this.windows[wi].layout.panes()
+                for pi_pos: u64 in 0u64..ps.len() {
+                    let pid: u32 = ps[pi_pos]
+                    if this.pane_index(pid) is .Some(pi) {
+                        let (cx, cy): (u16, u16) = this.panes[pi].screen.cursor()
+                        let active_flag: u8 = if wactive == pid { 1u8 } else { 0u8 }
+                        let current_flag: u8 = if sess_active == wid && wactive == pid { 1u8 } else { 0u8 }
+                        let cols: u16 = this.panes[pi].rect.cols
+                        let rows: u16 = this.panes[pi].rect.rows
+                        let sh_pid: u32 = match this.panes[pi].terminal.process_id() {
+                            .Some(p) => p,
+                            .None => 0u32,
+                        }
+                        out.push("--- window @$wid name=$wname pane %$pid active=$active_flag ${cols}x${rows} cursor=$cx,$cy shell_pid=$sh_pid current=$current_flag\n")
+                        let cap_req: et_htm.screen.Capture = et_htm.screen.Capture {
+                            styled: false,
+                            alternate: false,
+                            start: -1000i32,
+                            end: -1i32,
+                            join: true,
+                            trailing: true,
+                        }
+                        let text: Vec<u8> = try {
+                            this.panes[pi].screen.capture(cap_req)?
+                        } catch {
+                            e => fail htm_err(e.message()),
+                        }
+                        let text_str: str = try {
+                            std.bytes.to_str(text)?
+                        } catch {
+                            std.Malformed { .. } => fail htm_err("pane capture is not UTF-8"),
+                        }
+                        out.push(text_str)
+                        if text.len() == 0u64 || text[text.len() - 1u64] != 10u8 {
+                            out.push("\n")
+                        }
+                        if out.len() > et_htm.framing.MAX_QUEUE / 2u64 {
+                            fail htm_err("pane dump exceeds reply limit")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn MultiplexerState.detach(mut this: MultiplexerState) {
+    if this.get_option(32u8, this.active, "@affinities") is .Some(v) {
+        if v.len() > 0u64 {
+            let _: bool = try {
+                this.set_option(103u8, 0u32, "@affinities", v)?
+                true
+            } catch {
+                HtmError { .. } => false,
+            }
+        }
+    }
+}
+
+priv fn find_byte_idx(s: str, needle: u8) -> Option<u64> {
+    for i: u64 in 0u64..s.len() {
+        if s.byte(i) == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Parse tmux numeric target IDs (`strtol`-style leading whitespace/sign/digits).
+pub fn numeric_id(text: str) -> u32 fails { HtmError } {
+    let n: u64 = text.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let b: u8 = text.byte(pos)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8 {
+            pos += 1u64
+        } else {
+            break
+        }
+    }
+    let negative: bool = false
+    if pos < n {
+        let b: u8 = text.byte(pos)
+        if b == 45u8 {
+            negative = true
+            pos += 1u64
+        } else if b == 43u8 {
+            pos += 1u64
+        }
+    }
+    let digit_start: u64 = pos
+    while pos < n && text.byte(pos) >= 48u8 && text.byte(pos) <= 57u8 {
+        pos += 1u64
+    }
+    if pos == digit_start {
+        fail htm_err("invalid target id")
+    }
+    let val: u64 = 0u64
+    for i: u64 in digit_start..pos {
+        let d: u64 = (text.byte(i) - 48u8).to_u64()
+        val = try {
+            let m: u64 = val.checked_mul(10u64)?
+            m.checked_add(d)?
+        } catch {
+            std.Overflow { .. } => fail htm_err("invalid target id"),
+        }
+    }
+    let wrapped: u64 = if negative { 0u64.wrapping_sub(val) } else { val }
+    (wrapped & 0xffffffffu64).to_u32()
+}

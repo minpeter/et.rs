@@ -1,0 +1,64 @@
+/// Two framing layers used by EternalTerminal:
+/// - `frame_native_i64` / `parse_native_i64_len`: handshaking & IPC messages (8-byte LE `i64` len).
+/// - `frame_be_u32` / `parse_be_u32_len`: encrypted stream packets (4-byte BE `u32` len).
+namespace et_core.framing
+
+pub const MAX_PROTO_LEN: i64 = 128i64 * 1024i64 * 1024i64
+
+@derive(std.Eq, std.Show, Copy)
+pub enum FrameError {
+    Short,
+    Negative,
+    TooLarge,
+    TooSmall,
+}
+
+pub fn frame_native_i64(payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(8u64 + payload.len)
+    out.push_u64_le(payload.len)
+    out.push_bytes(payload)
+    out
+}
+
+pub fn parse_native_i64_len(buf: [u8]) -> u64 fails { FrameError } {
+    if buf.len < 8u64 {
+        fail FrameError.Short
+    }
+    let raw: u64 = buf[0].to_u64()
+        | (buf[1].to_u64() << 8u64)
+        | (buf[2].to_u64() << 16u64)
+        | (buf[3].to_u64() << 24u64)
+        | (buf[4].to_u64() << 32u64)
+        | (buf[5].to_u64() << 40u64)
+        | (buf[6].to_u64() << 48u64)
+        | (buf[7].to_u64() << 56u64)
+    let len: i64 = raw.to_i64()
+    if len < 0i64 {
+        fail FrameError.Negative
+    }
+    if len > MAX_PROTO_LEN {
+        fail FrameError.TooLarge
+    }
+    len.to_u64()
+}
+
+pub fn frame_be_u32(payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(4u64 + payload.len)
+    out.push_u32_be(payload.len.to_u32())
+    out.push_bytes(payload)
+    out
+}
+
+pub fn parse_be_u32_len(buf: [u8]) -> u64 fails { FrameError } {
+    if buf.len < 4u64 {
+        fail FrameError.Short
+    }
+    let len: u64 = (buf[0].to_u64() << 24u64)
+        | (buf[1].to_u64() << 16u64)
+        | (buf[2].to_u64() << 8u64)
+        | buf[3].to_u64()
+    if len > MAX_PROTO_LEN.to_u64() {
+        fail FrameError.TooLarge
+    }
+    len
+}

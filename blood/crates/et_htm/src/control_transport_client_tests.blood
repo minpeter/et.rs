@@ -1,0 +1,719 @@
+/// Integration tests for `et_htm.control`, `et_htm.formats`, `et_htm.state`,
+/// `et_htm.transport`, `et_htm.server`, and `et_htm.client` (including #947 POLLNVAL guard).
+namespace et_htm.control_transport_client_tests
+
+priv fn bytes_str(b: [u8]) -> str {
+    try {
+        std.bytes.to_str(b)?
+    } catch {
+        std.Malformed { .. } => "<invalid-utf8>",
+    }
+}
+
+priv fn take_notifications_str(mut state: et_htm.state.MultiplexerState) -> str {
+    let raw: Vec<u8> = std.mem.take(mut state.notifications)
+    bytes_str(raw)
+}
+
+priv fn exec_line(
+    mut state: et_htm.state.MultiplexerState,
+    mut flags: et_htm.control.ClientFlags,
+    line: str,
+) -> str needs { et_htm.sys.HtmSys } fails { et_htm.state.HtmError } {
+    let cmds: Vec<Vec<str>> = et_htm.framing.parse(line)
+    let out: str = ""
+    for i: u64 in 0u64..cmds.len() {
+        let res: Vec<u8> = et_htm.control.execute(mut state, mut flags, cmds[i])?
+        out.push(bytes_str(res))
+    }
+    out
+}
+
+priv fn trim_nl(s: str) -> str {
+    let n: u64 = s.len()
+    while n > 0u64 && (s.byte(n - 1u64) == 10u8 || s.byte(n - 1u64) == 13u8) {
+        n -= 1u64
+    }
+    s[0u64..n].clone()
+}
+
+priv fn run_control_noops_and_flags() needs { et_htm.sys.HtmSys } fails { et_htm.state.HtmError } {
+    let state: et_htm.state.MultiplexerState = et_htm.state.MultiplexerState.new()?
+    let flags: et_htm.control.ClientFlags = et_htm.control.ClientFlags.default()
+    let err: Option<et_htm.state.HtmError> = try {
+        let _: str = exec_line(mut state, mut flags, "copy-mode -t %0")?
+        let _: str = exec_line(mut state, mut flags, "list-keys")?
+        let _: str = exec_line(mut state, mut flags, "list-clients")?
+        let _: str = exec_line(mut state, mut flags, "phony-command --anything")?
+        let _: str = exec_line(mut state, mut flags, "clear-history -t %0")?
+        let lscm: str = exec_line(mut state, mut flags, "list-commands")?
+        assert std.text.contains(lscm, "new-window")
+        assert std.text.contains(lscm, "split-window")
+
+        let wid: str = trim_nl(exec_line(mut state, mut flags, "new-window -adkP -n extra")?)
+        assert wid == "@1"
+        let pid: str = trim_nl(exec_line(mut state, mut flags, "split-window -bdfhvP -t %0")?)
+        assert pid == "%2"
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    state.stop_all()
+    if err is .Some(e) { fail e }
+}
+
+test "control frontend noops and ignored creation flags" {
+    provide { et_htm.sys.HtmSys } {
+        let res: Result<(), et_htm.state.HtmError> = try run_control_noops_and_flags()
+        assert res.is_ok()
+    }
+}
+
+priv fn run_control_nary_splits_and_resize() needs { et_htm.sys.HtmSys } fails { et_htm.state.HtmError } {
+    let state: et_htm.state.MultiplexerState = et_htm.state.MultiplexerState.new()?
+    let flags: et_htm.control.ClientFlags = et_htm.control.ClientFlags.default()
+    let err: Option<et_htm.state.HtmError> = try {
+        let _: str = exec_line(mut state, mut flags, "refresh-client -C 80x24")?
+        let _: str = exec_line(mut state, mut flags, "split-window -h -t %0")?
+        let l1: str = trim_nl(exec_line(mut state, mut flags, "display-message -p '#{window_layout}'")?)
+        assert l1 == "8205,80x24,0,0{40x24,0,0,0,39x24,41,0,1}"
+
+        let _: str = exec_line(mut state, mut flags, "resize-pane -t %0 -R 3")?
+        let l2: str = trim_nl(exec_line(mut state, mut flags, "display-message -p '#{window_layout}'")?)
+        assert l2 == "9fa5,80x24,0,0{43x24,0,0,0,36x24,44,0,1}"
+
+        let _: str = exec_line(mut state, mut flags, "split-window -h -t %0")?
+        let panes: str = exec_line(mut state, mut flags, "list-panes -F '#{pane_id}'")?
+        assert panes == "%0\n%1\n%2\n"
+
+        let _: str = exec_line(mut state, mut flags, "select-layout even-vertical")?
+        let l3: str = trim_nl(exec_line(mut state, mut flags, "display-message -p '#{window_layout}'")?)
+        assert std.text.contains(l3, "[")
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    state.stop_all()
+    if err is .Some(e) { fail e }
+}
+
+test "control nary splits directional resize and select layout" {
+    provide { et_htm.sys.HtmSys } {
+        let res: Result<(), et_htm.state.HtmError> = try run_control_nary_splits_and_resize()
+        assert res.is_ok()
+    }
+}
+
+priv fn run_control_reparenting_and_zoom() needs { et_htm.sys.HtmSys } fails { et_htm.state.HtmError } {
+    let state: et_htm.state.MultiplexerState = et_htm.state.MultiplexerState.new()?
+    let flags: et_htm.control.ClientFlags = et_htm.control.ClientFlags.default()
+    let err: Option<et_htm.state.HtmError> = try {
+        let _: str = exec_line(mut state, mut flags, "refresh-client -C 80x24")?
+        let _: str = exec_line(mut state, mut flags, "split-window -h -t %0")?
+        let pid0_before: str = trim_nl(exec_line(mut state, mut flags, "display -pt %0 '#{pane_pid}'")?)
+        let pid1_before: str = trim_nl(exec_line(mut state, mut flags, "display -pt %1 '#{pane_pid}'")?)
+
+        // Swap panes preserves PIDs and reorders layout
+        let _: str = exec_line(mut state, mut flags, "swapp -s %0 -t %1")?
+        assert exec_line(mut state, mut flags, "lsp -F '#{pane_id}'")? == "%1\n%0\n"
+        assert trim_nl(exec_line(mut state, mut flags, "display -pt %0 '#{pane_pid}'")?) == pid0_before
+        assert trim_nl(exec_line(mut state, mut flags, "display -pt %1 '#{pane_pid}'")?) == pid1_before
+
+        // Zoom on %1 (upstream #813 uses 0 as zoom sentinel, so %0 is a no-op),
+        // sets *Z flag, visible layout shows zoomed pane, unzoom clears Z.
+        let _: str = exec_line(mut state, mut flags, "resize-pane -Z -t %1")?
+        let wflags: str = trim_nl(exec_line(mut state, mut flags, "display -p '#{window_flags}'")?)
+        assert std.text.contains(wflags, "Z")
+        let vis: str = trim_nl(exec_line(mut state, mut flags, "display -p '#{window_visible_layout}'")?)
+        assert std.text.ends_with(vis, ",80x24,0,0,1")
+        let _: str = exec_line(mut state, mut flags, "resize-pane -Z -t %1")?
+        let wflags2: str = trim_nl(exec_line(mut state, mut flags, "display -p '#{window_flags}'")?)
+        assert !std.text.contains(wflags2, "Z")
+
+        // Absolute resize
+        let _: str = exec_line(mut state, mut flags, "resize-pane -t %1 -x 50")?
+        assert trim_nl(exec_line(mut state, mut flags, "display -pt %1 '#{pane_width}'")?) == "50"
+
+        // breakp creates a new window preserving pane PID; joinp brings it back
+        let broken_win: str = trim_nl(exec_line(mut state, mut flags, "breakp -s %1 -P -F '#{window_id}'")?)
+        assert broken_win == "@1"
+        assert trim_nl(exec_line(mut state, mut flags, "display -pt %1 '#{pane_pid}'")?) == pid1_before
+
+        // joinp moves last pane of @1 back into @0, automatically removing now-empty @1
+        let _: str = exec_line(mut state, mut flags, "joinp -h -b -s %1 -t %0")?
+        assert !state.has_window(1u32)
+        assert exec_line(mut state, mut flags, "lsp -t @0 -F '#{pane_id}'")? == "%1\n%0\n"
+
+        // new-session -d -s other + movew + unlinkw
+        let _: str = exec_line(mut state, mut flags, "new-window -n moveme")?
+        let _: str = exec_line(mut state, mut flags, "new-session -d -s other")?
+        let _: str = exec_line(mut state, mut flags, "movew -s @2 -t other")?
+        let other_wins: str = exec_line(mut state, mut flags, "lsw -t other -F '#{window_id}'")?
+        assert std.text.contains(other_wins, "@2")
+        let _: str = exec_line(mut state, mut flags, "unlinkw -t @2")?
+        assert !state.has_window(2u32)
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    state.stop_all()
+    if err is .Some(e) { fail e }
+}
+
+test "control reparenting swapp breakp joinp movew unlinkw zoom and absolute resize" {
+    provide { et_htm.sys.HtmSys } {
+        let res: Result<(), et_htm.state.HtmError> = try run_control_reparenting_and_zoom()
+        assert res.is_ok()
+    }
+}
+
+priv fn run_control_formats_options_and_caps() needs { et_htm.sys.HtmSys } fails { et_htm.state.HtmError } {
+    let state: et_htm.state.MultiplexerState = et_htm.state.MultiplexerState.new()?
+    let flags: et_htm.control.ClientFlags = et_htm.control.ClientFlags.default()
+    let err: Option<et_htm.state.HtmError> = try {
+        let cond1: str = trim_nl(exec_line(
+            mut state,
+            mut flags,
+            "display -p '#{?window_active,yes,#{q:window_id}}'",
+        )?)
+        assert cond1 == "yes"
+
+        let cond2: str = trim_nl(exec_line(
+            mut state,
+            mut flags,
+            "display -p '#{?#{window_active},#{?pane_active,A,B},C}'",
+        )?)
+        assert cond2 == "A"
+
+        let unterm: str = trim_nl(exec_line(mut state, mut flags, "display -p 'pre#{unterminated'")?)
+        assert unterm == "pre#{unterminated"
+
+        // Option scopes, append (-a), and unset (-u)
+        let _: str = exec_line(mut state, mut flags, "set -s @srv_opt one")?
+        let _: str = exec_line(mut state, mut flags, "set -s -a @srv_opt _two")?
+        assert trim_nl(exec_line(mut state, mut flags, "show -s @srv_opt")?) == "@srv_opt one_two"
+
+        let _: str = exec_line(mut state, mut flags, "set @tag hello")?
+        assert trim_nl(exec_line(mut state, mut flags, "display -p '#{@tag}'")?) == "hello"
+        let _: str = exec_line(mut state, mut flags, "set -u @tag")?
+        assert trim_nl(exec_line(mut state, mut flags, "display -p '#{@tag}'")?) == ""
+
+        // Non-@ options are silent no-ops; @-prefixed options work across window/global scopes
+        let _: str = exec_line(mut state, mut flags, "setw -g automatic-rename off")?
+        assert trim_nl(exec_line(mut state, mut flags, "show -wg automatic-rename")?) == ""
+        let _: str = exec_line(mut state, mut flags, "set -g @gopt global_val")?
+        assert trim_nl(exec_line(mut state, mut flags, "show -gv @gopt")?) == "global_val"
+        let _: str = exec_line(mut state, mut flags, "setw -g @wopt win_val")?
+        assert trim_nl(exec_line(mut state, mut flags, "showw -gv @wopt")?) == "win_val"
+
+        // Oversize 131072 accepted, 131073 rejected
+        let big: str = ""
+        for _: u64 in 0u64..131072u64 {
+            big.push("x")
+        }
+        let ok_131072: Result<Vec<u8>, et_htm.state.HtmError> = try et_htm.control.execute(
+            mut state,
+            mut flags,
+            ["display-message", "-p", big.clone()],
+        )
+        assert ok_131072.is_ok()
+        big.push("y")
+        let err_131073: Result<Vec<u8>, et_htm.state.HtmError> = try et_htm.control.execute(
+            mut state,
+            mut flags,
+            ["display-message", "-p", big],
+        )
+        assert err_131073.is_err()
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    state.stop_all()
+    if err is .Some(e) { fail e }
+}
+
+test "control nested formats conditionals options scopes and reply size cap" {
+    provide { et_htm.sys.HtmSys } {
+        let res: Result<(), et_htm.state.HtmError> = try run_control_formats_options_and_caps()
+        assert res.is_ok()
+    }
+}
+
+priv fn run_control_notifications_and_affinities() needs { et_htm.sys.HtmSys } fails { et_htm.state.HtmError } {
+    let state: et_htm.state.MultiplexerState = et_htm.state.MultiplexerState.new()?
+    let flags: et_htm.control.ClientFlags = et_htm.control.ClientFlags.default()
+    let err: Option<et_htm.state.HtmError> = try {
+        // Initial attach emits %window-add + %sessions-changed + %session-changed ($1);
+        // reattach emits only %session-changed.
+        state.attach_notifications()
+        let first_attach: str = take_notifications_str(mut state)
+        assert first_attach == "%window-add @0\n%sessions-changed\n%session-changed $$1 htm\n"
+
+        state.attach_notifications()
+        let reattach: str = take_notifications_str(mut state)
+        assert !std.text.contains(reattach, "%window-add")
+        assert reattach == "%session-changed $$1 htm\n"
+
+        // new-window & kill-window notification ordering
+        let _: str = exec_line(mut state, mut flags, "new-window -n two")?
+        let nw_notifs: str = take_notifications_str(mut state)
+        assert nw_notifs == "%session-window-changed $$1 @1\n%window-add @1\n"
+
+        let _: str = exec_line(mut state, mut flags, "kill-window -t @1")?
+        let kw_notifs: str = take_notifications_str(mut state)
+        assert kw_notifs == "%session-window-changed $$1 @0\n%unlinked-window-close @1\n"
+
+        // @affinities decoding (plain, a_<hex>, invalid a_zz, detach persistence to global scope)
+        assert et_htm.state.format_affinities("8,3;style=fs 2 7,x,4") == "[[2],[3,8],[4,7]]"
+        assert et_htm.state.format_affinities("a_392c313b782030") == "[[0],[1,9]]"
+        assert et_htm.state.format_affinities("a_zz") == "[]"
+
+        let _: str = exec_line(mut state, mut flags, "set @affinities 'a_392c313b782030'")?
+        let dump: str = state.dump_panes()?
+        assert std.text.starts_with(dump, "# affinities: [[0],[1,9]]\n--- window @0 ")
+        assert std.text.contains(dump, "pane %0 active=1 80x24")
+
+        state.detach()
+        assert state.get_option(103u8, 0u32, "@affinities") == .Some("a_392c313b782030")
+        let _: str = exec_line(mut state, mut flags, "set -u @affinities")?
+        let dump_after_detach: str = state.dump_panes()?
+        assert std.text.starts_with(dump_after_detach, "# affinities: [[0],[1,9]]\n")
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    state.stop_all()
+    if err is .Some(e) { fail e }
+}
+
+test "control notifications ordering and affinities diagnostics" {
+    provide { et_htm.sys.HtmSys } {
+        let res: Result<(), et_htm.state.HtmError> = try run_control_notifications_and_affinities()
+        assert res.is_ok()
+    }
+}
+
+priv fn run_control_missing_targets_and_pane_gate() needs { et_htm.sys.HtmSys } fails { et_htm.state.HtmError } {
+    let state: et_htm.state.MultiplexerState = et_htm.state.MultiplexerState.new()?
+    let flags: et_htm.control.ClientFlags = et_htm.control.ClientFlags.default()
+    let err: Option<et_htm.state.HtmError> = try {
+        // Upstream silent no-op missing targets
+        assert exec_line(mut state, mut flags, "killp -t %999")? == ""
+        assert exec_line(mut state, mut flags, "killw -t @999")? == ""
+        assert exec_line(mut state, mut flags, "unlinkw -t @999")? == ""
+        assert exec_line(mut state, mut flags, "kill-session -t $999")? == ""
+        assert exec_line(mut state, mut flags, "capturep -pt %999")? == ""
+        assert exec_line(mut state, mut flags, "set -pt %999 @k v")? == ""
+        // Missing display / lsp targets fall back to active pane/window (et.rs missing_targets parity)
+        assert exec_line(mut state, mut flags, "display -pt %999 '#{pane_id}:#{window_id}:#{session_id}'")? == "%0:@0:$$1"
+        assert exec_line(mut state, mut flags, "lsp -t %999 -F '#{pane_id}'")? == "%0\n"
+        assert exec_line(mut state, mut flags, "breakp -s %999 -P")? == "@0"
+
+        // Strict missing targets must return an error
+        let e1: Result<str, et_htm.state.HtmError> = try exec_line(mut state, mut flags, "selectp -t %999")
+        assert e1.is_err()
+        let e2: Result<str, et_htm.state.HtmError> = try exec_line(mut state, mut flags, "splitw -t %999")
+        assert e2.is_err()
+
+        // refresh-client -A pre-creation pane gates (%1:off, %999:continue)
+        let _: str = exec_line(mut state, mut flags, "refresh-client -A %1:off -A %999:continue")?
+        assert state.is_pane_paused(1u32)
+        assert !state.is_pane_paused(999u32)
+        let _: str = exec_line(mut state, mut flags, "refresh-client -A %1:continue")?
+        assert !state.is_pane_paused(1u32)
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    state.stop_all()
+    if err is .Some(e) { fail e }
+}
+
+test "control missing targets silent noops errors and precreation pane gate" {
+    provide { et_htm.sys.HtmSys } {
+        let res: Result<(), et_htm.state.HtmError> = try run_control_missing_targets_and_pane_gate()
+        assert res.is_ok()
+    }
+}
+
+priv fn run_control_live_pty_and_rename() needs { et_htm.sys.HtmSys } fails { et_htm.state.HtmError } {
+    let state: et_htm.state.MultiplexerState = et_htm.state.MultiplexerState.new()?
+    let flags: et_htm.control.ClientFlags = et_htm.control.ClientFlags.default()
+    let err: Option<et_htm.state.HtmError> = try {
+        let _: str = exec_line(
+            mut state,
+            mut flags,
+            "send-keys -l -t %0 'printf \"T=%s|E=%s|V=%s\\n\" \"$$TERM\" \"$$PROMPT_EOL_MARK\" \"$$HTM_VERSION\"'",
+        )?
+        let _: str = exec_line(mut state, mut flags, "send-keys -t %0 Enter")?
+
+        let deadline_ms: i64 = et_htm.sys.monotonic_ms() + 15000i64
+        let saw_env: bool = false
+        while et_htm.sys.monotonic_ms() < deadline_ms {
+            let poll_cfg: et_htm.state.PollConfig = et_htm.state.PollConfig {
+                suppress_output: false,
+                extended_output: false,
+                pause_on_output: false,
+            }
+            let _: Vec<u8> = state.poll(poll_cfg)
+            let cap: str = exec_line(mut state, mut flags, "capture-pane -p -t %0")?
+            if std.text.contains(cap, "T=screen|E=|V=6.2.11") {
+                saw_env = true
+                break
+            }
+            et_htm.sys.sleep_ms(10u32)
+        }
+        assert saw_env
+
+        // Explicit rename-window disables automatic_rename and escapes control characters
+        state.notifications.clear()
+        let _: str = exec_line(mut state, mut flags, "rename-window -t @0 'win\nname'")?
+        assert !state.windows[0u64].automatic_rename
+        let notif: str = take_notifications_str(mut state)
+        assert notif == "%window-renamed @0 win\\012name\n"
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    state.stop_all()
+    if err is .Some(e) { fail e }
+}
+
+test "control live pty env term automatic rename and control record escaping" {
+    provide { et_htm.sys.HtmSys } {
+        let res: Result<(), et_htm.state.HtmError> = try run_control_live_pty_and_rename()
+        assert res.is_ok()
+    }
+}
+
+priv fn run_transport_security_and_retire() needs { et_htm.sys.HtmSys } fails { et_htm.sys.SysError } {
+    let dir: str = et_htm.sys.mkdtemp("/tmp/et_htm_tr")?
+    let priv_dir: str = "$dir/priv"
+    et_htm.sys.mkdir_mode(priv_dir, 448u32)? // 0o700
+
+    // 1. Reject regular file without deleting/modifying it
+    let reg_path: str = "$priv_dir/regular.ipc"
+    et_htm.sys.touch_file(reg_path, 384u32)? // 0o600
+    let reg_res: Result<et_htm.transport.HtmListener, et_htm.sys.SysError> = try et_htm.transport.HtmListener.bind(reg_path)
+    assert reg_res.is_err()
+
+    // 2. Reject symlink target
+    let sym_path: str = "$priv_dir/sym.ipc"
+    et_htm.sys.symlink(reg_path, sym_path)?
+    let sym_res: Result<et_htm.transport.HtmListener, et_htm.sys.SysError> = try et_htm.transport.HtmListener.bind(sym_path)
+    assert sym_res.is_err()
+
+    // 3. Reject loose 0755 directory
+    let pub_dir: str = "$dir/pub"
+    et_htm.sys.mkdir_mode(pub_dir, 493u32)? // 0o755
+    et_htm.sys.chmod(pub_dir, 493u32)?
+    let pub_sock: str = "$pub_dir/s.ipc"
+    let pub_res: Result<et_htm.transport.HtmListener, et_htm.sys.SysError> = try et_htm.transport.HtmListener.bind(pub_sock)
+    assert pub_res.is_err()
+
+    // 4. Valid 0700 dir: bind succeeds, second live bind fails AddrInUse, connect succeeds, retire allows rebind
+    let sock_path: str = "$priv_dir/htm.ipc"
+    let listener: et_htm.transport.HtmListener = et_htm.transport.HtmListener.bind(sock_path)?
+    let dup_res: Result<et_htm.transport.HtmListener, et_htm.sys.SysError> = try et_htm.transport.HtmListener.bind(sock_path)
+    assert dup_res.is_err()
+    if dup_res is .Err(e) {
+        assert et_htm.sys.is_addr_in_use(e)
+    }
+
+    let cfd: i32 = et_htm.transport.connect(sock_path)?
+    let afd_opt: Option<i32> = listener.accept()?
+    assert afd_opt is .Some(_)
+    if afd_opt is .Some(afd) {
+        et_htm.sys.close_fd(afd)
+    }
+    et_htm.sys.close_fd(cfd)
+
+    listener.retire()
+    let listener2: et_htm.transport.HtmListener = et_htm.transport.HtmListener.bind(sock_path)?
+    listener2.close()
+    listener.close()
+
+    // Cleanup temp paths
+    et_htm.sys.unlink(sym_path)
+    et_htm.sys.unlink(reg_path)
+    et_htm.sys.rmdir(pub_dir)
+    et_htm.sys.rmdir(priv_dir)
+    et_htm.sys.rmdir(dir)
+}
+
+test "transport private socket dir rejects files symlinks loose modes stale cleanup and retire" {
+    provide { et_htm.sys.HtmSys } {
+        let res: Result<(), et_htm.sys.SysError> = try run_transport_security_and_retire()
+        assert res.is_ok()
+    }
+}
+
+priv fn read_some_nonblock(fd: i32, wait_ms: i64) -> Vec<u8> needs { et_htm.sys.HtmSys } {
+    let out: Vec<u8> = Vec.new<u8>()
+    let buf: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    let deadline: i64 = et_htm.sys.monotonic_ms() + wait_ms
+    while et_htm.sys.monotonic_ms() < deadline {
+        let rd: et_htm.sys.ReadStatus = try {
+            et_htm.sys.read_nonblock(fd, mut buf)?
+        } catch {
+            et_htm.sys.SysError { .. } => .Eof,
+        }
+        match rd {
+            .Data { len } => {
+                out.push_bytes(buf[0u64..len])
+            },
+            .Eof => break,
+            .WouldBlock => {
+                if out.len() > 0u64 {
+                    break
+                }
+                et_htm.sys.sleep_ms(2u32)
+            },
+        }
+    }
+    out
+}
+
+priv fn run_server_diagnostic_and_empty_detach() needs { et_htm.sys.HtmSys } fails { et_htm.server.ServerError } {
+    let dir: str = try {
+        et_htm.sys.mkdtemp("/tmp/et_htm_srv")?
+    } catch {
+        et_htm.sys.SysError { errno_code } => fail et_htm.server.ServerError.Io { errno_code },
+    }
+    let priv_dir: str = "$dir/priv"
+    let _: bool = try {
+        et_htm.sys.mkdir_mode(priv_dir, 448u32)?
+        true
+    } catch {
+        et_htm.sys.SysError { errno_code } => fail et_htm.server.ServerError.Io { errno_code },
+    }
+    let sock_path: str = "$priv_dir/htm.ipc"
+    let srv: et_htm.server.HtmServer = et_htm.server.HtmServer.bind(sock_path)?
+
+    let cfd: i32 = -1i32
+    let diag_fd: i32 = -1i32
+    let err: Option<et_htm.server.ServerError> = try {
+        cfd = try {
+            et_htm.transport.connect(sock_path)?
+        } catch {
+            et_htm.sys.SysError { errno_code } => fail et_htm.server.ServerError.Io { errno_code },
+        }
+        let _: bool = try {
+            et_htm.sys.set_nonblock(cfd, true)?
+        } catch {
+            et_htm.sys.SysError { errno_code } => fail et_htm.server.ServerError.Io { errno_code },
+        }
+        for _: u64 in 0u64..10u64 {
+            srv.step()
+            et_htm.sys.sleep_ms(2u32)
+        }
+        let banner: str = bytes_str(read_some_nonblock(cfd, 200i64))
+        assert std.text.contains(banner, "%session-changed $$1 htm\n")
+
+        // Connect to diagnostic socket and drive server steps so dump_panes completes
+        // WITHOUT displacing the attached client on cfd.
+        diag_fd = try {
+            et_htm.transport.connect(et_htm.server.diagnostic_path(sock_path))?
+        } catch {
+            et_htm.sys.SysError { errno_code } => fail et_htm.server.ServerError.Io { errno_code },
+        }
+        let _: bool = try {
+            et_htm.sys.set_nonblock(diag_fd, true)?
+        } catch {
+            et_htm.sys.SysError { errno_code } => fail et_htm.server.ServerError.Io { errno_code },
+        }
+        for _: u64 in 0u64..20u64 {
+            srv.step()
+            et_htm.sys.sleep_ms(2u32)
+        }
+        let diag_frame: Vec<u8> = read_some_nonblock(diag_fd, 300i64)
+        assert diag_frame.len() > 5u64
+        assert diag_frame[0u64] == 0u8
+        let diag_body: str = bytes_str(diag_frame[5u64..diag_frame.len()])
+        assert std.text.contains(diag_body, "--- window @0 ")
+        assert std.text.contains(diag_body, "pane %0 ")
+
+        // Attached client is still alive: send empty line followed by `kill-server` in same write.
+        // Empty line must detach BEFORE executing trailing `kill-server`, so `srv.running` stays true!
+        let _: bool = try {
+            et_htm.sys.write_all_blocking(cfd, std.bytes.of_str("display -p ok\n\nkill-server\n"))?
+            true
+        } catch {
+            et_htm.sys.SysError { errno_code } => fail et_htm.server.ServerError.Io { errno_code },
+        }
+        for _: u64 in 0u64..15u64 {
+            srv.step()
+            et_htm.sys.sleep_ms(2u32)
+        }
+        assert srv.running
+        let reply: str = bytes_str(read_some_nonblock(cfd, 300i64))
+        assert std.text.contains(reply, "ok\n")
+        assert std.text.contains(reply, "%exit\n")
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if diag_fd >= 0i32 { et_htm.sys.close_fd(diag_fd) }
+    if cfd >= 0i32 { et_htm.sys.close_fd(cfd) }
+    srv.shutdown()
+    et_htm.sys.rmdir(priv_dir)
+    et_htm.sys.rmdir(dir)
+    if err is .Some(e) { fail e }
+}
+
+test "server dump panes preserves attached client and empty line detach stops trailing kill" {
+    provide { et_htm.sys.HtmSys } {
+        let res: Result<(), et_htm.server.ServerError> = try run_server_diagnostic_and_empty_detach()
+        assert res.is_ok()
+    }
+}
+
+priv fn run_client_pollnval_guard() needs { et_htm.sys.HtmSys } fails { et_htm.sys.SysError } {
+    // Negative fd omitted immediately
+    let r_neg: et_htm.client.InputFdResolution = et_htm.client.resolve_input_fd(-1i32, -1i32)
+    assert !r_neg.poll_input
+    assert r_neg.effective_input_fd == -1i32
+    assert !r_neg.redirected_to_output
+
+    // Valid pipe fd is pollable and kept directly
+    let (pr, pw): (i32, i32) = et_htm.sys.pipe()?
+    let r_valid: et_htm.client.InputFdResolution = et_htm.client.resolve_input_fd(pr, pw)
+    assert r_valid.poll_input
+    assert r_valid.effective_input_fd == pr
+    assert !r_valid.redirected_to_output
+
+    // Closed fd triggers POLLNVAL probe -> omitted instead of spinning (#947)
+    et_htm.sys.close_fd(pr)
+    let r_closed: et_htm.client.InputFdResolution = et_htm.client.resolve_input_fd(pr, pw)
+    assert !r_closed.poll_input
+    assert r_closed.effective_input_fd == -1i32
+    assert !r_closed.redirected_to_output
+    et_htm.sys.close_fd(pw)
+}
+
+test "client resolve_input_fd pollnval guard for #947" {
+    provide { et_htm.sys.HtmSys } {
+        let res: Result<(), et_htm.sys.SysError> = try run_client_pollnval_guard()
+        assert res.is_ok()
+    }
+}
+
+priv fn run_client_relay_drain_and_invalid_input() needs { et_htm.sys.HtmSys } fails { et_htm.client.ClientError } {
+    // Part 1: final daemon output drained before LEAVE_HTM_MODE on daemon HUP
+    let (s_cli, s_srv): (i32, i32) = try {
+        et_htm.sys.socketpair()?
+    } catch {
+        et_htm.sys.SysError { errno_code } => fail et_htm.client.ClientError.Io { errno_code },
+    }
+    let (in_r, in_w): (i32, i32) = try {
+        et_htm.sys.pipe()?
+    } catch {
+        et_htm.sys.SysError { errno_code } => {
+            et_htm.sys.close_fd(s_cli)
+            et_htm.sys.close_fd(s_srv)
+            fail et_htm.client.ClientError.Io { errno_code }
+        },
+    }
+    let (out_r, out_w): (i32, i32) = try {
+        et_htm.sys.pipe()?
+    } catch {
+        et_htm.sys.SysError { errno_code } => {
+            et_htm.sys.close_fd(s_cli)
+            et_htm.sys.close_fd(s_srv)
+            et_htm.sys.close_fd(in_r)
+            et_htm.sys.close_fd(in_w)
+            fail et_htm.client.ClientError.Io { errno_code }
+        },
+    }
+
+    // Write daemon payload then close server end so client sees data + HUP immediately
+    let _: bool = try {
+        et_htm.sys.write_all_blocking(s_srv, std.bytes.of_str("%output %0 final\\012\n%exit\n"))?
+        true
+    } catch {
+        et_htm.sys.SysError { errno_code } => fail et_htm.client.ClientError.Io { errno_code },
+    }
+    et_htm.sys.close_fd(s_srv)
+    et_htm.sys.close_fd(in_w)
+
+    let r1: Option<et_htm.client.ClientError> = try {
+        et_htm.client.run(s_cli, in_r, out_w)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    et_htm.sys.close_fd(s_cli)
+    et_htm.sys.close_fd(in_r)
+    et_htm.sys.close_fd(out_w)
+    let _: bool = try {
+        et_htm.sys.set_nonblock(out_r, true)?
+    } catch {
+        et_htm.sys.SysError { .. } => false,
+    }
+    let captured1: str = bytes_str(read_some_nonblock(out_r, 200i64))
+    et_htm.sys.close_fd(out_r)
+    if r1 is .Some(e) { fail e }
+    assert captured1 == "\x1bP1000p%output %0 final\\012\n%exit\n\x1b\\"
+
+    // Part 2 (#947 end-to-end): closed/invalid input_fd still drains daemon output cleanly
+    let (s2_cli, s2_srv): (i32, i32) = try {
+        et_htm.sys.socketpair()?
+    } catch {
+        et_htm.sys.SysError { errno_code } => fail et_htm.client.ClientError.Io { errno_code },
+    }
+    let (o2_r, o2_w): (i32, i32) = try {
+        et_htm.sys.pipe()?
+    } catch {
+        et_htm.sys.SysError { errno_code } => {
+            et_htm.sys.close_fd(s2_cli)
+            et_htm.sys.close_fd(s2_srv)
+            fail et_htm.client.ClientError.Io { errno_code }
+        },
+    }
+    let (tmp_r, tmp_w): (i32, i32) = try {
+        et_htm.sys.pipe()?
+    } catch {
+        et_htm.sys.SysError { errno_code } => {
+            et_htm.sys.close_fd(s2_cli)
+            et_htm.sys.close_fd(s2_srv)
+            et_htm.sys.close_fd(o2_r)
+            et_htm.sys.close_fd(o2_w)
+            fail et_htm.client.ClientError.Io { errno_code }
+        },
+    }
+    et_htm.sys.close_fd(tmp_r)
+    et_htm.sys.close_fd(tmp_w)
+
+    let _: bool = try {
+        et_htm.sys.write_all_blocking(s2_srv, std.bytes.of_str("%output %0 pollnval-ok\n%exit\n"))?
+        true
+    } catch {
+        et_htm.sys.SysError { errno_code } => fail et_htm.client.ClientError.Io { errno_code },
+    }
+    et_htm.sys.close_fd(s2_srv)
+
+    let r2: Option<et_htm.client.ClientError> = try {
+        et_htm.client.run(s2_cli, tmp_r, o2_w)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    et_htm.sys.close_fd(s2_cli)
+    et_htm.sys.close_fd(o2_w)
+    let _: bool = try {
+        et_htm.sys.set_nonblock(o2_r, true)?
+    } catch {
+        et_htm.sys.SysError { .. } => false,
+    }
+    let captured2: str = bytes_str(read_some_nonblock(o2_r, 200i64))
+    et_htm.sys.close_fd(o2_r)
+    if r2 is .Some(e) { fail e }
+    assert captured2 == "\x1bP1000p%output %0 pollnval-ok\n%exit\n\x1b\\"
+}
+
+test "client relay drains final daemon output before leave_htm_mode and survives invalid input fd" {
+    provide { et_htm.sys.HtmSys } {
+        let res: Result<(), et_htm.client.ClientError> = try run_client_relay_drain_and_invalid_input()
+        assert res.is_ok()
+    }
+}

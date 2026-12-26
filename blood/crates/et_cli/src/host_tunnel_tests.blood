@@ -1,0 +1,306 @@
+namespace et_cli.tests
+
+test "host: parse_host_string matrix" {
+    let r1: et_cli.host.ParsedHostString = et_cli.host.parse_host_string("example.com")
+    assert r1.user == ""
+    assert r1.host == "example.com"
+    assert r1.port_suffix == ""
+
+    let r2: et_cli.host.ParsedHostString = et_cli.host.parse_host_string("alice@example.com")
+    assert r2.user == "alice"
+    assert r2.host == "example.com"
+    assert r2.port_suffix == ""
+
+    let r3: et_cli.host.ParsedHostString = et_cli.host.parse_host_string("alice@example.com:2222")
+    assert r3.user == "alice"
+    assert r3.host == "example.com"
+    assert r3.port_suffix == ":2222"
+
+    let r4: et_cli.host.ParsedHostString = et_cli.host.parse_host_string("[::1]")
+    assert r4.user == ""
+    assert r4.host == "[::1]"
+    assert r4.port_suffix == ""
+
+    let r5: et_cli.host.ParsedHostString = et_cli.host.parse_host_string("[::1]:2222")
+    assert r5.user == ""
+    assert r5.host == "[::1]"
+    assert r5.port_suffix == ":2222"
+
+    let r6: et_cli.host.ParsedHostString = et_cli.host.parse_host_string("bob@[2001:db8::1]:2022")
+    assert r6.user == "bob"
+    assert r6.host == "[2001:db8::1]"
+    assert r6.port_suffix == ":2022"
+
+    let r7: et_cli.host.ParsedHostString = et_cli.host.parse_host_string("")
+    assert r7.user == ""
+    assert r7.host == ""
+    assert r7.port_suffix == ""
+
+    let r8: et_cli.host.ParsedHostString = et_cli.host.parse_host_string("[::1")
+    assert r8.user == ""
+    assert r8.host == "[::1"
+    assert r8.port_suffix == ""
+
+    let r9: et_cli.host.ParsedHostString = et_cli.host.parse_host_string("user@[::1")
+    assert r9.user == "user"
+    assert r9.host == "[::1"
+    assert r9.port_suffix == ""
+}
+
+test "host: positional simple, user@host:port, ipv4, default port" {
+    let d1: et_cli.host.Destination = et_cli.host.parse_positional_host("example.com", 2022u16)?
+    assert d1.host == "example.com"
+    assert d1.port == 2022u16
+    assert d1.user is .None
+
+    let d2: et_cli.host.Destination = et_cli.host.parse_positional_host("user@example.com:2222", 2022u16)?
+    assert d2.user == .Some("user")
+    assert d2.host == "example.com"
+    assert d2.port == 2222u16
+
+    let d3: et_cli.host.Destination = et_cli.host.parse_positional_host("192.168.1.1:8080", 2022u16)?
+    assert d3.host == "192.168.1.1"
+    assert d3.port == 8080u16
+    assert d3.user is .None
+}
+
+test "host: positional bare and bracketed ipv6" {
+    let d1: et_cli.host.Destination = et_cli.host.parse_positional_host("::1", 2022u16)?
+    assert d1.host == "::1"
+    assert d1.port == 2022u16
+
+    let d2: et_cli.host.Destination = et_cli.host.parse_positional_host("2001:db8::1", 2022u16)?
+    assert d2.host == "2001:db8::1"
+    assert d2.port == 2022u16
+
+    let full: str = "2001:0db8:0000:0000:0000:0000:0000:0001"
+    let d3: et_cli.host.Destination = et_cli.host.parse_positional_host(full, 2022u16)?
+    assert d3.host == full
+    assert d3.port == 2022u16
+
+    let d4: et_cli.host.Destination = et_cli.host.parse_positional_host("$full:9999", 2022u16)?
+    assert d4.host == full
+    assert d4.port == 9999u16
+
+    let d5: et_cli.host.Destination = et_cli.host.parse_positional_host("[::1]", 2022u16)?
+    assert d5.host == "::1"
+    assert d5.port == 2022u16
+
+    let d6: et_cli.host.Destination = et_cli.host.parse_positional_host("alice@[2001:db8::7]:4433", 2022u16)?
+    assert d6.user == .Some("alice")
+    assert d6.host == "2001:db8::7"
+    assert d6.port == 4433u16
+}
+
+test "host: positional rejects bad colon count and bad ports" {
+    let bad_colons: bool = try {
+        let _: et_cli.host.Destination = et_cli.host.parse_positional_host("a:b:c", 2022u16)?
+        false
+    } catch {
+        et_cli.host.HostError.InvalidColonCount { .. } => true,
+        et_cli.host.HostError.BadPort { .. } => false,
+    }
+    assert bad_colons
+
+    let bad_port1: bool = try {
+        let _: et_cli.host.Destination = et_cli.host.parse_positional_host("host:notaport", 2022u16)?
+        false
+    } catch {
+        et_cli.host.HostError.BadPort { .. } => true,
+        et_cli.host.HostError.InvalidColonCount { .. } => false,
+    }
+    assert bad_port1
+
+    let bad_port2: bool = try {
+        let _: et_cli.host.Destination = et_cli.host.parse_positional_host("host:99999", 2022u16)?
+        false
+    } catch {
+        et_cli.host.HostError.BadPort { .. } => true,
+        et_cli.host.HostError.InvalidColonCount { .. } => false,
+    }
+    assert bad_port2
+
+    let bad_bracket: bool = try {
+        let _: et_cli.host.Destination = et_cli.host.parse_positional_host("[::1", 2022u16)?
+        false
+    } catch {
+        et_cli.host.HostError.InvalidColonCount { .. } => true,
+        et_cli.host.HostError.BadPort { .. } => false,
+    }
+    assert bad_bracket
+}
+
+test "tunnel: three-part openssh forwards default bind address" {
+    let specs: Vec<str> = ["8080:db.internal:5432,9090:[2001:db8::7]:443"]
+    let reqs: Vec<et_cli.tunnel.PortForwardSourceRequest> = et_cli.tunnel.parse_tunnels(specs)?
+    assert reqs.len() == 2u64
+
+    assert reqs[0u64].source == .Some(et_cli.tunnel.SocketEndpoint { name: .Some("localhost"), port: .Some(8080i32) })
+    assert reqs[0u64].destination == .Some(et_cli.tunnel.SocketEndpoint { name: .Some("db.internal"), port: .Some(5432i32) })
+    assert reqs[1u64].source == .Some(et_cli.tunnel.SocketEndpoint { name: .Some("localhost"), port: .Some(9090i32) })
+    assert reqs[1u64].destination == .Some(et_cli.tunnel.SocketEndpoint { name: .Some("2001:db8::7"), port: .Some(443i32) })
+
+    let err1: bool = try {
+        let bad: Vec<str> = ["/tmp/source:db.internal:5432"]
+        let _: Vec<et_cli.tunnel.PortForwardSourceRequest> = et_cli.tunnel.parse_tunnels(bad)?
+        false
+    } catch {
+        e => e.message().len() > 0u64,
+    }
+    assert err1
+
+    let err2: bool = try {
+        let bad: Vec<str> = ["8080::5432"]
+        let _: Vec<et_cli.tunnel.PortForwardSourceRequest> = et_cli.tunnel.parse_tunnels(bad)?
+        false
+    } catch {
+        e => e.message().len() > 0u64,
+    }
+    assert err2
+}
+
+test "tunnel: two-port and port-range syntax" {
+    let specs: Vec<str> = ["1000:2000,8000-8002:9000-9002"]
+    let reqs: Vec<et_cli.tunnel.PortForwardSourceRequest> = et_cli.tunnel.parse_tunnels(specs)?
+    assert reqs.len() == 4u64
+    assert reqs[0u64].source == .Some(et_cli.tunnel.SocketEndpoint { name: .Some("localhost"), port: .Some(1000i32) })
+    assert reqs[0u64].destination == .Some(et_cli.tunnel.SocketEndpoint { name: .None, port: .Some(2000i32) })
+    assert reqs[3u64].source == .Some(et_cli.tunnel.SocketEndpoint { name: .Some("localhost"), port: .Some(8002i32) })
+    assert reqs[3u64].destination == .Some(et_cli.tunnel.SocketEndpoint { name: .None, port: .Some(9002i32) })
+}
+
+test "tunnel: ssh-style, unix sockets, mixed, and env vars" {
+    let specs: Vec<str> = [
+        "127.0.0.1:8080:db.internal:80",
+        "/tmp/local.sock:/tmp/remote.sock",
+        "8080:/tmp/remote.sock",
+        "/tmp/l.sock:9090",
+        "SSH_AUTH_SOCK:/tmp/agent.sock",
+    ]
+    let reqs: Vec<et_cli.tunnel.PortForwardSourceRequest> = et_cli.tunnel.parse_tunnels(specs)?
+    assert reqs.len() == 5u64
+
+    assert reqs[0u64].source == .Some(et_cli.tunnel.SocketEndpoint { name: .Some("127.0.0.1"), port: .Some(8080i32) })
+    assert reqs[0u64].destination == .Some(et_cli.tunnel.SocketEndpoint { name: .Some("db.internal"), port: .Some(80i32) })
+
+    assert reqs[1u64].source == .Some(et_cli.tunnel.SocketEndpoint { name: .Some("/tmp/local.sock"), port: .None })
+    assert reqs[1u64].destination == .Some(et_cli.tunnel.SocketEndpoint { name: .Some("/tmp/remote.sock"), port: .None })
+
+    assert reqs[2u64].source == .Some(et_cli.tunnel.SocketEndpoint { name: .Some("localhost"), port: .Some(8080i32) })
+    assert reqs[2u64].destination == .Some(et_cli.tunnel.SocketEndpoint { name: .Some("/tmp/remote.sock"), port: .None })
+
+    assert reqs[3u64].source == .Some(et_cli.tunnel.SocketEndpoint { name: .Some("/tmp/l.sock"), port: .None })
+    assert reqs[3u64].destination == .Some(et_cli.tunnel.SocketEndpoint { name: .None, port: .Some(9090i32) })
+
+    assert reqs[4u64].source is .None
+    assert reqs[4u64].environmentvariable == .Some("SSH_AUTH_SOCK")
+    assert reqs[4u64].destination == .Some(et_cli.tunnel.SocketEndpoint { name: .Some("/tmp/agent.sock"), port: .None })
+}
+
+test "tunnel: empty bind, bracketed ipv6, comma reverse tunnels, and errors" {
+    let r1: Vec<et_cli.tunnel.PortForwardSourceRequest> = et_cli.tunnel.parse_tunnels([":8080:localhost:80"])?
+    assert r1[0u64].source == .Some(et_cli.tunnel.SocketEndpoint { name: .Some(""), port: .Some(8080i32) })
+
+    let r2: Vec<et_cli.tunnel.PortForwardSourceRequest> = et_cli.tunnel.parse_tunnels(["[::1]:8080:[::1]:9090"])?
+    assert r2[0u64].source == .Some(et_cli.tunnel.SocketEndpoint { name: .Some("::1"), port: .Some(8080i32) })
+    assert r2[0u64].destination == .Some(et_cli.tunnel.SocketEndpoint { name: .Some("::1"), port: .Some(9090i32) })
+
+    // #789 / #847: comma-separated 4-part SSH-style tunnels
+    let r3: Vec<et_cli.tunnel.PortForwardSourceRequest> = et_cli.tunnel.parse_tunnels([
+        "localhost:8888:0.0.0.0:9999,localhost:7777:1.2.3.4:6666",
+    ])?
+    assert r3.len() == 2u64
+    assert r3[0u64].source == .Some(et_cli.tunnel.SocketEndpoint { name: .Some("localhost"), port: .Some(8888i32) })
+    assert r3[0u64].destination == .Some(et_cli.tunnel.SocketEndpoint { name: .Some("0.0.0.0"), port: .Some(9999i32) })
+    assert r3[1u64].source == .Some(et_cli.tunnel.SocketEndpoint { name: .Some("localhost"), port: .Some(7777i32) })
+    assert r3[1u64].destination == .Some(et_cli.tunnel.SocketEndpoint { name: .Some("1.2.3.4"), port: .Some(6666i32) })
+
+    // Unbracketed IPv6 rejected
+    let unbracketed: bool = try {
+        let _: Vec<et_cli.tunnel.PortForwardSourceRequest> = et_cli.tunnel.parse_tunnels(["::1:8080:localhost:80"])?
+        false
+    } catch {
+        e => e.message().len() > 0u64,
+    }
+    assert unbracketed
+
+    // Mismatched ranges
+    let mismatched: bool = try {
+        let _: Vec<et_cli.tunnel.PortForwardSourceRequest> = et_cli.tunnel.parse_tunnels(["1000-1002:2000-2001"])?
+        false
+    } catch {
+        et_cli.tunnel.TunnelError.MismatchedRanges => true,
+        e => { fail e },
+    }
+    assert mismatched
+
+    // Zero port rejected
+    let zero_port: bool = try {
+        let _: Vec<et_cli.tunnel.PortForwardSourceRequest> = et_cli.tunnel.parse_tunnels(["0:80"])?
+        false
+    } catch {
+        et_cli.tunnel.TunnelError.InvalidEndpoint { .. } => true,
+        e => { fail e },
+    }
+    assert zero_port
+
+    // Range paired with single port rejected
+    let mixed_range: bool = try {
+        let _: Vec<et_cli.tunnel.PortForwardSourceRequest> = et_cli.tunnel.parse_tunnels(["1000-1002:2000"])?
+        false
+    } catch {
+        e => e.message().len() > 0u64,
+    }
+    assert mixed_range
+
+    // TooManyRequests (> 65536)
+    let too_many: bool = try {
+        let _: Vec<et_cli.tunnel.PortForwardSourceRequest> = et_cli.tunnel.parse_tunnels([
+            "1-40000:1-40000",
+            "2-40001:2-40001",
+        ])?
+        false
+    } catch {
+        et_cli.tunnel.TunnelError.TooManyRequests => true,
+        e => { fail e },
+    }
+    assert too_many
+}
+
+test "tunnel: dynamic (-D) and stdio (-W) forward parsing" {
+    let d1: et_cli.tunnel.SocketEndpoint = et_cli.tunnel.parse_dynamic_forward("1080")?
+    assert d1.name == .Some("127.0.0.1")
+    assert d1.port == .Some(1080i32)
+
+    let d2: et_cli.tunnel.SocketEndpoint = et_cli.tunnel.parse_dynamic_forward(":1080")?
+    assert d2.name == .Some("0.0.0.0")
+    assert d2.port == .Some(1080i32)
+
+    let d3: et_cli.tunnel.SocketEndpoint = et_cli.tunnel.parse_dynamic_forward("[::1]:1081")?
+    assert d3.name == .Some("::1")
+    assert d3.port == .Some(1081i32)
+
+    let d4: et_cli.tunnel.SocketEndpoint = et_cli.tunnel.parse_dynamic_forward("0.0.0.0:1080")?
+    assert d4.name == .Some("0.0.0.0")
+    assert d4.port == .Some(1080i32)
+
+    let w1: et_cli.tunnel.SocketEndpoint = et_cli.tunnel.parse_stdio_forward("127.0.0.1:9")?
+    assert w1.name == .Some("127.0.0.1")
+    assert w1.port == .Some(9i32)
+
+    let w2: et_cli.tunnel.SocketEndpoint = et_cli.tunnel.parse_stdio_forward("[::1]:22")?
+    assert w2.name == .Some("::1")
+    assert w2.port == .Some(22i32)
+
+    let w3: et_cli.tunnel.SocketEndpoint = et_cli.tunnel.parse_stdio_forward("/var/run/app.sock")?
+    assert w3.name == .Some("/var/run/app.sock")
+    assert w3.port is .None
+
+    let bad_w: bool = try {
+        let _: et_cli.tunnel.SocketEndpoint = et_cli.tunnel.parse_stdio_forward(":80")?
+        false
+    } catch {
+        e => e.message().len() > 0u64,
+    }
+    assert bad_w
+}

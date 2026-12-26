@@ -1,0 +1,227 @@
+/// `htm` and `htmd` argument parsers, matching `et-bin/src/htm.rs`.
+namespace et_cli.htm
+
+pub const HTM_HELP: str = "Usage: htm [OPTIONS]\n\nHeadless terminal multiplexer.\n\nOptions:\n  -x, --kill-other-sessions  Stop the user's daemon before starting a new session\n      --dump-panes           Print the running daemon's pane/affinity snapshot without attaching\n      --socket <PATH>        Select an isolated IPC endpoint\n  -V, --version              Print version\n  -h, --help                 Print help\n"
+
+pub const HTMD_HELP: str = "Usage: htmd [OPTIONS]\n\nHeadless terminal multiplexer daemon.\n\nOptions:\n      --socket <PATH>        Select an isolated IPC endpoint\n      --ready-stdout         Emit HTMD_READY on stdout after IPC endpoint and initial PTY exist\n  -V, --version              Print version\n  -h, --help                 Print help\n"
+
+@derive(std.Eq)
+pub struct HtmArgs {
+    pub kill_other_sessions: bool,
+    pub dump_panes: bool,
+    pub socket: Option<str>,
+    pub daemon_child: bool,
+}
+
+@derive(std.Eq)
+pub struct HtmdArgs {
+    pub socket: Option<str>,
+    pub ready_stdout: bool,
+    pub daemon_child: bool,
+}
+
+/// Parse `htm` arguments starting with `argv[0]`.
+pub fn HtmArgs.try_parse_from(values: [str]) -> HtmArgs fails { et_cli.CliError } {
+    if values.len() <= 1u64 {
+        let empty: Vec<str> = Vec.new<str>()
+        return HtmArgs.parse_args(empty)?
+    }
+    let slice: Vec<str> = Vec.with_capacity<str>(values.len() - 1u64)
+    for i: u64 in 1u64..values.len() {
+        slice.push(values[i].clone())
+    }
+    HtmArgs.parse_args(slice)?
+}
+
+/// Parse `htm` arguments without `argv[0]`.
+pub fn HtmArgs.parse_args(args: [str]) -> HtmArgs fails { et_cli.CliError } {
+    let out: HtmArgs = HtmArgs {
+        kill_other_sessions: false,
+        dump_panes: false,
+        socket: .None,
+        daemon_child: false,
+    }
+    let argc: u64 = args.len()
+    let i: u64 = 0u64
+
+    while i < argc {
+        let tok: str = args[i].clone()
+        let tlen: u64 = tok.len()
+        if tlen < 2u64 || tok.byte(0u64) != 45u8 {
+            fail et_cli.CliError.UnexpectedArgument { argument: tok }
+        }
+        if tok == "--" {
+            if i + 1u64 < argc {
+                fail et_cli.CliError.UnexpectedArgument { argument: args[i + 1u64].clone() }
+            }
+            break
+        }
+        if tok.byte(1u64) == 45u8 {
+            let body: str = tok[2u64..tlen].clone()
+            let name: str = ""
+            let inline_val: Option<str> = .None
+            if et_cli.find_byte(body, 61u8) is .Some(eq) {
+                name = body[0u64..eq].clone()
+                inline_val = .Some(body[eq + 1u64..body.len()].clone())
+            } else {
+                name = body
+            }
+            if name == "help" {
+                fail et_cli.CliError.DisplayHelp { text: HTM_HELP }
+            } else if name == "version" {
+                fail et_cli.CliError.DisplayVersion { text: et_cli.LONG_VERSION }
+            } else if name == "kill-other-sessions" {
+                if inline_val is .Some(_) {
+                    fail et_cli.CliError.InvalidValue {
+                        message: "--kill-other-sessions does not take a value",
+                    }
+                }
+                out.kill_other_sessions = true
+            } else if name == "dump-panes" {
+                if inline_val is .Some(_) {
+                    fail et_cli.CliError.InvalidValue {
+                        message: "--dump-panes does not take a value",
+                    }
+                }
+                out.dump_panes = true
+            } else if name == "daemon-child" {
+                if inline_val is .Some(_) {
+                    fail et_cli.CliError.InvalidValue {
+                        message: "--daemon-child does not take a value",
+                    }
+                }
+                out.daemon_child = true
+            } else if name == "socket" {
+                let v: str = match inline_val {
+                    .Some(s) => s,
+                    .None => {
+                        if i + 1u64 >= argc {
+                            fail et_cli.CliError.MissingValue { option: "--socket" }
+                        }
+                        i += 1u64
+                        args[i].clone()
+                    },
+                }
+                out.socket = .Some(v)
+            } else {
+                fail et_cli.CliError.UnknownOption { option: "--$name" }
+            }
+        } else {
+            let pos: u64 = 1u64
+            while pos < tlen {
+                let b: u8 = tok.byte(pos)
+                if b == 104u8 {
+                    fail et_cli.CliError.DisplayHelp { text: HTM_HELP }
+                } else if b == 86u8 {
+                    fail et_cli.CliError.DisplayVersion { text: et_cli.VERSION }
+                } else if b == 120u8 {
+                    out.kill_other_sessions = true
+                } else {
+                    fail et_cli.CliError.UnknownOption { option: tok }
+                }
+                pos += 1u64
+            }
+        }
+        i += 1u64
+    }
+
+    if out.dump_panes && out.kill_other_sessions {
+        fail et_cli.CliError.Conflict {
+            message: "--dump-panes cannot be combined with -x/--kill-other-sessions",
+        }
+    }
+    out
+}
+
+/// Parse `htmd` arguments starting with `argv[0]`.
+pub fn HtmdArgs.try_parse_from(values: [str]) -> HtmdArgs fails { et_cli.CliError } {
+    if values.len() <= 1u64 {
+        let empty: Vec<str> = Vec.new<str>()
+        return HtmdArgs.parse_args(empty)?
+    }
+    let slice: Vec<str> = Vec.with_capacity<str>(values.len() - 1u64)
+    for i: u64 in 1u64..values.len() {
+        slice.push(values[i].clone())
+    }
+    HtmdArgs.parse_args(slice)?
+}
+
+/// Parse `htmd` arguments without `argv[0]`.
+pub fn HtmdArgs.parse_args(args: [str]) -> HtmdArgs fails { et_cli.CliError } {
+    let out: HtmdArgs = HtmdArgs {
+        socket: .None,
+        ready_stdout: false,
+        daemon_child: false,
+    }
+    let argc: u64 = args.len()
+    let i: u64 = 0u64
+
+    while i < argc {
+        let tok: str = args[i].clone()
+        let tlen: u64 = tok.len()
+        if tlen < 2u64 || tok.byte(0u64) != 45u8 {
+            fail et_cli.CliError.UnexpectedArgument { argument: tok }
+        }
+        if tok == "--" {
+            if i + 1u64 < argc {
+                fail et_cli.CliError.UnexpectedArgument { argument: args[i + 1u64].clone() }
+            }
+            break
+        }
+        if tok.byte(1u64) == 45u8 {
+            let body: str = tok[2u64..tlen].clone()
+            let name: str = ""
+            let inline_val: Option<str> = .None
+            if et_cli.find_byte(body, 61u8) is .Some(eq) {
+                name = body[0u64..eq].clone()
+                inline_val = .Some(body[eq + 1u64..body.len()].clone())
+            } else {
+                name = body
+            }
+            if name == "help" {
+                fail et_cli.CliError.DisplayHelp { text: HTMD_HELP }
+            } else if name == "version" {
+                fail et_cli.CliError.DisplayVersion { text: et_cli.LONG_VERSION }
+            } else if name == "ready-stdout" {
+                if inline_val is .Some(_) {
+                    fail et_cli.CliError.InvalidValue {
+                        message: "--ready-stdout does not take a value",
+                    }
+                }
+                out.ready_stdout = true
+            } else if name == "daemon-child" {
+                if inline_val is .Some(_) {
+                    fail et_cli.CliError.InvalidValue {
+                        message: "--daemon-child does not take a value",
+                    }
+                }
+                out.daemon_child = true
+            } else if name == "socket" {
+                let v: str = match inline_val {
+                    .Some(s) => s,
+                    .None => {
+                        if i + 1u64 >= argc {
+                            fail et_cli.CliError.MissingValue { option: "--socket" }
+                        }
+                        i += 1u64
+                        args[i].clone()
+                    },
+                }
+                out.socket = .Some(v)
+            } else {
+                fail et_cli.CliError.UnknownOption { option: "--$name" }
+            }
+        } else {
+            if tok == "-h" {
+                fail et_cli.CliError.DisplayHelp { text: HTMD_HELP }
+            } else if tok == "-V" {
+                fail et_cli.CliError.DisplayVersion { text: et_cli.VERSION }
+            } else {
+                fail et_cli.CliError.UnknownOption { option: tok }
+            }
+        }
+        i += 1u64
+    }
+
+    out
+}

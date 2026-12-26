@@ -1,0 +1,133 @@
+/// Server-side X11 forwarding authority file & display allocation helpers (#935).
+namespace et_server.x11_authority
+
+pub const X11_DISPLAY_START: u16 = 10u16
+pub const X11_DISPLAY_MAX: u16 = 600u16
+pub const X11_BASE_TCP_PORT: u16 = 6000u16
+
+@derive(std.Eq, std.Show, Copy)
+pub enum X11AuthorityError {
+    NoFreeDisplay,
+    Io { err: std.os.Errno },
+}
+
+@derive(std.Eq, std.Show)
+pub struct X11Authority {
+    pub path: str,
+    pub display_number: u16,
+    pub display_env: str,
+}
+
+priv fn write_all_raw_fd(fd: i32, bytes: [u8]) needs { et_sys.posix.EtSys } fails { X11AuthorityError } {
+    let offset: u64 = 0u64
+    while offset < bytes.len {
+        let wr: Result<u64, et_sys.posix.SysError> =
+            try et_sys.posix.write_raw(fd, bytes[offset..bytes.len])
+        match wr {
+            .Ok(0u64) => fail X11AuthorityError.Io { err: std.os.Errno { code: std.os.EIO } },
+            .Ok(n) => offset += n,
+            .Err(e) => {
+                if e.errno_code == std.os.EINTR {
+                    continue
+                }
+                fail X11AuthorityError.Io { err: std.os.Errno { code: e.errno_code } }
+            }
+        }
+    }
+}
+
+/// Bind an X11 TCP listener on `127.0.0.1:(6000 + display)` inside `forwarder` for the first
+/// available display in `X11_DISPLAY_START..=X11_DISPLAY_MAX`, routing accepted X11 clients
+/// to the synthetic `destination` (`et-x11:<token>`).
+pub fn bind_x11_display(
+    mut forwarder: et_net.forward.ForwardEngine,
+    destination: str,
+) -> u16 needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.os.Libc } fails { X11AuthorityError } {
+    let display: u16 = X11_DISPLAY_START
+    while display <= X11_DISPLAY_MAX {
+        let port: u16 = X11_BASE_TCP_PORT + display
+        let src: et_core.proto.SocketEndpoint = et_core.proto.SocketEndpoint {
+            name: .Some("127.0.0.1"),
+            port: .Some(port.to_i32()),
+        }
+        let dst: et_core.proto.SocketEndpoint = et_core.proto.SocketEndpoint {
+            name: .Some(destination.clone()),
+            port: .None,
+        }
+        let res: Result<et_net.forward.ListenerInfo, et_net.forward.ForwardError> =
+            try forwarder.add_listener(src, dst)
+        if res.is_ok() {
+            return display
+        }
+        display += 1u16
+    }
+    fail X11AuthorityError.NoFreeDisplay
+}
+
+/// Create a private `0600` Xauthority file holding a `FamilyWild` `MIT-MAGIC-COOKIE-1` entry
+/// for `display_number` and `cookie`. Returns the `X11Authority` descriptor with `DISPLAY`
+/// formatted as `127.0.0.1:<display>.<screen>`.
+pub fn X11Authority.create(
+    session_id: str,
+    display_number: u16,
+    screen: i32,
+    cookie: [u8; 16],
+    base_dir: Option<str>,
+) -> X11Authority needs { std.os.Libc, et_sys.posix.EtSys } fails { X11AuthorityError } {
+    let dir: str = match base_dir {
+        .Some(d) => {
+            if d.is_empty() { "/tmp" } else { d.clone() }
+        }
+        .None => "/tmp",
+    }
+    let display_str: str = "$display_number"
+    let entry: Vec<u8> = et_net.x11.encode_xauthority_entry(display_str, cookie)
+    let flags: i32 = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL
+
+    let attempt: u64 = 0u64
+    while attempt < 16u64 {
+        let stamp: u64 = std.perf.now_ns() + attempt
+        let path: str = "$dir/et-xauth-$session_id-$stamp"
+        let open_res: Result<std.os.Fd, std.os.Errno> =
+            try std.os.open(path, flags, 0o600u32)
+        match move open_res {
+            .Ok(fd_obj) => {
+                let raw_fd: i32 = std.os.into_raw(move fd_obj)
+                let chmod_res: Result<(), std.os.Errno> =
+                    try std.os.fchmod(raw_fd, 0o600u32)
+                if chmod_res is .Err(e) {
+                    et_sys.posix.close_quiet(raw_fd)
+                    std.os.unlink_quiet(path)
+                    fail X11AuthorityError.Io { err: e }
+                }
+                let wr_res: Result<(), X11AuthorityError> =
+                    try write_all_raw_fd(raw_fd, entry)
+                et_sys.posix.close_quiet(raw_fd)
+                if wr_res is .Err(e) {
+                    std.os.unlink_quiet(path)
+                    fail e
+                }
+                return X11Authority {
+                    path,
+                    display_number,
+                    display_env: "127.0.0.1:$display_number.$screen",
+                }
+            }
+            .Err(e) => {
+                if e.code == std.os.EEXIST {
+                    attempt += 1u64
+                    continue
+                }
+                fail X11AuthorityError.Io { err: e }
+            }
+        }
+    }
+    fail X11AuthorityError.Io { err: std.os.Errno { code: std.os.EEXIST } }
+}
+
+/// Remove an Xauthority file quietly on session teardown.
+pub fn remove_xauthority_quiet(path: str) needs { std.os.Libc } {
+    if !path.is_empty() {
+        std.os.unlink_quiet(path)
+    }
+}

@@ -1,0 +1,618 @@
+/// Ordered multi-child split trees & tmux layout checksums (`et-htm/src/layout.rs` parity).
+namespace et_htm.layout
+
+@derive(std.Eq, std.Show, Copy)
+pub struct Rect {
+    pub x: u16,
+    pub y: u16,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Axis {
+    Horizontal,
+    Vertical,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum InsertPosition {
+    Append,
+    Before,
+    After,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum ResizeDir {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+pub enum Layout {
+    Pane { pub id: u32 },
+    Split {
+        pub axis: Axis,
+        pub children: Vec<Layout>,
+        pub sizes: Vec<f32>,
+    },
+}
+
+priv fn lookup_rect(rects: std.BTreeMap<u32, Rect>, pane_id: u32) -> Rect {
+    match rects.get_cloned(pane_id) {
+        .Some(r) => r,
+        .None => Rect { x: 0u16, y: 0u16, cols: 80u16, rows: 24u16 },
+    }
+}
+
+priv fn round_f32_to_u16(val: f32) -> u16 {
+    if val <= 1.0f32 {
+        return 1u16
+    }
+    let rounded: f32 = val + 0.5f32
+    if rounded >= 65535.0f32 {
+        return 65535u16
+    }
+    rounded.to_u16()
+}
+
+pub fn Layout.clone_tree(this: Layout) -> Layout {
+    match this {
+        .Pane { id } => Layout.Pane { id },
+        .Split { axis, children, sizes } => {
+            let cs: Vec<Layout> = Vec.with_capacity<Layout>(children.len())
+            for i: u64 in 0u64..children.len() {
+                cs.push(children[i].clone_tree())
+            }
+            let ss: Vec<f32> = Vec.with_capacity<f32>(sizes.len())
+            for i: u64 in 0u64..sizes.len() {
+                ss.push(sizes[i])
+            }
+            Layout.Split { axis, children: move cs, sizes: move ss }
+        },
+    }
+}
+
+pub fn Layout.panes(this: Layout) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new<u32>()
+    collect_panes(this, mut out)
+    out
+}
+
+priv fn collect_panes(node: Layout, mut out: Vec<u32>) {
+    match node {
+        .Pane { id } => out.push(id),
+        .Split { children, .. } => {
+            for i: u64 in 0u64..children.len() {
+                collect_panes(children[i], mut out)
+            }
+        },
+    }
+}
+
+pub fn Layout.contains(this: Layout, pane: u32) -> bool {
+    match this {
+        .Pane { id } => id == pane,
+        .Split { children, .. } => {
+            for i: u64 in 0u64..children.len() {
+                if children[i].contains(pane) {
+                    return true
+                }
+            }
+            false
+        },
+    }
+}
+
+/// Canonical dumpNode uses the first/last *pane* rectangles (including zoomed/stale rects).
+pub fn Layout.dump(this: Layout, rects: std.BTreeMap<u32, Rect>) -> str {
+    match this {
+        .Pane { id } => {
+            let r: Rect = lookup_rect(rects, id)
+            let cols: u16 = r.cols
+            let rows: u16 = r.rows
+            let x: u16 = r.x
+            let y: u16 = r.y
+            "${cols}x${rows},$x,$y,$id"
+        },
+        .Split { axis, children, .. } => {
+            let ps: Vec<u32> = this.panes()
+            let first: Rect = lookup_rect(rects, ps[0u64])
+            let last: Rect = lookup_rect(rects, ps[ps.len() - 1u64])
+            let cols: i32 = match axis {
+                .Horizontal => last.x.to_i32() + last.cols.to_i32() - first.x.to_i32(),
+                .Vertical => first.cols.to_i32(),
+            }
+            let rows: i32 = match axis {
+                .Horizontal => first.rows.to_i32(),
+                .Vertical => last.y.to_i32() + last.rows.to_i32() - first.y.to_i32(),
+            }
+            let parts: Vec<str> = Vec.with_capacity<str>(children.len())
+            for i: u64 in 0u64..children.len() {
+                parts.push(children[i].dump(rects))
+            }
+            let body: str = std.text.join(parts, ",")
+            let open: str = match axis { .Horizontal => "{", .Vertical => "[" }
+            let close: str = match axis { .Horizontal => "}", .Vertical => "]" }
+            let fx: u16 = first.x
+            let fy: u16 = first.y
+            "${cols}x${rows},$fx,$fy$open$body$close"
+        },
+    }
+}
+
+/// Insert `pane` relative to `dest` along `axis`. Creation uses `Append`; move uses `Before`/`After`.
+pub fn Layout.insert(
+    mut this: Layout,
+    dest: u32,
+    pane: u32,
+    axis: Axis,
+    pos: InsertPosition,
+) {
+    let next: Layout = insert_node(this.clone_tree(), dest, pane, axis, pos)
+    this = move next
+}
+
+priv fn insert_node(
+    node: Layout,
+    dest: u32,
+    pane: u32,
+    axis: Axis,
+    pos: InsertPosition,
+) -> Layout {
+    match node {
+        .Pane { id } => {
+            if id == dest {
+                let children: Vec<Layout> = Vec.with_capacity<Layout>(2u64)
+                match pos {
+                    .Before => {
+                        children.push(Layout.Pane { id: pane })
+                        children.push(Layout.Pane { id: dest })
+                    },
+                    _ => {
+                        children.push(Layout.Pane { id: dest })
+                        children.push(Layout.Pane { id: pane })
+                    },
+                }
+                let sizes: Vec<f32> = [0.5f32, 0.5f32]
+                Layout.Split { axis, children: move children, sizes: move sizes }
+            } else {
+                Layout.Pane { id }
+            }
+        },
+        .Split { axis: cur_axis, children, sizes } => {
+            let n: u64 = children.len()
+            if cur_axis == axis {
+                let found_idx: Option<u64> = for i: u64 in 0u64..n {
+                    if children[i] is .Pane { id } && id == dest {
+                        break .Some(i)
+                    }
+                } else {
+                    .None
+                }
+                if found_idx is .Some(index) {
+                    let at: u64 = match pos {
+                        .Append => n,
+                        .Before => index,
+                        .After => index + 1u64,
+                    }
+                    let new_children: Vec<Layout> = Vec.with_capacity<Layout>(n + 1u64)
+                    let new_sizes: Vec<f32> = Vec.with_capacity<f32>(n + 1u64)
+                    for i: u64 in 0u64..n {
+                        if i == at {
+                            new_children.push(Layout.Pane { id: pane })
+                            new_sizes.push(0.5f32)
+                        }
+                        new_children.push(children[i].clone_tree())
+                        new_sizes.push(sizes[i] * 0.5f32)
+                    }
+                    if at == n {
+                        new_children.push(Layout.Pane { id: pane })
+                        new_sizes.push(0.5f32)
+                    }
+                    return Layout.Split {
+                        axis: cur_axis,
+                        children: move new_children,
+                        sizes: move new_sizes,
+                    }
+                }
+            }
+            let new_children: Vec<Layout> = Vec.with_capacity<Layout>(n)
+            let new_sizes: Vec<f32> = Vec.with_capacity<f32>(n)
+            for i: u64 in 0u64..n {
+                if children[i].contains(dest) {
+                    new_children.push(insert_node(children[i].clone_tree(), dest, pane, axis, pos))
+                } else {
+                    new_children.push(children[i].clone_tree())
+                }
+                new_sizes.push(sizes[i])
+            }
+            Layout.Split { axis: cur_axis, children: move new_children, sizes: move new_sizes }
+        },
+    }
+}
+
+pub fn Layout.remove(this: Layout, pane: u32) -> Option<Layout> {
+    match this {
+        .Pane { id } => {
+            if id == pane { .None } else { .Some(Layout.Pane { id }) }
+        },
+        .Split { axis, children, sizes } => {
+            let kept_c: Vec<Layout> = Vec.new<Layout>()
+            let kept_s: Vec<f32> = Vec.new<f32>()
+            for i: u64 in 0u64..children.len() {
+                if children[i].remove(pane) is .Some(c) {
+                    kept_c.push(move c)
+                    kept_s.push(sizes[i])
+                }
+            }
+            let k: u64 = kept_c.len()
+            if k == 0u64 {
+                return .None
+            }
+            if k == 1u64 {
+                return .Some(kept_c[0u64].clone_tree())
+            }
+            let sum: f32 = 0.0f32
+            for i: u64 in 0u64..k {
+                sum = sum + kept_s[i]
+            }
+            let norm_s: Vec<f32> = Vec.with_capacity<f32>(k)
+            for i: u64 in 0u64..k {
+                norm_s.push(kept_s[i] / sum)
+            }
+            .Some(Layout.Split { axis, children: move kept_c, sizes: move norm_s })
+        },
+    }
+}
+
+pub fn Layout.swap(mut this: Layout, a: u32, b: u32) {
+    let next: Layout = swap_node(this.clone_tree(), a, b)
+    this = move next
+}
+
+priv fn swap_node(node: Layout, a: u32, b: u32) -> Layout {
+    match node {
+        .Pane { id } => {
+            let next_id: u32 = if id == a { b } else if id == b { a } else { id }
+            Layout.Pane { id: next_id }
+        },
+        .Split { axis, children, sizes } => {
+            let cs: Vec<Layout> = Vec.with_capacity<Layout>(children.len())
+            let ss: Vec<f32> = Vec.with_capacity<f32>(sizes.len())
+            for i: u64 in 0u64..children.len() {
+                cs.push(swap_node(children[i].clone_tree(), a, b))
+                ss.push(sizes[i])
+            }
+            Layout.Split { axis, children: move cs, sizes: move ss }
+        },
+    }
+}
+
+priv fn split_rects(axis: Axis, sizes: [f32], rect: Rect) -> Vec<Rect> {
+    let count: u64 = sizes.len
+    let count_u16: u16 = count.to_u16()
+    let total: u16 = match axis { .Horizontal => rect.cols, .Vertical => rect.rows }
+    let sep_count: u16 = if count_u16 > 0u16 { count_u16 - 1u16 } else { 0u16 }
+    let sub: u16 = if total > sep_count { total - sep_count } else { 0u16 }
+    let available: u16 = if sub > count_u16 { sub } else { count_u16 }
+
+    let out: Vec<Rect> = Vec.with_capacity<Rect>(count)
+    let used: u16 = 0u16
+    for i: u64 in 0u64..count {
+        let size: u16 = if i + 1u64 == count {
+            let rem: u16 = if available > used { available - used } else { 0u16 }
+            if rem > 1u16 { rem } else { 1u16 }
+        } else {
+            round_f32_to_u16(sizes[i] * available.to_f32())
+        }
+        let child: Rect = match axis {
+            .Horizontal => Rect {
+                x: rect.x + used + i.to_u16(),
+                y: rect.y,
+                cols: size,
+                rows: rect.rows,
+            },
+            .Vertical => Rect {
+                x: rect.x,
+                y: rect.y + used + i.to_u16(),
+                cols: rect.cols,
+                rows: size,
+            },
+        }
+        used += size
+        out.push(child)
+    }
+    out
+}
+
+pub fn Layout.geometry(this: Layout, rect: Rect, mut panes: Vec<(u32, Rect)>) -> str {
+    let cols: u16 = rect.cols
+    let rows: u16 = rect.rows
+    let x: u16 = rect.x
+    let y: u16 = rect.y
+    let prefix: str = "${cols}x${rows},$x,$y"
+    match this {
+        .Pane { id } => {
+            panes.push((id, rect))
+            "$prefix,$id"
+        },
+        .Split { axis, children, sizes } => {
+            let child_rects: Vec<Rect> = split_rects(axis, sizes, rect)
+            let parts: Vec<str> = Vec.with_capacity<str>(children.len())
+            for i: u64 in 0u64..children.len() {
+                parts.push(children[i].geometry(child_rects[i], mut panes))
+            }
+            let body: str = std.text.join(parts, ",")
+            let open: str = match axis { .Horizontal => "{", .Vertical => "[" }
+            let close: str = match axis { .Horizontal => "}", .Vertical => "]" }
+            "$prefix$open$body$close"
+        },
+    }
+}
+
+/// Resize `pane` to `want` cells along `axis`.
+/// Returns `.None` if no ancestor controls `axis`, `.Some(false)` if unchanged, `.Some(true)` if modified.
+pub fn Layout.absolute(
+    mut this: Layout,
+    pane: u32,
+    axis: Axis,
+    want: u16,
+    rects: std.BTreeMap<u32, Rect>,
+) -> Option<bool> {
+    let (next, res): (Layout, Option<bool>) = absolute_node(this.clone_tree(), pane, axis, want, rects)
+    this = move next
+    res
+}
+
+priv fn clone_children(children: Vec<Layout>) -> Vec<Layout> {
+    let out: Vec<Layout> = Vec.with_capacity<Layout>(children.len())
+    for i: u64 in 0u64..children.len() {
+        out.push(children[i].clone_tree())
+    }
+    out
+}
+
+priv fn absolute_node(
+    node: Layout,
+    pane: u32,
+    axis: Axis,
+    want: u16,
+    rects: std.BTreeMap<u32, Rect>,
+) -> (Layout, Option<bool>) {
+    match node {
+        .Pane { id } => (Layout.Pane { id }, .None),
+        .Split { axis: cur_axis, children, sizes } => {
+            let n: u64 = children.len()
+            let idx_opt: Option<u64> = for i: u64 in 0u64..n {
+                if children[i].contains(pane) {
+                    break .Some(i)
+                }
+            } else {
+                .None
+            }
+            let .Some(index) = idx_opt else {
+                return (node.clone_tree(), .None)
+            }
+
+            let (sub_node, sub_res): (Layout, Option<bool>) =
+                absolute_node(children[index].clone_tree(), pane, axis, want, rects)
+            if sub_res is .Some(changed) {
+                let cs: Vec<Layout> = Vec.with_capacity<Layout>(n)
+                let ss: Vec<f32> = Vec.with_capacity<f32>(n)
+                for i: u64 in 0u64..n {
+                    if i == index {
+                        cs.push(sub_node.clone_tree())
+                    } else {
+                        cs.push(children[i].clone_tree())
+                    }
+                    ss.push(sizes[i])
+                }
+                return (Layout.Split { axis: cur_axis, children: move cs, sizes: move ss }, .Some(changed))
+            }
+
+            if cur_axis != axis {
+                return (node.clone_tree(), .None)
+            }
+
+            let dims: Vec<i32> = Vec.with_capacity<i32>(n)
+            let total: i32 = 0i32
+            for i: u64 in 0u64..n {
+                let ps: Vec<u32> = children[i].panes()
+                let first: Rect = lookup_rect(rects, ps[0u64])
+                let last: Rect = lookup_rect(rects, ps[ps.len() - 1u64])
+                let raw: i32 = match axis {
+                    .Horizontal => last.x.to_i32() + last.cols.to_i32() - first.x.to_i32(),
+                    .Vertical => last.y.to_i32() + last.rows.to_i32() - first.y.to_i32(),
+                }
+                let d: i32 = if raw > 1i32 { raw } else { 1i32 }
+                dims.push(d)
+                total += d
+            }
+
+            let max_target: i32 = total - n.to_i32() + 1i32
+            let w_i32: i32 = want.to_i32()
+            let target: i32 = if w_i32 < 1i32 {
+                1i32
+            } else if w_i32 > max_target {
+                max_target
+            } else {
+                w_i32
+            }
+            let delta: i32 = target - dims[index]
+            if delta == 0i32 {
+                return (node.clone_tree(), .Some(false))
+            }
+            if delta > 0i32 {
+                let need: i32 = delta
+                let j: u64 = index + 1u64
+                while j < n {
+                    let avail: i32 = dims[j] - 1i32
+                    let take: i32 = if need < avail { need } else { avail }
+                    dims[j] -= take
+                    dims[index] += take
+                    need -= take
+                    j += 1u64
+                }
+                let k: u64 = index
+                while k > 0u64 {
+                    k -= 1u64
+                    let avail: i32 = dims[k] - 1i32
+                    let take: i32 = if need < avail { need } else { avail }
+                    dims[k] -= take
+                    dims[index] += take
+                    need -= take
+                }
+            } else {
+                dims[index] = target
+                let neighbor: u64 = if index + 1u64 < n { index + 1u64 } else { index - 1u64 }
+                dims[neighbor] -= delta
+            }
+
+            let new_sizes: Vec<f32> = Vec.with_capacity<f32>(n)
+            for i: u64 in 0u64..n {
+                new_sizes.push(dims[i].to_f32() / total.to_f32())
+            }
+            (Layout.Split { axis: cur_axis, children: clone_children(children), sizes: move new_sizes }, .Some(true))
+        },
+    }
+}
+
+pub fn Layout.directional(
+    mut this: Layout,
+    pane: u32,
+    dir: ResizeDir,
+    amount: i32,
+    rects: std.BTreeMap<u32, Rect>,
+) -> bool {
+    let (next, changed): (Layout, bool) = directional_node(this.clone_tree(), pane, dir, amount, rects)
+    this = move next
+    changed
+}
+
+priv fn directional_node(
+    node: Layout,
+    pane: u32,
+    dir: ResizeDir,
+    amount: i32,
+    rects: std.BTreeMap<u32, Rect>,
+) -> (Layout, bool) {
+    match node {
+        .Pane { id } => (Layout.Pane { id }, false),
+        .Split { axis: cur_axis, children, sizes } => {
+            let n: u64 = children.len()
+            let idx_opt: Option<u64> = for i: u64 in 0u64..n {
+                if children[i].contains(pane) {
+                    break .Some(i)
+                }
+            } else {
+                .None
+            }
+            let .Some(index) = idx_opt else {
+                return (node.clone_tree(), false)
+            }
+            if !(children[index] is .Pane { .. }) {
+                let (sub, changed): (Layout, bool) =
+                    directional_node(children[index].clone_tree(), pane, dir, amount, rects)
+                let cs: Vec<Layout> = Vec.with_capacity<Layout>(n)
+                let ss: Vec<f32> = Vec.with_capacity<f32>(n)
+                for i: u64 in 0u64..n {
+                    if i == index { cs.push(sub.clone_tree()) } else { cs.push(children[i].clone_tree()) }
+                    ss.push(sizes[i])
+                }
+                return (Layout.Split { axis: cur_axis, children: move cs, sizes: move ss }, changed)
+            }
+
+            let want_axis: Axis = match dir {
+                .Left => .Horizontal,
+                .Right => .Horizontal,
+                .Up => .Vertical,
+                .Down => .Vertical,
+            }
+            if cur_axis != want_axis {
+                return (node.clone_tree(), false)
+            }
+
+            let backwards: bool = match dir {
+                .Left => true,
+                .Up => true,
+                .Right => false,
+                .Down => false,
+            }
+            let neighbor: u64 = 0u64
+            let grow: bool = false
+            if backwards && index > 0u64 {
+                neighbor = index - 1u64
+                grow = true
+            } else if !backwards && index + 1u64 < n {
+                neighbor = index + 1u64
+                grow = true
+            } else if index > 0u64 {
+                neighbor = index - 1u64
+                grow = false
+            } else {
+                neighbor = index + 1u64
+                grow = false
+            }
+
+            let dims: Vec<i32> = Vec.with_capacity<i32>(n)
+            let total: i32 = 0i32
+            for i: u64 in 0u64..n {
+                let first: Rect = lookup_rect(rects, children[i].panes()[0u64])
+                let d: i32 = match cur_axis {
+                    .Horizontal => first.cols.to_i32(),
+                    .Vertical => first.rows.to_i32(),
+                }
+                dims.push(d)
+                total += d
+            }
+
+            let shrinking: u64 = if grow { neighbor } else { index }
+            let clamped_amt: i32 = if amount > 0i32 { amount } else { 0i32 }
+            let max_shrink: i32 = dims[shrinking] - 1i32
+            let movement: i32 = if clamped_amt < max_shrink { clamped_amt } else { max_shrink }
+            if movement <= 0i32 {
+                return (node.clone_tree(), false)
+            }
+            let delta: i32 = if grow { movement } else { -movement }
+            dims[index] += delta
+            dims[neighbor] -= delta
+
+            let new_sizes: Vec<f32> = Vec.with_capacity<f32>(n)
+            for i: u64 in 0u64..n {
+                new_sizes.push(dims[i].to_f32() / total.to_f32())
+            }
+            (Layout.Split { axis: cur_axis, children: clone_children(children), sizes: move new_sizes }, true)
+        },
+    }
+}
+
+pub fn Layout.select(mut this: Layout, name: str) {
+    let ids: Vec<u32> = this.panes()
+    let n: u64 = ids.len()
+    if n < 2u64 {
+        return ()
+    }
+    let horizontal: bool = (name == "even-horizontal" || name == "main-vertical")
+        || (!std.text.contains(name, "vertical") && name != "main-horizontal")
+    let axis: Axis = if horizontal { .Horizontal } else { .Vertical }
+    let w: f32 = 1.0f32 / n.to_f32()
+    let children: Vec<Layout> = Vec.with_capacity<Layout>(n)
+    let sizes: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i: u64 in 0u64..n {
+        children.push(Layout.Pane { id: ids[i] })
+        sizes.push(w)
+    }
+    this = Layout.Split { axis, children: move children, sizes: move sizes }
+}
+
+/// Exact tmux 16-bit rotate-right layout checksum formatted as 4 lowercase hex digits.
+pub fn checksum(body: str) -> str {
+    let csum: u16 = 0u16
+    for i: u64 in 0u64..body.len() {
+        let rotated: u16 = (csum >> 1u16) | ((csum & 1u16) << 15u16)
+        csum = rotated.wrapping_add(body.byte(i).to_u16())
+    }
+    std.text.fmt_hex_u64(csum.to_u64(), 4u64)
+}

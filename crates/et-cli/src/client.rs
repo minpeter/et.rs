@@ -697,9 +697,11 @@ impl std::str::FromStr for ControlPersist {
     }
 }
 
-fn parse_time_seconds(value: &str) -> Result<u64, String> {
+/// Parse an OpenSSH time string (`time[s|m|h|d|w]`, compoundable, case-insensitive)
+/// into seconds. Shared by `ControlPersist` and `etctl gc --idle` (#929).
+pub fn parse_time_seconds(value: &str) -> Result<u64, String> {
     if value.is_empty() {
-        return Err("invalid empty ControlPersist".to_owned());
+        return Err("invalid empty time string".to_owned());
     }
     let mut total = 0_u64;
     let mut digits = String::new();
@@ -709,11 +711,11 @@ fn parse_time_seconds(value: &str) -> Result<u64, String> {
             continue;
         }
         if digits.is_empty() {
-            return Err(format!("invalid ControlPersist: {value}"));
+            return Err(format!("invalid time string: {value}"));
         }
         let amount: u64 = digits
             .parse()
-            .map_err(|_| format!("invalid ControlPersist: {value}"))?;
+            .map_err(|_| format!("invalid time string: {value}"))?;
         digits.clear();
         let multiplier = match character.to_ascii_lowercase() {
             'w' => 7 * 24 * 60 * 60,
@@ -721,24 +723,24 @@ fn parse_time_seconds(value: &str) -> Result<u64, String> {
             'h' => 60 * 60,
             'm' => 60,
             's' => 1,
-            _ => return Err(format!("invalid ControlPersist: {value}")),
+            _ => return Err(format!("invalid time string: {value}")),
         };
         total = total
             .checked_add(
                 amount
                     .checked_mul(multiplier)
-                    .ok_or_else(|| format!("invalid ControlPersist: {value}"))?,
+                    .ok_or_else(|| format!("invalid time string: {value}"))?,
             )
-            .ok_or_else(|| format!("invalid ControlPersist: {value}"))?;
+            .ok_or_else(|| format!("invalid time string: {value}"))?;
     }
     if !digits.is_empty() {
         total = total
             .checked_add(
                 digits
                     .parse::<u64>()
-                    .map_err(|_| format!("invalid ControlPersist: {value}"))?,
+                    .map_err(|_| format!("invalid time string: {value}"))?,
             )
-            .ok_or_else(|| format!("invalid ControlPersist: {value}"))?;
+            .ok_or_else(|| format!("invalid time string: {value}"))?;
     }
     Ok(total)
 }
@@ -1371,5 +1373,54 @@ mod tests {
         assert!(!default_mode.forward_x11);
         assert!(!default_mode.trust_x11);
         assert!(!default_mode.disable_x11);
+    }
+
+    #[test]
+    fn parse_time_seconds_matches_openssh_and_upstream_929() {
+        for invalid in [
+            "",
+            " ",
+            "-1",
+            "-5",
+            "-5m",
+            "1m-30s",
+            "-9223372036854775808w",
+            "+1",
+            "s",
+            "1ss",
+            "1x",
+            "1h30m ",
+            " 1h30m",
+            "30500568904944w",
+            "18446744073709551615s1s",
+            "18446744073709551616s",
+        ] {
+            assert!(
+                parse_time_seconds(invalid).is_err(),
+                "expected invalid time string: {invalid:?}"
+            );
+        }
+
+        for (raw, expected) in [
+            ("0", 0),
+            ("0s", 0),
+            ("1", 1),
+            ("1s", 1),
+            ("1S", 1),
+            ("1m", 60),
+            ("1M", 60),
+            ("1h", 3600),
+            ("1H", 3600),
+            ("1d", 86_400),
+            ("1D", 86_400),
+            ("1w", 604_800),
+            ("1W", 604_800),
+            ("1m30", 90),
+            ("1m30s", 90),
+            ("1h30m", 5400),
+            ("2w3d1h45m1s", 1_475_101),
+        ] {
+            assert_eq!(parse_time_seconds(raw), Ok(expected), "raw={raw:?}");
+        }
     }
 }

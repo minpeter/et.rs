@@ -13,16 +13,41 @@ archive="$(bash scripts/package-release.sh "$version" "$target" "$binary")"
 sha256sum --check "$archive.sha256"
 mkdir extracted
 tar -xzf "$archive" -C extracted
-for role in et etserver etterminal htm htmd; do
+for role in et etctl etserver etterminal htm htmd; do
   output="$("extracted/$name/$role" --version)"
   [[ "${output%%$'\n'*}" == "$role version $version (et.rs)" ]]
 done
 
-# Generate and execute the actual AUR package() with offline checksum responses.
+# Verify et1 forwards hangup-close and one-week disconnect timeout with exact argv preservation.
+mkdir stub-bin
+cat > stub-bin/et <<'SH'
+#!/bin/sh
+printf '%s\n' "$@"
+SH
+chmod 0755 stub-bin/et
+et1_args="$(PATH="$work_dir/stub-bin:$PATH" "extracted/$name/et1" -T host "two words")"
+[[ "$et1_args" == $'--close-on-hangup\n--disconnect-timeout=10080\n-T\nhost\ntwo words' ]]
+grep -Fq 'et --close-on-hangup --disconnect-timeout=10080 %*' scripts/et1.cmd
+bash -n "extracted/$name/completions/et-completion.bash"
+if command -v zsh >/dev/null 2>&1; then
+  zsh -n "extracted/$name/completions/et-completion.zsh"
+fi
+
+# Verify non-Linux (macOS) Unix release archive layout too.
+mac_archive="$(bash scripts/package-release.sh "$version" aarch64-apple-darwin "$binary")"
+sha256sum --check "$mac_archive.sha256"
+
+# Generate Homebrew formula and AUR PKGBUILD with offline checksum responses.
 curl() { printf '%064d  fixture.tar.gz\n' 0; }
 export -f curl
+bash scripts/generate-formula.sh "$version" > et-rs.rb
 bash scripts/generate-pkgbuild.sh "$version" > PKGBUILD
 unset -f curl
+grep -Fq 'bin.install "et", "et1"' et-rs.rb
+grep -Fq '%w[etctl etserver etterminal htm htmd]' et-rs.rb
+grep -Fq 'bash_completion.install "completions/et-completion.bash" => "et"' et-rs.rb
+grep -Fq 'zsh_completion.install "completions/et-completion.zsh" => "_et"' et-rs.rb
+grep -Fq 'etctl --version' et-rs.rb
 (
   source PKGBUILD
   [[ "${backup[*]}" == etc/et.cfg ]]
@@ -40,7 +65,13 @@ unset -f curl
   package
   cmp etc/et.cfg "$pkgdir/etc/et.cfg"
   cmp systemctl/et.service "$pkgdir/usr/lib/systemd/system/et.service"
-  for role in etserver etterminal htm htmd; do
+  cmp "$work_dir/scripts/et1" "$pkgdir/usr/bin/et1"
+  [[ -x "$pkgdir/usr/bin/et1" ]]
+  cmp "$work_dir/scripts/et-completion.bash" "$pkgdir/usr/share/bash-completion/completions/et"
+  [[ "$(readlink "$pkgdir/usr/share/bash-completion/completions/et1")" == et ]]
+  [[ "$(readlink "$pkgdir/usr/share/bash-completion/completions/etctl")" == et ]]
+  cmp "$work_dir/scripts/et-completion.zsh" "$pkgdir/usr/share/zsh/site-functions/_et"
+  for role in etctl etserver etterminal htm htmd; do
     [[ "$(readlink "$pkgdir/usr/bin/$role")" == et ]]
   done
   "$pkgdir/usr/bin/etserver" --help | grep -Fq '/etc/et.cfg'
@@ -112,6 +143,14 @@ cp "$name/et" "$name/etserver"
 tar -czf "$archive" "$name"
 if bash scripts/check-release-archive.sh "$archive" "$target"; then
   echo 'Copied role binary was accepted' >&2
+  exit 1
+fi
+rm "$name/etserver"
+ln -s et "$name/etserver"
+rm "$name/et1"
+tar -czf "$archive" "$name"
+if bash scripts/check-release-archive.sh "$archive" "$target"; then
+  echo 'Missing et1 wrapper was accepted' >&2
   exit 1
 fi
 echo 'Release archive and AUR staging QA passed'

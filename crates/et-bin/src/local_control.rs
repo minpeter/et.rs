@@ -115,8 +115,11 @@ impl Control {
     ) -> io::Result<(Vec<u8>, Action)> {
         let (code, body, action) = match opcode {
             1 | 7 => {
-                self.transcript.append(b'>', if opcode == 7 { b"<secret>" } else { payload });
-                self.activity = now();
+                if !payload.is_empty() {
+                    self.transcript
+                        .append(b'>', if opcode == 7 { b"<secret>" } else { payload });
+                    self.activity = now();
+                }
                 (64, Vec::new(), Action::Input(payload.to_vec()))
             }
             2 => {
@@ -138,15 +141,64 @@ impl Control {
     }
 }
 
-pub fn control_dir() -> io::Result<PathBuf> {
+pub fn control_dir_path() -> io::Result<PathBuf> {
     let home = std::env::var_os("HOME")
         .filter(|home| !home.is_empty())
         .ok_or_else(|| invalid("HOME is not set"))?;
-    let root = PathBuf::from(home).join(".et");
-    crate::local_ipc::private_dir(&root)?;
-    let directory = root.join("control");
+    Ok(PathBuf::from(home).join(".et").join("control"))
+}
+
+pub fn control_dir() -> io::Result<PathBuf> {
+    let directory = control_dir_path()?;
+    if let Some(root) = directory.parent() {
+        crate::local_ipc::private_dir(root)?;
+    }
     crate::local_ipc::private_dir(&directory)?;
     Ok(directory)
+}
+
+pub fn list_session_names() -> Vec<String> {
+    let Ok(directory) = control_dir_path() else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(&directory) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if let Some(stem) = name.strip_suffix(".sock") {
+            if !stem.is_empty() {
+                names.push(stem.to_owned());
+            }
+        }
+    }
+    names.sort();
+    names
+}
+
+pub fn read_tombstone(name: &str) -> Option<String> {
+    if !valid_name(name) {
+        return None;
+    }
+    let path = control_dir_path().ok()?.join(format!("{name}.gone"));
+    let contents = std::fs::read_to_string(path).ok()?;
+    let line = contents.lines().next()?;
+    let (when_raw, reason) = line.split_once(' ')?;
+    let when: i64 = when_raw.parse().ok()?;
+    let reason = reason.trim();
+    if reason.is_empty() {
+        return None;
+    }
+    let age = (now() as i64).saturating_sub(when);
+    if age < 0 {
+        Some(reason.to_owned())
+    } else {
+        Some(format!("{reason} ({age}s ago)"))
+    }
 }
 pub fn valid_name(name: &str) -> bool {
     !name.is_empty()

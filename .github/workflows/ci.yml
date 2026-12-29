@@ -106,6 +106,7 @@ jobs:
         run: >-
           cargo test -p et
           --test agent_forward_end_to_end
+          --test etctl_end_to_end
           --test htm_runtime
           --test local_control_mux
           --test reconnect_end_to_end

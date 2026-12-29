@@ -36,9 +36,10 @@ to an already running server (`enable --now` alone does not restart it).
 brew install minpeter/tap/et-rs
 ```
 
-Installs `et` plus the `etserver`, `etterminal`, `htm`, and `htmd` role symlinks. The formula
-conflicts with the upstream `et` formula — et.rs is a drop-in replacement, so uninstall one before
-installing the other. Upgrade later with `brew upgrade et-rs`.
+Installs `et`, `et1`, the `etctl`, `etserver`, `etterminal`, `htm`, and `htmd` role symlinks, and
+bash/zsh shell completions. The formula conflicts with the upstream `et` formula — et.rs is a
+drop-in replacement, so uninstall one before installing the other. Upgrade later with
+`brew upgrade et-rs`.
 
 ### AUR (Arch Linux)
 
@@ -48,8 +49,9 @@ yay -S et-rs-bin
 paru -S et-rs-bin
 ```
 
-Installs the prebuilt release binary (x86_64, aarch64) with the role symlinks. Conflicts with the
-`eternal-terminal` package for the same drop-in-replacement reason.
+Installs the prebuilt release binary (x86_64, aarch64) with `et1`, the role symlinks (including
+`etctl`), and bash/zsh shell completions. Conflicts with the `eternal-terminal` package for the same
+drop-in-replacement reason.
 Also installs `/etc/et.cfg` (preserving local edits on upgrades) and `et.service`.
 Enable the server explicitly with `sudo systemctl enable --now et`.
 
@@ -57,15 +59,17 @@ Enable the server explicitly with `sudo systemctl enable --now et`.
 
 Every [release](https://github.com/minpeter/et.rs/releases) ships archives (with `.sha256`
 checksums) for Linux (gnu/musl, x86_64/aarch64), macOS (x86_64/aarch64), and Windows (x86_64).
-The tarballs already contain the role symlinks. Linux tarballs also contain
-`etc/et.cfg` and `systemctl/et.service`; extract first rather than unpacking all files into `bin`:
+Unix tarballs contain `et`, the `et1` wrapper, the role symlinks, and `completions/`. Linux
+tarballs also contain `etc/et.cfg` and `systemctl/et.service`; extract first rather than unpacking
+all files into `bin`. Windows zips contain `et.exe` and `et1.cmd`:
 
 ```sh
 curl -LO "https://github.com/minpeter/et.rs/releases/latest/download/et-VERSION-TARGET.tar.gz"
 tar -xzf et-VERSION-TARGET.tar.gz
 cd et-VERSION-TARGET
 sudo install -m755 et /usr/local/bin/et
-for role in etserver etterminal htm htmd; do
+sudo install -m755 et1 /usr/local/bin/et1
+for role in etctl etserver etterminal htm htmd; do
   sudo ln -sf et "/usr/local/bin/$role"
 done
 ```
@@ -112,13 +116,14 @@ subcommand:
 | Upstream binary | et.rs invocation                 | Windows |
 | --------------- | -------------------------------- | ------- |
 | `et`            | `et <host>` / `et client <host>` | yes     |
+| `etctl`         | `etctl <cmd>` / `et etctl <cmd>` | no      |
 | `etserver`      | `etserver` / `et server`         | yes     |
 | `etterminal`    | `etterminal` / `et terminal`     | yes     |
 | `htm`           | `htm` / `et htm`                 | yes     |
 | `htmd`          | `htmd` / `et htmd`               | yes     |
 
 ```sh
-ln -s et etserver && ln -s et etterminal && ln -s et htm && ln -s et htmd
+ln -s et etctl && ln -s et etserver && ln -s et etterminal && ln -s et htm && ln -s et htmd
 ```
 
 ## Usage
@@ -276,6 +281,75 @@ Raw `-T` passengers are rejected too; independent OpenSSH mux clients must reque
 a PTY (`-tt`). `ControlPersist` retains a live shared shell, not one that has
 already exited remotely. Local socket paths require private owner-only directories;
 user-controlled symlink ancestors are rejected.
+
+### Programmatic control (`etctl`, Unix)
+
+`etctl` drives backgrounded `et --ctl` sessions by name (under `~/.et/control/<name>.sock`) or
+explicit socket path from scripts and automation:
+
+```sh
+etctl open    main user@host            # idempotent; merges optional --command into setup
+etctl run     main 'uname -a'           # verbatim output + real exit code
+etctl read    main --strip              # retained scrollback (non-destructive; --cursor N)
+etctl expect  main 'Password:'          # wait for a regex (or --exact literal)
+etctl writeln main --secret             # inject hidden line (redacted in sniff)
+etctl key     main eof                  # send Ctrl-D (or arrows, f1-f12, interrupt, ...)
+etctl wait    main --idle 0.5           # wait until output goes quiet
+etctl sniff   main --tail --follow      # tap sent/received byte exchange
+etctl observe main                      # live read-only view (Ctrl-C / Ctrl-] to detach)
+etctl attach  main                      # interactive attach (Ctrl-] to detach)
+etctl sessions                          # list control sessions + saved no-control sessions
+etctl info    main                      # status, host, link state, size, cursors
+etctl gc      --idle 8h                 # clean dead sockets and idle sessions (30m, 6h, 2d, 1w)
+etctl kill    main --wait               # force-stop local daemon and wait until gone
+```
+
+`etctl open` stamps the remote shell with `ETCTL_SESSION=<name>`, disables `!` history expansion,
+and emits an `ETCTL_EC=$status` handshake so `etctl run` detects the cleanest framing without an
+extra probe and caches it in `~/.et/control/<name>.framing`:
+
+- **Bracketed paste + OSC 133** when the prompt supports both (bare command in scrollback, linear
+  OSC 133 `C`/`D` boundary and exit-code extraction, plus continuation-prompt guard and recovery).
+- **Eval here-doc + OSC 133** when OSC 133 is present without bracketed paste.
+- **Bracketed paste or eval here-doc + echo markers** as the fallback (`--framing=auto|osc133|mark`).
+
+Run `etctl --help`, `etctl <verb> --help`, or `etctl --version` for full usage. `etctl` and `--ctl`
+are Unix-only.
+
+### VS Code and Cursor (Remote-SSH)
+
+Release archives, Homebrew, and AUR package `et1` on Unix (and `et1.cmd` in Windows release zips)
+next to `et`. It runs `et --close-on-hangup --disconnect-timeout=10080 "$@"` (keeping the remote
+session through a one-week disconnect and closing it when the editor hangs up). Point Remote-SSH
+at `et1` (find the path with `command -v et1` on Unix, or `et1.cmd` on Windows):
+
+```json
+{
+  "remote.SSH.path": "/usr/local/bin/et1",
+  "remote.SSH.useLocalServer": false,
+  "remote.SSH.reconnectionGraceTime": 604800
+}
+```
+
+- VS Code requires `"remote.SSH.useLocalServer": false` so it does not kill the ET client after a
+  brief drop; `"remote.SSH.reconnectionGraceTime"` (seconds) sets how long the remote VS Code server
+  keeps window state.
+- For Cursor, set `"remote.SSH.path"` to `et1` and optionally tune `"remote.SSH.serverShutdownTimeout"`.
+- Both ends need `-T` (`--no-pty`) and `et --disconnect-timeout` support, and key-based SSH auth
+  must work without a password prompt. Note: et.rs tests the `et1` wrapper, `-T` EOF handling, and
+  per-session disconnect timeouts in CI, not an actual VS Code/Cursor sleep cycle.
+
+### Shell completions
+
+Homebrew and AUR install bash and zsh completions for `et`, `et1`, and `etctl` automatically. From a
+release tarball or source checkout (`scripts/`), install or source:
+
+```sh
+# bash
+source completions/et-completion.bash
+# zsh (copy to a directory on $fpath as _et, then run compinit)
+cp completions/et-completion.zsh ~/.zsh/completions/_et
+```
 
 ### Connecting to a Windows host
 

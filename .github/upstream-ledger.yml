@@ -363,7 +363,7 @@ commits:
     date: "2026-09-25"
     kind: protocol
     status: ported
-    note: "#858 InitialPayload.disconnect_timeout_seconds field 8 (0 = no timeout). etserver and etterminal honor the per-session override. et.rs flowcontrol moved to InitialPayload field 9. The et1 wrapper script is not packaged. PROTOCOL_VERSION stays 6."
+    note: "#858 InitialPayload.disconnect_timeout_seconds field 8 (0 = no timeout). etserver and etterminal honor the per-session override. et.rs flowcontrol moved off field 8 (now field 1000). scripts/et1 and scripts/et1.cmd are packaged in release archives, Homebrew, and AUR. PROTOCOL_VERSION stays 6."
     et_pr: 858
   - sha: a4bed0cfabe64cc307bc0afb63c6512e4e85d4e8
     date: "2026-09-25"
@@ -470,14 +470,14 @@ commits:
   - sha: 5129342ef5ce3185125d907b95ad6d15a36b1cb6
     date: "2026-10-02"
     kind: docs
-    status: skip
-    note: "#876 README-only VS Code/Cursor Remote-SSH setup for upstream et1. et.rs does not package et1 and does not claim an actual editor sleep-cycle test; do not copy upstream's installed-wrapper claim. No runtime or wire change."
+    status: ported
+    note: "#876 README documents VS Code and Cursor Remote-SSH setup with packaged et1/et1.cmd while keeping the explicit note that CI tests the wrappers and -T/timeout paths rather than an actual editor sleep cycle. PROTOCOL_VERSION stays 6."
     et_pr: 876
   - sha: b2adbfd1846ddf0448a73a37f14d65b3a1a8ec3e
     date: "2026-10-05"
     kind: product
-    status: skip
-    note: "#820 etctl client CLI drives local et --ctl Unix sockets (ControlProtocol IPC, same class as #819). et.rs already has that control surface; no wire, auth, crypto, or server change. TerminalClientMain.cpp is help-text only. PROTOCOL_VERSION stays 6."
+    status: ported
+    note: "#820 etctl client CLI ported as busybox role (etctl / et etctl) driving local Unix et --ctl sockets: open, kill, run (framing auto-detect/cache, OSC 133, continuation guard including #931 fixes), read, expect, write, writeln --secret, key, wait, resize, sniff, observe, attach, sessions, info, and gc (--idle via OpenSSH time strings). Windows returns unsupported. PROTOCOL_VERSION stays 6."
     et_pr: 820
   - sha: 8f667391875832fb5f7035936eb51e08da679bc0
     date: "2026-10-07"
@@ -643,8 +643,8 @@ commits:
   - sha: ed6067e5a39c66fdce61f302ba15bf429957581d
     date: "2026-10-10"
     kind: product
-    status: skip
-    note: "#895 linear OSC 133 prompt-mark scan. et.rs has no OSC 133 / etctl prompt parser. PROTOCOL_VERSION stays 6."
+    status: ported
+    note: "#895 linear OSC 133 prompt-mark scan ported in crates/et-bin/src/etctl_osc133.rs for etctl run (linear-time byte scan, safe against hostile CSI/OSC output). PROTOCOL_VERSION stays 6."
     et_pr: 895
   - sha: d5025c2df0176981e5eb6a69603378970a218a9e
     date: "2026-10-12"
@@ -656,7 +656,7 @@ commits:
     date: "2026-10-12"
     kind: product
     status: ported
-    note: "Merge #895. The tmux control prelude is ported. OSC scanning is skipped because et.rs has no OSC 133 parser. PROTOCOL_VERSION stays 6."
+    note: "Merge #895. Both the iterative tmux control prelude and the linear OSC 133 prompt-mark scanner (etctl_osc133.rs) are ported. PROTOCOL_VERSION stays 6."
     et_pr: 895
   - sha: e02aefa2301a9544fe7a40564e612dcf122291e1
     date: "2026-10-12"
@@ -1183,8 +1183,8 @@ commits:
   - sha: ac4179911e8c7e329f28d759122271ebab6584e5
     date: "2026-12-01"
     kind: product
-    status: skip
-    note: "#929 parse OpenSSH time strings (time[s|m|h|d|w]) for ControlPersist, ConnectTimeout, ServerAliveInterval, and etctl gc --idle. et.rs already equivalent: ControlPersist::from_str (crates/et-cli/src/client.rs parse_time_seconds) already parses compound w/d/h/m/s and bare-second OpenSSH time strings with checked u64 overflow and rejects negative/empty/trailing tokens; ServerAliveInterval and ConnectTimeout are resolved by system OpenSSH ssh -G / ssh; et.rs has no etctl binary (see #820). PROTOCOL_VERSION stays 6."
+    status: ported
+    note: "#929 parse OpenSSH time strings (time[s|m|h|d|w]) for ControlPersist and etctl gc --idle via et_cli::client::parse_time_seconds (compound w/d/h/m/s and bare seconds with checked u64 overflow; ServerAliveInterval and ConnectTimeout remain resolved by system OpenSSH). PROTOCOL_VERSION stays 6."
     et_pr: 929
   - sha: fdf41f26b4991e1a71003b668104210c52e1512e
     date: "2026-11-16"
@@ -1195,8 +1195,8 @@ commits:
   - sha: d2d6f8d96534249e1abfdf7b59fb523ac37b8463
     date: "2026-11-16"
     kind: ci
-    status: skip
-    note: "#925 CMake installs et1.cmd only on Windows. C++ packaging only; et.rs does not package et1. PROTOCOL_VERSION stays 6."
+    status: ported
+    note: "#925 scripts/package-release.sh packages scripts/et1.cmd into Windows release zips (and scripts/et1 into Unix tarballs, Homebrew, and AUR). PROTOCOL_VERSION stays 6."
     et_pr: 925
   - sha: d530064bef9a011f3df994d48bc1b5064c79a362
     date: "2026-11-16"
@@ -1267,8 +1267,8 @@ commits:
   - sha: 3fc0d7597fe58b6cdda873917c9f7f8bc81339d1
     date: "2026-12-08"
     kind: product
-    status: skip
-    note: "#931 etctl run slow-start parked detection in EtctlMain.cpp. et.rs does not ship etctl (same skip as #820/#929). PROTOCOL_VERSION stays 6."
+    status: ported
+    note: "#931 etctl run slow-start framing detection wait, conclusive-only framing cache write, and continuation-prompt parked guard ported in crates/et-bin/src/etctl_run.rs and crates/et-bin/src/etctl_run_guard.rs. Tests: etctl_run_guard::tests::*, etctl_end_to_end::etctl_osc133_framings_and_issue_931_regressions. PROTOCOL_VERSION stays 6."
     et_pr: 931
   - sha: 0f0b5421d9534c105564de7601a61594641cd124
     date: "2026-12-08"

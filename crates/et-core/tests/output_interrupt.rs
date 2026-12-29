@@ -372,9 +372,18 @@ fn keeps_plain_output_in_order_under_a_stale_tmux_cc_latch() {
     queue.push(terminal(b"%end 1 1 0\n")).unwrap();
     assert!(queue.pop().is_some());
 
-    queue.push(terminal(&log[..40])).unwrap();
-    queue.push(terminal(&log[40..])).unwrap();
-    assert_eq!(drain(&mut queue), log);
+    // Push past `FLUSH_THRESHOLD` (64 KiB) so `promote_terminal_control`
+    // actually runs on the queued backlog and verifies that `%done` / blank
+    // lines are not reordered ahead of plain output.
+    let flood = format!(
+        "     Running unittests src/lib.rs\n\nrunning 2 tests\n{}\ntest a ... ok\n%done\n\ntest result: ok\n\n     Running tests/it.rs\n",
+        "x".repeat(70 * 1024)
+    );
+    assert!(flood.len() > et_core::output_interrupt::FLUSH_THRESHOLD);
+    let split = 40 * 1024;
+    queue.push(terminal(&flood.as_bytes()[..split])).unwrap();
+    queue.push(terminal(&flood.as_bytes()[split..])).unwrap();
+    assert_eq!(drain(&mut queue), flood.as_bytes());
 }
 
 #[test]

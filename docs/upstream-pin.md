@@ -1799,13 +1799,17 @@ Thirteen commits after [`559a381`](https://github.com/MisterTea/EternalTerminal/
   `no_pty`, while `run_jumphost` in `crates/et-server/src/runtime_handler.rs`
   created `ActiveSession::new` without passing `payload.no_pty`; ported via
   `ActiveSession::new_with_pipe(..., payload.no_pty.unwrap_or(false))` and
-  pinned by `pipe_mode_jumphost_preserves_output_on_binary_interrupt_bytes`.
+  pinned end-to-end through `run_jumphost` + `BridgeMode::Jumphost` by
+  `runtime_recovery_test::pipe_mode_jumphost_preserves_output_on_binary_interrupt_bytes`.
   `b415279` (client diagnostics to stderr) is already equivalent in
   `crates/et-bin/src/client.rs` (`eprintln!`) and `crates/et-cli/src/logging.rs`.
 - **#946** (`7e61e28`, ported; `ed08121`, skip; merge `a0fb11b`):
   `BackedWriter` in `crates/et-core/src/backed_writer.rs` now charges
-  `PACKET_OVERHEAD_BYTES` per queued packet so tiny-packet floods cannot exceed
-  the memory bound via allocator/header metadata (`backup_size_accounts_for_per_packet_overhead`),
+  `PACKET_OVERHEAD_BYTES` per queued packet consistently across `backup_size`,
+  `disconnected_bytes`, `reserve_write`, and `has_capacity` so tiny-packet
+  floods cannot exceed the memory bound via allocator/header metadata
+  (`backup_size_accounts_for_per_packet_overhead`,
+  `has_capacity_matches_reserve_write_at_disconnect_buffer_boundary`),
   and `HandlerExitGuard` + `LifecycleEvent::HandlerFinished` +
   `HandlerThreads::reap` (`crates/et-server/src/runtime_state.rs`,
   `runtime_lifecycle.rs`, `runtime_accept.rs`, `runtime.rs`) reap finished
@@ -1823,10 +1827,12 @@ Thirteen commits after [`559a381`](https://github.com/MisterTea/EternalTerminal/
   alongside a readable TTY `stdout` (macOS `/dev/tty` behavior), the terminal
   loop duplicates `stdout` via `rustix::io::dup` (preserving
   `#![forbid(unsafe_code)]`) as the polled input descriptor, reconnect backoff
-  polls `stdout` (and preserves its sleep delay on non-`IN` revents), and the
-  loop treats `PollFlags::NVAL` as non-spinning input termination. Scope guards
-  are pinned by
-  `client_terminal_loop_tests::stdin_pollnval_fallback_requires_readable_tty_stdout`
+  polls `stdout` (and sleeps remaining deadline on non-`IN`, EOF, or read/poll
+  errors), and the loop disables stdin polling on `PollFlags::NVAL` without
+  ending the session early when stdout is not a readable TTY (`local_session.rs`
+  mux/control input is outside this port's scope). Scope guards are pinned by
+  `client_terminal_loop_tests::stdin_pollnval_fallback_requires_readable_tty_stdout`,
+  `client_terminal_loop_tests::stdin_pollnval_on_terminal_disables_polling_without_ending_session`,
   and `client::tests::reconnect_wait_sleeps_delay_when_input_closes`
   (not executed on macOS in this Linux verification).
 - **#931** (`3fc0d75`, skip): `EtctlMain.cpp` (`etctl run`) only; et.rs does not

@@ -125,7 +125,7 @@ pub(crate) fn run(
             if !is_ready {
                 return true;
             }
-            match accept_ready(listener, &core, &lifecycle_sender) {
+            match accept_ready(listener, &core, &lifecycle_sender, &mut first_error) {
                 Ok(()) => true,
                 Err(error) => {
                     // Like the dedicated accept thread it replaces: a failed
@@ -259,6 +259,7 @@ fn accept_ready(
     listener: &TcpListener,
     core: &Arc<RuntimeCore>,
     lifecycle: &LifecycleSender,
+    first_error: &mut Option<RuntimeError>,
 ) -> Result<(), RuntimeError> {
     loop {
         match listener.accept() {
@@ -308,7 +309,22 @@ fn accept_ready(
                         runtime_handler::handle(stream, worker_core, guard, pre_auth_guard)
                     });
                 match worker {
-                    Ok(worker) => core.handlers.push(worker)?,
+                    Ok(worker) => {
+                        if let Err(error) = core.handlers.push(worker) {
+                            match error {
+                                RuntimeError::WorkerPanicked(_) => {
+                                    // Record the panic for shutdown reporting,
+                                    // matching `LifecycleEvent::HandlerFinished`,
+                                    // without stopping the live TCP listener.
+                                    crate::diag::info(format!(
+                                        "reaped panicked session handler: {error}"
+                                    ));
+                                    first_error.get_or_insert(error);
+                                }
+                                other => return Err(other),
+                            }
+                        }
+                    }
                     Err(error) => {
                         // The closure is dropped here, releasing its socket and
                         // admission permit. Keep the listener supervised and

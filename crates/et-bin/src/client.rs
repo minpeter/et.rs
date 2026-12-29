@@ -730,6 +730,12 @@ fn wait_for_interrupt(
 
     const CTRL_C: u8 = 0x03;
     let deadline = std::time::Instant::now() + delay;
+    let sleep_remaining = || {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if !left.is_zero() {
+            std::thread::sleep(left);
+        }
+    };
     loop {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
@@ -743,7 +749,7 @@ fn wait_for_interrupt(
             Ok(0) => return false,
             Ok(_) => {
                 if !descriptors[0].revents().contains(PollFlags::IN) {
-                    std::thread::sleep(remaining);
+                    sleep_remaining();
                     return false;
                 }
                 // Read the descriptor directly: bytes left in std's stdin
@@ -752,16 +758,23 @@ fn wait_for_interrupt(
                 match rustix::io::read(stdin.as_fd(), &mut bytes) {
                     // EOF: stdin is gone, nothing to poll for any more.
                     Ok(0) => {
-                        std::thread::sleep(remaining);
+                        sleep_remaining();
                         return false;
                     }
                     Ok(count) if bytes[..count].contains(&CTRL_C) => return true,
                     Ok(count) => input.keep(&bytes[..count]),
-                    Err(_) => return false,
+                    Err(error) if error == rustix::io::Errno::INTR => {}
+                    Err(_) => {
+                        sleep_remaining();
+                        return false;
+                    }
                 }
             }
             Err(error) if error == rustix::io::Errno::INTR => {}
-            Err(_) => return false,
+            Err(_) => {
+                sleep_remaining();
+                return false;
+            }
         }
     }
 }
@@ -1355,6 +1368,18 @@ mod tests {
         let start = std::time::Instant::now();
         assert!(!wait_for_interrupt(
             &reader,
+            Duration::from_millis(40),
+            &input
+        ));
+        assert!(start.elapsed() >= Duration::from_millis(25));
+
+        // Write-only pipe end with closed reader yields POLLERR/EBADF;
+        // reconnect backoff must still sleep instead of tight-looping.
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let start = std::time::Instant::now();
+        assert!(!wait_for_interrupt(
+            &writer,
             Duration::from_millis(40),
             &input
         ));

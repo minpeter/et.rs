@@ -897,3 +897,131 @@ fn finished_session_handler_is_reaped_on_idle_runtime() {
     assert_eq!(runtime.core.handlers.len(), 0);
     runtime.shutdown().unwrap();
 }
+
+#[test]
+fn pipe_mode_jumphost_preserves_output_on_binary_interrupt_bytes() {
+    // Upstream #944: in -T/-W pipe mode (`no_pty = true`), `run_jumphost`
+    // must wire `ActiveSession::new_with_pipe(..., true)` so binary stdin
+    // containing 0x03/0x1a/0x1c never flushes queued output through
+    // `BridgeMode::Jumphost`.
+    let directory = TestDirectory::new();
+    let router_path = select_router_path_for(
+        rustix::process::getuid().as_raw(),
+        Some(&directory.socket()),
+        None,
+        None,
+    )
+    .unwrap();
+    let mut runtime = Runtime::start(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, router_path).unwrap();
+    let address = runtime.tcp_addresses()[0];
+    let mut terminal = register(&directory.socket(), &runtime.handle());
+    terminal.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let (stream, response) = handshake(address);
+    assert_eq!(response.status, Some(ConnectStatus::NewClient as i32));
+    let mut client = Connection::new_client(stream, &passkey_to_key(KEY).unwrap());
+    client.set_io_timeout(Some(TIMEOUT)).unwrap();
+
+    let payload = InitialPayload {
+        jumphost: Some(true),
+        reversetunnels: Vec::new(),
+        environmentvariables: HashMap::new(),
+        flowcontrol: None,
+        no_pty: Some(true),
+        command: None,
+        supports_exit_status: None,
+        no_shell: None,
+        disconnect_timeout_seconds: None,
+        x11: None,
+    };
+    client.write_packet(253, &payload.encode_to_vec()).unwrap();
+    let initial = client.read_packet().unwrap();
+    assert_eq!(
+        InitialResponse::decode(initial.payload()).unwrap().error,
+        None
+    );
+    let init = read_local_packet(&mut terminal).unwrap();
+    assert_eq!(init.header(), TerminalPacketType::JumphostInit as u8);
+    assert_eq!(
+        InitialPayload::decode(init.payload()).unwrap().no_pty,
+        Some(true)
+    );
+
+    let deadline = Instant::now() + ACTIVATION_TIMEOUT;
+    let session = loop {
+        if let Some(session) = runtime.core.sessions.active(ID).unwrap() {
+            break session;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "jumphost session never became active"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    };
+
+    // Hold output deterministically via recovery admission so the jumphost
+    // bridge queues > 64 KiB (FLUSH_THRESHOLD) before binary interrupt bytes
+    // arrive from the client.
+    let permit = session.try_begin_recover().unwrap();
+    let payload_bytes = vec![b'B'; 128 * 1024];
+    for chunk in payload_bytes.chunks(16 * 1024) {
+        let packet = Packet::new(
+            TerminalPacketType::TerminalBuffer as u8,
+            TerminalBuffer {
+                buffer: Some(chunk.to_vec()),
+                is_stderr: None,
+            }
+            .encode_to_vec(),
+        );
+        write_local_packet(&mut terminal, &packet).unwrap();
+    }
+    let fill_deadline = Instant::now() + TIMEOUT;
+    while session.can_buffer_write(160 * 1024).unwrap() {
+        assert!(
+            Instant::now() < fill_deadline,
+            "jumphost bridge never queued output above FLUSH_THRESHOLD"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let binary_stdin = Packet::new(
+        TerminalPacketType::TerminalBuffer as u8,
+        TerminalBuffer {
+            buffer: Some(b"\x03\x1a\x1c".to_vec()),
+            is_stderr: None,
+        }
+        .encode_to_vec(),
+    );
+    client
+        .write_packet(binary_stdin.header(), binary_stdin.payload())
+        .unwrap();
+    let relayed_stdin = read_local_packet(&mut terminal).unwrap();
+    assert_eq!(relayed_stdin, binary_stdin);
+
+    let trailer = Packet::new(
+        TerminalPacketType::TerminalBuffer as u8,
+        TerminalBuffer {
+            buffer: Some(b"END_BINARY".to_vec()),
+            is_stderr: None,
+        }
+        .encode_to_vec(),
+    );
+    write_local_packet(&mut terminal, &trailer).unwrap();
+    drop(permit);
+
+    let mut received = Vec::new();
+    while !received.ends_with(b"END_BINARY") {
+        let packet = client.read_packet().unwrap();
+        assert_eq!(packet.header(), TerminalPacketType::TerminalBuffer as u8);
+        let decoded = TerminalBuffer::decode(packet.payload())
+            .unwrap()
+            .buffer
+            .unwrap();
+        received.extend_from_slice(&decoded);
+    }
+
+    let mut expected = payload_bytes;
+    expected.extend_from_slice(b"END_BINARY");
+    assert_eq!(received, expected);
+    drop(terminal);
+    runtime.shutdown().unwrap();
+}

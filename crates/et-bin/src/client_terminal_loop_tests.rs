@@ -1404,3 +1404,53 @@ fn stdin_pollnval_fallback_requires_readable_tty_stdout() {
         OFlags::WRONLY
     ));
 }
+
+#[test]
+fn stdin_pollnval_on_terminal_disables_polling_without_ending_session() {
+    // When stdin is a TTY (e.g. macOS `/dev/tty` with redirected stdout),
+    // POLLNVAL must stop polling stdin instead of terminating the session.
+    assert_eq!(
+        classify_stdin_poll_status(PollFlags::NVAL, true, false),
+        StdinPollAction::DisableInput { send_eof: false }
+    );
+    assert_eq!(
+        classify_stdin_poll_status(PollFlags::NVAL | PollFlags::HUP, true, false),
+        StdinPollAction::DisableInput { send_eof: false }
+    );
+    assert_eq!(
+        classify_stdin_poll_status(PollFlags::NVAL, true, true),
+        StdinPollAction::DisableInput { send_eof: true }
+    );
+    // `-T` (binary_stdio) on a hung-up TTY ends only remote input, not the session.
+    assert_eq!(
+        classify_stdin_poll_status(PollFlags::HUP, true, true),
+        StdinPollAction::DisableInput { send_eof: true }
+    );
+    // Interactive PTY hangup/error without POLLNVAL still closes the session.
+    assert_eq!(
+        classify_stdin_poll_status(PollFlags::HUP, true, false),
+        StdinPollAction::CloseSession
+    );
+    assert_eq!(
+        classify_stdin_poll_status(PollFlags::ERR, true, false),
+        StdinPollAction::CloseSession
+    );
+    // Non-TTY HUP/ERR/NVAL disables stdin polling without closing the session.
+    assert_eq!(
+        classify_stdin_poll_status(PollFlags::HUP, false, false),
+        StdinPollAction::DisableInput { send_eof: false }
+    );
+    assert_eq!(
+        classify_stdin_poll_status(PollFlags::HUP, false, true),
+        StdinPollAction::DisableInput { send_eof: true }
+    );
+    // Readable bytes (IN or IN|HUP) or idle revents keep polling.
+    assert_eq!(
+        classify_stdin_poll_status(PollFlags::IN | PollFlags::HUP, true, false),
+        StdinPollAction::KeepPolling
+    );
+    assert_eq!(
+        classify_stdin_poll_status(PollFlags::empty(), true, false),
+        StdinPollAction::KeepPolling
+    );
+}

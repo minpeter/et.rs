@@ -1086,10 +1086,9 @@ where
         // IN|HUP still owns unread pipe bytes, possibly more than one input
         // chunk. Drain those on later turns, servicing pending writes first.
         // Also stop polling on NVAL so an invalid/closed stdin never spins.
-        if !input.contains(PollFlags::IN)
-            && input.intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL)
-        {
-            if stdin_is_terminal {
+        match classify_stdin_poll_status(input, stdin_is_terminal, binary_stdio) {
+            StdinPollAction::KeepPolling => {}
+            StdinPollAction::CloseSession => {
                 finish_pending_recovering(
                     connection,
                     &mut reconnect,
@@ -1101,11 +1100,14 @@ where
                     .map_err(|error| terminal_io("stopping terminal output", error))?;
                 return Ok(remote_exit.finish_code());
             }
-            // Remove a closed pipe from poll to avoid a permanent HUP spin.
-            // Do not close the remote session or abandon a replay-owned frame;
-            // output, forwarding, recovery and keepalives still belong to it.
-            read_stdin = false;
-            input_eof_pending = binary_stdio;
+            StdinPollAction::DisableInput { send_eof } => {
+                // Remove a closed pipe, `-T` input, or unpollable (`POLLNVAL`)
+                // stdin from poll to avoid a permanent spin. Do not close the
+                // remote session or abandon a replay-owned frame; output,
+                // forwarding, recovery and keepalives still belong to it.
+                read_stdin = false;
+                input_eof_pending = send_eof;
+            }
         }
         let now = Instant::now();
         // Acknowledge by volume as well as probe on the idle deadline,
@@ -1149,6 +1151,41 @@ where
         }
         if producers_polled {
             local_turn = false;
+        }
+    }
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StdinPollAction {
+    KeepPolling,
+    DisableInput { send_eof: bool },
+    CloseSession,
+}
+
+/// Classify non-readable stdin poll status (`HUP` / `ERR` / `NVAL`).
+///
+/// `POLLNVAL` on a terminal stdin (such as macOS `/dev/tty` when stdout is not
+/// a readable TTY, EternalTerminal #947) and `-T` (`binary_stdio`) must stop
+/// polling stdin rather than terminating the session early and dropping remote
+/// output. Real terminal hangup/error in interactive PTY mode still closes the
+/// session.
+#[cfg(unix)]
+fn classify_stdin_poll_status(
+    revents: PollFlags,
+    stdin_is_terminal: bool,
+    binary_stdio: bool,
+) -> StdinPollAction {
+    if revents.contains(PollFlags::IN)
+        || !revents.intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL)
+    {
+        return StdinPollAction::KeepPolling;
+    }
+    if !binary_stdio && stdin_is_terminal && !revents.contains(PollFlags::NVAL) {
+        StdinPollAction::CloseSession
+    } else {
+        StdinPollAction::DisableInput {
+            send_eof: binary_stdio,
         }
     }
 }

@@ -1389,37 +1389,24 @@ fn etctl_council_round1_regressions() {
             Ok(acc)
         };
 
-        let collect_stty = |pair: portable_pty::PtyPair,
-                            rx: std::sync::mpsc::Receiver<Vec<u8>>,
-                            drainer: std::thread::JoinHandle<()>|
-         -> String {
-            while rx.try_recv().is_ok() {}
-            let mut stty_cmd = CommandBuilder::new("stty");
-            stty_cmd.arg("-a");
-            let mut stty_child = pair.slave.spawn_command(stty_cmd).unwrap();
-            drop(pair.slave);
-            let _ = stty_child.wait();
-            let mut out = Vec::new();
-            let deadline = Instant::now() + Duration::from_secs(3);
-            while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
-                match rx.recv_timeout(rem) {
-                    Ok(chunk) => out.extend_from_slice(&chunk),
-                    Err(_) => break,
-                }
-            }
-            drop(pair.master);
-            let _ = drainer.join();
-            String::from_utf8_lossy(&out).into_owned()
-        };
-
         // 7a. `writeln --secret` + Ctrl-C -> exits 130, restores ECHO, sends nothing.
         {
             let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+            let initial_flags = pair
+                .master
+                .get_termios()
+                .expect("initial PTY termios")
+                .local_flags;
+            assert!(
+                format!("{initial_flags:?}").contains("ECHO"),
+                "expected ECHO enabled initially: {initial_flags:?}"
+            );
             let mut cmd = CommandBuilder::new(&etctl);
             cmd.args(["writeln", "ptysec", "--secret"]);
             cmd.env("HOME", &root);
             let mut child = pair.slave.spawn_command(cmd).unwrap();
             let (out_rx, drainer) = spawn_pty_drainer(&pair);
+            drop(pair.slave);
             wait_marker(&out_rx, b"input (hidden):", Duration::from_secs(3))
                 .expect("secret prompt did not appear");
             let mut writer = pair.master.take_writer().unwrap();
@@ -1443,16 +1430,19 @@ fn etctl_council_round1_regressions() {
                 "cancelled secret prompt transmitted bytes: {:?}",
                 mock.writes()
             );
+            let final_flags = pair
+                .master
+                .get_termios()
+                .expect("final PTY termios")
+                .local_flags;
+            assert_eq!(
+                final_flags, initial_flags,
+                "ECHO/local_flags not restored after Ctrl-C (before={initial_flags:?}, after={final_flags:?})"
+            );
             drop(writer);
-            let stty = collect_stty(pair, out_rx, drainer);
-            assert!(
-                stty.split_whitespace().any(|t| t == "echo"),
-                "ECHO was not restored after Ctrl-C: {stty}"
-            );
-            assert!(
-                !stty.split_whitespace().any(|t| t == "-echo"),
-                "ECHO stayed disabled after Ctrl-C: {stty}"
-            );
+            drop(out_rx);
+            drop(pair.master);
+            let _ = drainer.join();
 
             // Closed stdin (`<&-`) must fail with a read error instead of sending `\n`.
             let closed_out = run_cmd(
@@ -1514,11 +1504,21 @@ fn etctl_council_round1_regressions() {
         // 7c. `attach` + SIGTERM -> exits 143 and restores canonical mode (`icanon`).
         {
             let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+            let initial_flags = pair
+                .master
+                .get_termios()
+                .expect("initial PTY termios")
+                .local_flags;
+            assert!(
+                format!("{initial_flags:?}").contains("ICANON"),
+                "expected ICANON enabled initially: {initial_flags:?}"
+            );
             let mut cmd = CommandBuilder::new(&etctl);
             cmd.args(["attach", "ptysec", "--no-resize"]);
             cmd.env("HOME", &root);
             let mut child = pair.slave.spawn_command(cmd).unwrap();
             let (out_rx, drainer) = spawn_pty_drainer(&pair);
+            drop(pair.slave);
             wait_marker(&out_rx, b"etctl attach", Duration::from_secs(3))
                 .expect("attach banner did not appear");
             let pid = child.process_id().expect("child pid") as i32;
@@ -1533,15 +1533,18 @@ fn etctl_council_round1_regressions() {
                 std::thread::sleep(Duration::from_millis(20));
             };
             assert_eq!(status.exit_code(), 143);
-            let stty = collect_stty(pair, out_rx, drainer);
-            assert!(
-                stty.split_whitespace().any(|t| t == "icanon"),
-                "PTY did not restore canonical mode after SIGTERM: {stty}"
+            let final_flags = pair
+                .master
+                .get_termios()
+                .expect("final PTY termios")
+                .local_flags;
+            assert_eq!(
+                final_flags, initial_flags,
+                "PTY local_flags not restored after SIGTERM (before={initial_flags:?}, after={final_flags:?})"
             );
-            assert!(
-                !stty.split_whitespace().any(|t| t == "-icanon"),
-                "PTY left in raw mode after SIGTERM: {stty}"
-            );
+            drop(out_rx);
+            drop(pair.master);
+            let _ = drainer.join();
         }
     }
 

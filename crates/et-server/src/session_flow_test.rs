@@ -1143,3 +1143,208 @@ fn connected_default_output_stops_terminal_reads_long_before_the_lane_is_full() 
     // And: a single packet larger than the read-ahead is still admitted.
     flow.enqueue(terminal_output(512 * 1024)).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn output_pump_batches_non_interruptible_packets_and_hands_back_partial_batch_on_drop() {
+    let (server, mut client) = bounded_connection_pair();
+    client.set_io_timeout(Some(TEST_TIMEOUT)).unwrap();
+    let (terminal, _terminal_peer) = et_net::local::wake_pair().unwrap();
+    let session = Arc::new(ActiveSession::new(server, &terminal, None).unwrap());
+    session
+        .connection
+        .lock()
+        .unwrap()
+        .shrink_transport_window_for_tests(4 * 1024)
+        .unwrap();
+    session.start_output();
+
+    // Enqueue 8 forwarding frames (~320 KiB total > 64 KiB bounded TCP window)
+    // through the bridge path so OutputPump coalesces them into a vectored batch.
+    let packets: Vec<et_core::packet::Packet> = (0u8..8)
+        .map(|idx| {
+            et_core::packet::Packet::new(
+                et_core::proto::TerminalPacketType::PortForwardData as u8,
+                vec![idx + 1; 40 * 1024],
+            )
+        })
+        .collect();
+    for packet in &packets {
+        session.send_bridge_packet_owned(packet.clone()).unwrap();
+    }
+
+    let mut output = OutputPump::new(&session);
+    assert!(
+        output.run(true).deadline.is_some(),
+        "batched forwarding frames must wait under bounded TCP window"
+    );
+    // Multiple frames were sequenced together in one batch (more than 1).
+    assert!(session.connection.lock().unwrap().writer_sequence() > 1);
+
+    // Dropping the pump hands the partial batch back to graceful drain.
+    drop(output);
+    let expected = packets.clone();
+    let reader = thread::spawn(move || {
+        let mut received = Vec::with_capacity(expected.len());
+        for _ in 0..expected.len() {
+            received.push(client.read_packet().unwrap());
+        }
+        received
+    });
+    session.stop_output(true).unwrap();
+    assert_eq!(reader.join().unwrap(), packets);
+}
+
+#[cfg(unix)]
+#[test]
+fn output_pump_direct_slice_delivers_falls_back_when_queued_and_finishes_pending_on_drop() {
+    use super::DirectSendOutcome;
+
+    let (server, mut client) = bounded_connection_pair();
+    client.set_io_timeout(Some(TEST_TIMEOUT)).unwrap();
+    let (terminal, _terminal_peer) = et_net::local::wake_pair().unwrap();
+    let session = Arc::new(ActiveSession::new(server, &terminal, None).unwrap());
+    session.start_output();
+    let mut output = OutputPump::new(&session);
+
+    // 1. Direct delivery when the queue is empty.
+    let header = et_core::proto::TerminalPacketType::PortForwardData as u8;
+    assert!(matches!(
+        output
+            .try_send_direct_slice(header, b"direct-fast")
+            .unwrap(),
+        DirectSendOutcome::Sent {
+            disconnected: false
+        }
+    ));
+    assert_eq!(
+        client.read_packet().unwrap(),
+        et_core::packet::Packet::new(header, b"direct-fast".to_vec())
+    );
+
+    // 2. Falls back while the OutputQueue is non-empty so order is preserved.
+    session
+        .send_bridge_packet_owned(et_core::packet::Packet::new(
+            header,
+            b"queued-first".to_vec(),
+        ))
+        .unwrap();
+    assert!(matches!(
+        output
+            .try_send_direct_slice(header, b"must-fallback")
+            .unwrap(),
+        DirectSendOutcome::Fallback {
+            disconnected: false
+        }
+    ));
+    let (stream, _) = session.try_clone_stream().unwrap();
+    output.run_until_idle(&stream);
+    assert_eq!(
+        client.read_packet().unwrap(),
+        et_core::packet::Packet::new(header, b"queued-first".to_vec())
+    );
+
+    // 3. Under a bounded window, a large direct slice stays pending in-flight,
+    // blocks subsequent direct slices, and finishes cleanly on Drop + drain.
+    session
+        .connection
+        .lock()
+        .unwrap()
+        .shrink_transport_window_for_tests(4 * 1024)
+        .unwrap();
+    let large = vec![0x5Au8; 256 * 1024];
+    assert!(matches!(
+        output.try_send_direct_slice(header, &large).unwrap(),
+        DirectSendOutcome::Sent {
+            disconnected: false
+        }
+    ));
+    assert!(
+        session.connection.lock().unwrap().write_pending(),
+        "256 KiB direct slice must remain pending under bounded window"
+    );
+    assert!(matches!(
+        output
+            .try_send_direct_slice(header, b"while-pending")
+            .unwrap(),
+        DirectSendOutcome::Fallback {
+            disconnected: false
+        }
+    ));
+    drop(output);
+    let expected = large.clone();
+    let reader = thread::spawn(move || client.read_packet().unwrap());
+    session.stop_output(true).unwrap();
+    let received = reader.join().unwrap();
+    assert_eq!(received.header(), header);
+    assert_eq!(received.payload(), expected.as_slice());
+}
+
+#[test]
+fn exit_status_waits_for_pending_live_output() {
+    use et_core::packet::Packet;
+    use et_core::proto::{TerminalBuffer, TerminalExitStatus, TerminalPacketType};
+
+    let flow = FlowControl::new_default();
+    let payload = Packet::new(
+        TerminalPacketType::TerminalBuffer as u8,
+        TerminalBuffer {
+            buffer: Some(b"pending-live\n".to_vec()),
+            is_stderr: None,
+        }
+        .encode_to_vec(),
+    );
+    let status = Packet::new(
+        TerminalPacketType::TerminalExitStatus as u8,
+        TerminalExitStatus { exitcode: Some(0) }.encode_to_vec(),
+    );
+    flow.enqueue(payload.clone()).unwrap();
+    let taken = flow.next_packet().unwrap();
+    assert_eq!(taken, payload);
+    // Hand back as pending live so queue is empty and in_flight is false,
+    // while the partial frame still has not completed.
+    #[cfg(unix)]
+    flow.hand_back_live_batch(vec![taken]);
+    #[cfg(windows)]
+    {
+        flow.complete(taken, &FlowWriteResult::Delivered, true);
+        // Re-enqueue a packet to verify normal in_flight ordering on Windows.
+        flow.enqueue(payload.clone()).unwrap();
+        let taken = flow.next_packet().unwrap();
+        assert!(matches!(
+            flow.enqueue(status.clone()),
+            Err(SessionError::Connection(ConnError::Backpressure))
+        ));
+        assert!(flow.complete(taken, &FlowWriteResult::Delivered, true));
+        flow.enqueue(status.clone()).unwrap();
+        assert_eq!(flow.next_packet().unwrap(), status);
+        return;
+    }
+    #[cfg(unix)]
+    {
+        assert!(matches!(
+            flow.enqueue(status.clone()),
+            Err(SessionError::Connection(ConnError::Backpressure))
+        ));
+        let pending = flow.next_packet().unwrap();
+        assert_eq!(pending, payload);
+        assert!(flow.complete(pending, &FlowWriteResult::Delivered, true));
+        flow.enqueue(status.clone()).unwrap();
+        assert_eq!(flow.next_packet().unwrap(), status);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_pending_live_flush_and_pause_do_not_deadlock() {
+    let flow = FlowControl::new_default();
+    flow.enqueue(et_core::packet::Packet::new(46, b"queued".to_vec()))
+        .unwrap();
+    flow.flush_bridge_wake();
+    // Must return immediately without deadlocking on a speculative in_flight flag.
+    flow.pause().unwrap();
+    flow.resume(true);
+    let packet = flow.next_packet().unwrap();
+    assert_eq!(packet.payload(), b"queued");
+    assert!(flow.complete(packet, &FlowWriteResult::Delivered, true));
+}

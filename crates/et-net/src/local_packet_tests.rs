@@ -744,3 +744,136 @@ fn socket_connect_keeps_its_descriptor_between_messages() {
         rustix::io::Errno::CONNRESET
     );
 }
+
+#[test]
+fn buffered_local_packet_decoder_drains_multiple_packets_from_one_read() {
+    let packets = vec![
+        Packet::new(TERMINAL_BUFFER, encode_terminal_buffer(b"hello", false)),
+        Packet::new(TERMINAL_BUFFER, encode_terminal_buffer(b"world", true)),
+        Packet::new(TERMINAL_INFO, vec![1, 2, 3, 4]),
+        Packet::new(TERMINAL_CLOSE, Vec::new()),
+    ];
+    let mut wire = Vec::new();
+    for packet in &packets {
+        wire.extend_from_slice(&encode_local_packet(packet).unwrap());
+    }
+    let mut reader = ChunkReader::new([wire], false);
+    let mut decoder = BufferedLocalPacketDecoder::new();
+    assert!(decoder.is_empty());
+    assert!(!decoder.has_buffered_packet());
+
+    let first = decoder.read_from(&mut reader).unwrap().unwrap();
+    assert_eq!(first, packets[0]);
+    assert!(decoder.has_buffered_packet());
+    assert!(decoder.buffered_bytes() > 0);
+
+    let mut decoded = vec![first];
+    while let Some(packet) = decoder.pop_buffered().unwrap() {
+        decoded.push(packet);
+    }
+    assert_eq!(decoded, packets);
+    assert!(decoder.is_empty());
+    assert_eq!(decoder.buffered_bytes(), 0);
+    assert!(!decoder.has_buffered_packet());
+    assert!(decoder.read_from(&mut reader).unwrap().is_none());
+}
+
+#[test]
+fn buffered_local_packet_decoder_handles_trickle_large_and_errors() {
+    let packets = vec![
+        Packet::new(TERMINAL_BUFFER, Vec::new()),
+        Packet::new(TERMINAL_BUFFER, sample(90 * 1024)),
+        Packet::new(TERMINAL_CLOSE, Vec::new()),
+    ];
+    let mut wire = Vec::new();
+    for packet in &packets {
+        wire.extend_from_slice(&encode_local_packet(packet).unwrap());
+    }
+    let mut reader = TrickleReader {
+        bytes: wire.into(),
+        ready: false,
+    };
+    let mut decoder = BufferedLocalPacketDecoder::new();
+    let mut decoded = Vec::new();
+    loop {
+        match decoder.read_from(&mut reader) {
+            Ok(Some(packet)) => decoded.push(packet),
+            Ok(None) => {}
+            Err(LocalPacketError::Io(error)) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                break;
+            }
+            Err(error) => panic!("unexpected error: {error}"),
+        }
+    }
+    assert_eq!(decoded, packets);
+    assert!(decoder.is_empty());
+
+    // Negative, oversized, and too-short frames are rejected cleanly.
+    let mut bad = BufferedLocalPacketDecoder::new();
+    let mut neg = ChunkReader::new([(-1i64).to_ne_bytes().to_vec()], true);
+    assert!(matches!(
+        bad.read_from(&mut neg),
+        Err(LocalPacketError::NegativeLength)
+    ));
+
+    let mut bad = BufferedLocalPacketDecoder::new();
+    let mut over = ChunkReader::new(
+        [((MAX_LOCAL_PACKET_LEN + 1) as i64).to_ne_bytes().to_vec()],
+        true,
+    );
+    assert!(matches!(
+        bad.read_from(&mut over),
+        Err(LocalPacketError::FrameTooLarge { .. })
+    ));
+
+    let mut bad = BufferedLocalPacketDecoder::new();
+    let mut short = ChunkReader::new([(1i64).to_ne_bytes().to_vec()], true);
+    assert!(matches!(
+        bad.read_from(&mut short),
+        Err(LocalPacketError::MalformedPacket(PacketError::Short))
+    ));
+
+    // #890: declaring MAX_LOCAL_PACKET_LEN without sending its bytes does not
+    // pre-allocate the declared size.
+    let mut head = Vec::from((MAX_LOCAL_PACKET_LEN as i64).to_ne_bytes());
+    head.extend_from_slice(&[0, TERMINAL_BUFFER]);
+    let mut sparse = ChunkReader::new([head, sample(100)], false);
+    let mut bounded = BufferedLocalPacketDecoder::new();
+    assert!(bounded.read_from(&mut sparse).unwrap().is_none());
+    assert!(bounded.buf.capacity() <= 2 * BUFFERED_READ_CHUNK);
+}
+
+#[cfg(unix)]
+#[test]
+fn buffered_local_packet_decoder_reads_from_unix_fd_and_shrinks_when_idle() {
+    use std::os::unix::net::UnixStream;
+    let (mut writer, reader) = UnixStream::pair().unwrap();
+    reader.set_nonblocking(true).unwrap();
+    let packets = vec![
+        Packet::new(TERMINAL_BUFFER, sample(140 * 1024)),
+        Packet::new(TERMINAL_BUFFER, b"tail".to_vec()),
+    ];
+    let mut wire = Vec::new();
+    for packet in &packets {
+        wire.extend_from_slice(&encode_local_packet(packet).unwrap());
+    }
+    let sender = std::thread::spawn(move || {
+        writer.write_all(&wire).unwrap();
+        writer
+    });
+    let mut decoder = BufferedLocalPacketDecoder::new();
+    let mut decoded = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while decoded.len() < packets.len() {
+        assert!(Instant::now() < deadline, "timed out reading unix fd");
+        match decoder.read_from_fd(&reader).unwrap() {
+            Some(packet) => decoded.push(packet),
+            None => std::thread::sleep(Duration::from_millis(1)),
+        }
+    }
+    let _writer = sender.join().unwrap();
+    assert_eq!(decoded, packets);
+    assert!(decoder.is_empty());
+    assert!(decoder.buf.capacity() <= BUFFERED_IDLE_CAPACITY);
+    assert!(decoder.read_from_fd(&reader).unwrap().is_none());
+}

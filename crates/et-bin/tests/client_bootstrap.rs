@@ -213,6 +213,7 @@ impl Drop for FakeSsh {
                 if let Some(path) = argument.strip_prefix("-oControlPath=") {
                     let path = std::path::Path::new(path);
                     let _ = fs::remove_file(path);
+                    let _ = fs::remove_file(path.with_extension("shell"));
                     if let Some(parent) = path.parent() {
                         let _ = fs::remove_dir(parent);
                     }
@@ -233,9 +234,13 @@ impl FakeSsh {
             &script,
             r#"#!/bin/sh
 control_path=
+has_auto_master=0
 for arg in "$@"; do
   printf "%s\0" "$arg" >> "$ET_FAKE_ARGV"
-  case "$arg" in -oControlPath=*) control_path=${arg#-oControlPath=} ;; esac
+  case "$arg" in
+    -oControlPath=*) control_path=${arg#-oControlPath=} ;;
+    -oControlMaster=auto) has_auto_master=1 ;;
+  esac
 done
 printf "\0" >> "$ET_FAKE_ARGV"
 # Record the invoking `et` client's pid so tests can assert the ControlPath
@@ -276,6 +281,11 @@ if [ "$1" = "-G" ]; then
   printf "%s" "$ET_FAKE_CONFIG"
   exit 0
 fi
+if [ "$has_auto_master" = "1" ] && [ -n "$control_path" ] && [ "${ET_FAKE_MASTER_EXIT:-0}" -eq 0 ]; then
+  if [ ! -e "$control_path" ]; then
+    "$ET_FAKE_MKSOCKET" "$control_path" || exit 255
+  fi
+fi
 last=
 for arg in "$@"; do last=$arg; done
 case "$last" in
@@ -284,6 +294,15 @@ case "$last" in
     exit "$ET_FAKE_PROBE_EXIT"
     ;;
 esac
+if [ "${ET_FAKE_CMD_REMOTE:-0}" = "1" ]; then
+  case "$last" in
+    *"'--jump'"*) ;;
+    printf\ *)
+      printf "'printf' is not recognized as an internal or external command\r\n" >&2
+      exit "${ET_FAKE_CMD_EXIT:-1}"
+      ;;
+  esac
+fi
 /bin/cat > "$ET_FAKE_STDIN"
 printf "%s" "$ET_FAKE_STDOUT"
 printf "%s" "$ET_FAKE_STDERR" >&2
@@ -380,7 +399,12 @@ exit "$ET_FAKE_EXIT"
             })
             .map(|argv| {
                 argv.into_iter()
-                    .filter(|arg| arg != "-oControlMaster=no" && !arg.starts_with("-oControlPath="))
+                    .filter(|arg| {
+                        arg != "-oControlMaster=no"
+                            && arg != "-oControlMaster=auto"
+                            && !arg.starts_with("-oControlPersist=")
+                            && !arg.starts_with("-oControlPath=")
+                    })
                     .collect()
             })
             .collect()
@@ -837,17 +861,17 @@ fn bootstrap_ssh_invocations_share_a_private_session_control_path() {
     assert!(output.status.success(), "{}", stderr(&output));
 
     let invocations = fake.invocations();
-    assert_eq!(invocations.len(), 8, "{invocations:?}");
+    assert_eq!(invocations.len(), 3, "{invocations:?}");
     assert_eq!(invocations[0], ["-G", "-T", "server-alias"]);
     assert_eq!(&invocations[1][..2], ["-O", "check"]);
     assert!(invocations[1]
         .iter()
         .all(|arg| !arg.starts_with("-oControlPath=")));
 
-    let control_argument = invocations[4]
+    let control_argument = invocations[2]
         .iter()
         .find(|arg| arg.starts_with("-oControlPath="))
-        .expect("master start must name a ControlPath");
+        .expect("bootstrap must name a ControlPath");
     let control_path = control_argument.strip_prefix("-oControlPath=").unwrap();
     let path = std::path::Path::new(control_path);
     let file_name = path.file_name().and_then(|name| name.to_str()).unwrap();
@@ -860,34 +884,122 @@ fn bootstrap_ssh_invocations_share_a_private_session_control_path() {
         .is_some_and(|name| name.starts_with("et-ssh-")));
     assert!(path.is_absolute(), "{path:?}");
 
-    assert_eq!(invocations[4][0], "-MNf");
-    assert!(invocations[4]
-        .iter()
-        .any(|arg| arg == "-oControlMaster=yes"));
-    assert!(invocations[4]
-        .iter()
-        .any(|arg| arg == "-oControlPersist=15"));
-    assert_eq!(invocations[4].last().unwrap(), "config-user@server-alias");
-
-    let private_options = ["-oControlMaster=no", control_argument.as_str()];
-    for invocation in [&invocations[2], &invocations[3], &invocations[5]] {
-        assert_eq!(
-            &invocation[..4],
-            ["-O", "check", private_options[0], private_options[1]]
-        );
-    }
-    for invocation in &invocations[6..=7] {
-        assert_eq!(&invocation[..2], private_options);
-    }
-    assert!(invocations[6]
-        .last()
-        .unwrap()
-        .contains(WINDOWS_PROBE_SENTINEL));
-    assert!(invocations[7].last().unwrap().starts_with("printf '%s\\n'"));
+    assert_eq!(
+        &invocations[2][..3],
+        [
+            "-oControlMaster=auto",
+            "-oControlPersist=15",
+            control_argument.as_str(),
+        ]
+    );
+    assert!(invocations[2].last().unwrap().starts_with("printf '%s\\n'"));
     assert!(
         path.exists(),
         "ControlPersist socket did not survive the session"
     );
+
+    // A warm follow-up connect reuses the existing ControlPersist socket with
+    // `-oControlMaster=no`.
+    let before_warm = fake.invocations().len();
+    let (warm_port, warm_server) = initial_payload_server();
+    let warm = fake
+        .command(RESOLVED_CONFIG, VALID_MARKER, 0, "")
+        .args(["--no-terminal", &format!("server-alias:{warm_port}")])
+        .output()
+        .unwrap();
+    warm_server.join().unwrap();
+    assert!(warm.status.success(), "{}", stderr(&warm));
+    let warm_invocations = &fake.invocations()[before_warm..];
+    assert_eq!(warm_invocations.len(), 4, "{warm_invocations:?}");
+    assert_eq!(
+        &warm_invocations[2][..4],
+        [
+            "-O",
+            "check",
+            "-oControlMaster=no",
+            control_argument.as_str()
+        ]
+    );
+    assert_eq!(
+        &warm_invocations[3][..2],
+        ["-oControlMaster=no", control_argument.as_str()]
+    );
+}
+
+#[test]
+fn cold_posix_connect_with_openssh_config_spawns_only_two_ssh_processes() {
+    let (port, server) = initial_payload_server();
+    let fake = FakeSsh::new();
+    // OpenSSH prints `controlmaster false` and `controlpersist no` without a
+    // `controlpath` line when no user ControlPath is configured.
+    let config = format!("{RESOLVED_CONFIG}controlmaster false\ncontrolpersist no\n");
+    let output = fake
+        .command(&config, VALID_MARKER, 0, "")
+        .args(["--no-terminal", &format!("server-alias:{port}")])
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let invocations = fake.invocations();
+    assert_eq!(invocations.len(), 2, "{invocations:?}");
+    assert_eq!(invocations[0], ["-G", "-T", "server-alias"]);
+    assert_eq!(
+        &invocations[1][..2],
+        ["-oControlMaster=auto", "-oControlPersist=15"]
+    );
+    assert!(invocations[1]
+        .iter()
+        .any(|arg| arg.starts_with("-oControlPath=")));
+    assert!(invocations[1].last().unwrap().starts_with("printf '%s\\n'"));
+}
+
+#[test]
+fn user_control_path_check_skips_none_or_absent_literal_and_checks_tokens() {
+    // 1. Explicit `controlpath none`: skip `ssh -O check`.
+    let (port, server) = initial_payload_server();
+    let fake = FakeSsh::new();
+    let config = format!("{RESOLVED_CONFIG}controlpath none\n");
+    let output = fake
+        .command(&config, VALID_MARKER, 0, "")
+        .args(["--no-terminal", &format!("server-alias:{port}")])
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(fake.invocations().iter().all(|argv| argv[0] != "-O"));
+
+    // 2. Literal `controlpath` that does not exist on disk: skip `ssh -O check`.
+    // Reject in connect_initial because a non-none `controlpath` keeps `--no-terminal`
+    // in the session loop instead of exiting right after handshake.
+    let (port, server) = initial_payload_server_with_error(Some("captured"));
+    let fake = FakeSsh::new();
+    let absent = fake.dir.0.join("missing-user-cm.sock");
+    let config = format!("{RESOLVED_CONFIG}controlpath {}\n", absent.display());
+    let output = fake
+        .command(&config, VALID_MARKER, 0, "")
+        .args(["--no-terminal", &format!("server-alias:{port}")])
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert!(stderr(&output).contains("captured"), "{}", stderr(&output));
+    assert!(fake.invocations().iter().all(|argv| argv[0] != "-O"));
+
+    // 3. Tokenized `controlpath` with `%`: still run `ssh -O check` so a live
+    //    user ControlMaster is preserved.
+    let (port, server) = initial_payload_server_with_error(Some("captured"));
+    let fake = FakeSsh::new();
+    let config = format!("{RESOLVED_CONFIG}controlpath /tmp/cm-%r@%h:%p\n");
+    let output = fake
+        .command(&config, VALID_MARKER, 0, "")
+        .env("ET_FAKE_USER_MASTER_EXIT", "0")
+        .args(["--no-terminal", &format!("server-alias:{port}")])
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert!(stderr(&output).contains("captured"), "{}", stderr(&output));
+    assert_eq!(fake.invocations().len(), 3, "{:?}", fake.invocations());
+    assert_eq!(&fake.invocations()[1][..2], ["-O", "check"]);
 }
 
 #[test]
@@ -1076,6 +1188,11 @@ fn bootstrap_falls_back_when_private_control_master_fails() {
     let output = fake
         .command(RESOLVED_CONFIG, VALID_MARKER, 0, "")
         .env("ET_FAKE_MASTER_EXIT", "255")
+        .env("ET_FAKE_CMD_REMOTE", "1")
+        .env(
+            "ET_FAKE_PROBE_STDOUT",
+            "__ET_COMSPEC__C:\\WINDOWS\\system32\\cmd.exe\r\n",
+        )
         .args(["--no-terminal", &format!("server-alias:{port}")])
         .output()
         .unwrap();
@@ -1083,11 +1200,13 @@ fn bootstrap_falls_back_when_private_control_master_fails() {
     assert!(output.status.success(), "{}", stderr(&output));
 
     let invocations = fake.invocations();
-    assert_eq!(invocations.len(), 7, "{invocations:?}");
+    // -G, user -O check, initial POSIX attempt with -oControlMaster=auto (no socket created),
+    // fallback shell probe (unmultiplexed), Cmd bootstrap (unmultiplexed).
+    assert_eq!(invocations.len(), 5, "{invocations:?}");
     assert_eq!(invocations[0][0], "-G");
     assert_eq!(&invocations[1][..2], ["-O", "check"]);
-    assert_eq!(invocations[4][0], "-MNf");
-    for invocation in &invocations[5..] {
+    assert_eq!(invocations[2][0], "-oControlMaster=auto");
+    for invocation in &invocations[3..] {
         assert!(
             invocation
                 .iter()
@@ -1095,7 +1214,7 @@ fn bootstrap_falls_back_when_private_control_master_fails() {
             "fallback invocation unexpectedly uses ET control socket: {invocation:?}"
         );
     }
-    let control_path = invocations[4]
+    let control_path = invocations[2]
         .iter()
         .find_map(|arg| arg.strip_prefix("-oControlPath="))
         .unwrap();
@@ -1116,7 +1235,7 @@ fn working_user_control_master_is_preferred_without_overriding_its_path() {
     assert!(output.status.success(), "{}", stderr(&output));
 
     let invocations = fake.invocations();
-    assert_eq!(invocations.len(), 4, "{invocations:?}");
+    assert_eq!(invocations.len(), 3, "{invocations:?}");
     assert_eq!(invocations[0], ["-G", "-T", "server-alias"]);
     assert_eq!(&invocations[1][..2], ["-O", "check"]);
     assert!(invocations
@@ -1188,7 +1307,7 @@ fn cli_proves_exact_ssh_bootstrap_v6_and_encrypted_initial_payload() {
     assert!(!payload.environmentvariables.contains_key("COLORTERM"));
     assert_eq!(payload.environmentvariables.len(), 2);
     let invocations = fake.work_invocations();
-    assert_eq!(invocations.len(), 3);
+    assert_eq!(invocations.len(), 2, "{invocations:?}");
     assert_eq!(
         invocations[0],
         [
@@ -1198,8 +1317,7 @@ fn cli_proves_exact_ssh_bootstrap_v6_and_encrypted_initial_payload() {
             "test-user@server-alias"
         ]
     );
-    assert!(invocations[1].last().unwrap().contains("__ET_COMSPEC__"));
-    let argv = &invocations[2];
+    let argv = &invocations[1];
     assert_eq!(
         &argv[..6],
         [
@@ -1327,14 +1445,13 @@ fn effective_ssh_config_drives_native_jump_agent_and_environment() {
                 ]
             );
         }
-        assert_eq!(&work[1][..2], ["-J", jump]);
-        let destination = strip_agent_recorder(&work[2]);
+        let destination = strip_agent_recorder(&work[1]);
         assert_eq!(&destination[..2], ["-J", jump]);
-        assert_eq!(work[3], ["-G", "-T", "-p", ssh_port, user_host]);
-        let jump_bootstrap = strip_agent_recorder(&work[4]);
+        assert_eq!(work[2], ["-G", "-T", "-p", ssh_port, user_host]);
+        let jump_bootstrap = strip_agent_recorder(&work[3]);
         assert_eq!(&jump_bootstrap[..2], ["-p", ssh_port]);
-        assert!(work[4].contains(&user_host.to_owned()));
-        assert!(work[4]
+        assert!(work[3].contains(&user_host.to_owned()));
+        assert!(work[3]
             .last()
             .unwrap()
             .contains("'--jump' '--dsthost=127.0.0.1' '--dstport=2022'"));
@@ -1421,6 +1538,7 @@ fn windows_sessions_receive_explicit_setenv_without_inherited_locale() {
             .env("COLORTERM", "truecolor")
             .env("LANG", "inherited")
             .env("LC_ALL", "inherited")
+            .env("ET_FAKE_CMD_REMOTE", "1")
             .env(
                 "ET_FAKE_PROBE_STDOUT",
                 "__ET_COMSPEC__C:\\Windows\\cmd.exe\r\n",
@@ -1754,6 +1872,7 @@ fn bare_windows_login_shell_is_detected_before_bootstrap() {
     let output = fake
         .command(RESOLVED_CONFIG, VALID_MARKER, 0, "")
         .env("TERM", "xterm-ghostty")
+        .env("ET_FAKE_CMD_REMOTE", "1")
         .env(
             "ET_FAKE_PROBE_STDOUT",
             "__ET_COMSPEC__C:\\WINDOWS\\system32\\cmd.exe\r\n",
@@ -1766,13 +1885,40 @@ fn bare_windows_login_shell_is_detected_before_bootstrap() {
     assert!(output.status.success(), "{}", stderr(&output));
 
     let invocations = fake.work_invocations();
-    assert_eq!(invocations.len(), 3, "{invocations:?}");
-    assert!(invocations[1].last().unwrap().contains("__ET_COMSPEC__"));
-    let bootstrap = invocations[2].last().unwrap();
+    // -G, optimistic POSIX bootstrap (rejected by cmd.exe), login-shell probe,
+    // and Cmd bootstrap.
+    assert_eq!(invocations.len(), 4, "{invocations:?}");
+    assert!(invocations[1].last().unwrap().starts_with("printf '%s\\n'"));
+    assert!(invocations[2]
+        .last()
+        .unwrap()
+        .contains(WINDOWS_PROBE_SENTINEL));
+    let bootstrap = invocations[3].last().unwrap();
     assert!(bootstrap.starts_with("echo "), "{bootstrap}");
     assert!(bootstrap.contains("\"et.exe\""), "{bootstrap}");
     assert!(bootstrap.contains("_xterm-ghostty|"), "{bootstrap}");
     assert!(!bootstrap.contains("printf"), "{bootstrap}");
+
+    // Second connect to the same Windows destination uses the cached Cmd shell
+    // and skips both the POSIX attempt and the shell probe.
+    let before_cached = fake.work_invocations().len();
+    let (cached_port, cached_server) = initial_payload_server();
+    let cached = fake
+        .command(RESOLVED_CONFIG, VALID_MARKER, 0, "")
+        .env("TERM", "xterm-ghostty")
+        .env("ET_FAKE_CMD_REMOTE", "1")
+        .env(
+            "ET_FAKE_PROBE_STDOUT",
+            "__ET_COMSPEC__C:\\WINDOWS\\system32\\cmd.exe\r\n",
+        )
+        .args(["--no-terminal", &format!("127.0.0.1:{cached_port}")])
+        .output()
+        .unwrap();
+    cached_server.join().unwrap();
+    assert!(cached.status.success(), "{}", stderr(&cached));
+    let cached_invocations = &fake.work_invocations()[before_cached..];
+    assert_eq!(cached_invocations.len(), 2, "{cached_invocations:?}");
+    assert!(cached_invocations[1].last().unwrap().starts_with("echo "));
 }
 
 #[test]
@@ -2124,6 +2270,7 @@ fn jumphost_starts_a_jump_terminal_and_connects_to_the_jumphost() {
     let output = fake
         .command(RESOLVED_CONFIG, VALID_MARKER, 0, "")
         .env("TERM", "xterm-ghostty")
+        .env("ET_FAKE_CMD_REMOTE", "1")
         .env(
             "ET_FAKE_PROBE_STDOUT",
             "__ET_COMSPEC__C:\\WINDOWS\\system32\\cmd.exe\r\n",
@@ -2143,9 +2290,9 @@ fn jumphost_starts_a_jump_terminal_and_connects_to_the_jumphost() {
     assert!(output.status.success(), "{}", stderr(&output));
 
     let invocations = fake.work_invocations();
-    // -G dst, login-shell probe, dst bootstrap through -J, -G jumphost,
-    // jump bootstrap.
-    assert_eq!(invocations.len(), 5, "{invocations:?}");
+    // -G dst, optimistic POSIX attempt through -J (rejected by Windows cmd.exe),
+    // login-shell probe, Cmd dst bootstrap through -J, -G jumphost, jump bootstrap.
+    assert_eq!(invocations.len(), 6, "{invocations:?}");
     assert_eq!(
         invocations[0],
         [
@@ -2155,8 +2302,9 @@ fn jumphost_starts_a_jump_terminal_and_connects_to_the_jumphost() {
             "test-user@server-alias"
         ]
     );
-    assert!(invocations[1].last().unwrap().contains("__ET_COMSPEC__"));
-    let destination = &invocations[2];
+    assert!(invocations[1].last().unwrap().starts_with("printf '%s\\n'"));
+    assert!(invocations[2].last().unwrap().contains("__ET_COMSPEC__"));
+    let destination = &invocations[3];
     assert_eq!(destination[0], "-J");
     assert_eq!(destination[1], "jump.example");
     assert_eq!(
@@ -2182,8 +2330,8 @@ fn jumphost_starts_a_jump_terminal_and_connects_to_the_jumphost() {
         destination_command.contains("_xterm-ghostty|"),
         "{destination_command:?}"
     );
-    assert_eq!(invocations[3], ["-G", "-T", "jump.example"]);
-    let jump = &invocations[4];
+    assert_eq!(invocations[4], ["-G", "-T", "jump.example"]);
+    let jump = &invocations[5];
     assert_eq!(
         &jump[..4],
         [
@@ -2277,7 +2425,7 @@ fn destination_ssh_options_stay_off_jumphost_and_ssh_config_reaches_both() {
     assert!(output.status.success(), "{}", stderr(&output));
 
     let invocations = fake.work_invocations();
-    assert_eq!(invocations.len(), 5, "{invocations:?}");
+    assert_eq!(invocations.len(), 4, "{invocations:?}");
     assert_eq!(
         invocations[0],
         [
@@ -2291,7 +2439,7 @@ fn destination_ssh_options_stay_off_jumphost_and_ssh_config_reaches_both() {
             "test-user@server-alias"
         ]
     );
-    let destination = &invocations[2];
+    let destination = &invocations[1];
     assert_eq!(&destination[..2], ["-F", config_path]);
     assert!(destination.iter().any(|arg| arg == "-J"));
     assert!(destination
@@ -2301,10 +2449,10 @@ fn destination_ssh_options_stay_off_jumphost_and_ssh_config_reaches_both() {
         .iter()
         .any(|arg| arg == "-oStrictHostKeyChecking=no"));
     assert_eq!(
-        invocations[3],
+        invocations[2],
         ["-G", "-T", "-F", config_path, "jump.example"]
     );
-    let jump = &invocations[4];
+    let jump = &invocations[3];
     assert_eq!(&jump[..2], ["-F", config_path]);
     for option in [
         "-oIdentityFile=/tmp/destination-id",
@@ -2373,9 +2521,9 @@ fn no_ssh_config_disables_config_on_destination_and_jumphost() {
             "test-user@server-alias"
         ]
     );
-    assert_eq!(&invocations[2][..2], ["-F", "none"]);
-    assert_eq!(invocations[3], ["-G", "-T", "-F", "none", "jump.example"]);
-    assert_eq!(&invocations[4][..2], ["-F", "none"]);
+    assert_eq!(&invocations[1][..2], ["-F", "none"]);
+    assert_eq!(invocations[2], ["-G", "-T", "-F", "none", "jump.example"]);
+    assert_eq!(&invocations[3][..2], ["-F", "none"]);
 }
 
 #[test]
@@ -2493,4 +2641,174 @@ fn malformed_jumphost_and_jserverfifo_fail_before_ssh_bootstrap() {
         );
     }
     assert!(fake.invocations().iter().all(|args| args[0] == "-G"));
+}
+
+/// EternalTerminal #944: error diagnostics (missing host, invalid keepalive)
+/// write zero bytes to stdout, write diagnostics to stderr, and exit non-zero,
+/// while explicit query outputs (`-V`, `-G`, `-O check`) stay on stdout.
+#[test]
+fn diagnostics_go_to_stderr_and_queries_stay_on_stdout() {
+    use std::os::unix::net::UnixListener;
+
+    for args in [
+        &[][..],
+        &["--keepalive", "0", "example.test"][..],
+        &["--keepalive", "9999", "example.test"][..],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_et"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            !output.status.success(),
+            "args={args:?} unexpectedly succeeded"
+        );
+        assert!(
+            output.stdout.is_empty(),
+            "args={args:?} wrote to stdout: {:?}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(
+            !output.stderr.is_empty(),
+            "args={args:?} wrote nothing to stderr"
+        );
+    }
+
+    // `-V` stays on stdout with empty stderr.
+    let version = Command::new(env!("CARGO_BIN_EXE_et"))
+        .arg("-V")
+        .output()
+        .unwrap();
+    assert!(version.status.success(), "{version:?}");
+    assert!(std::str::from_utf8(&version.stdout)
+        .unwrap()
+        .starts_with("OpenSSH_9.9p1 EternalTerminal_"));
+    assert!(version.stderr.is_empty(), "{version:?}");
+
+    // `-G` stays on stdout with empty stderr.
+    let fake = FakeSsh::new();
+    let config = fake
+        .command(RESOLVED_CONFIG, "", 0, "")
+        .args(["-G", "server-alias"])
+        .output()
+        .unwrap();
+    assert!(config.status.success(), "{config:?}");
+    assert!(std::str::from_utf8(&config.stdout)
+        .unwrap()
+        .contains("hostname 127.0.0.1"));
+    assert!(config.stderr.is_empty(), "{config:?}");
+
+    // `-O check` stays on stdout with empty stderr.
+    let dir = TestDir::new("mux-check-stdout");
+    fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o700)).unwrap();
+    let sock_path = dir.0.join("mux.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let server = thread::spawn(move || {
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        peer.set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        // Client sends HELLO(1, 4).
+        let mut hello = [0u8; 12];
+        peer.read_exact(&mut hello).unwrap();
+        assert_eq!(&hello[4..12], &[0, 0, 0, 1, 0, 0, 0, 4]);
+        peer.write_all(&hello).unwrap();
+        // Client sends ALIVE(0x10000004, req_id=0).
+        let mut alive = [0u8; 12];
+        peer.read_exact(&mut alive).unwrap();
+        assert_eq!(&alive[4..8], &0x1000_0004_u32.to_be_bytes());
+        // Reply with ALIVE_REPLY(0x80000005, req_id=0, pid=4242).
+        let mut reply = Vec::with_capacity(16);
+        reply.extend_from_slice(&12_u32.to_be_bytes());
+        reply.extend_from_slice(&0x8000_0005_u32.to_be_bytes());
+        reply.extend_from_slice(&0_u32.to_be_bytes());
+        reply.extend_from_slice(&4242_u32.to_be_bytes());
+        peer.write_all(&reply).unwrap();
+    });
+    let check = Command::new(env!("CARGO_BIN_EXE_et"))
+        .arg("-S")
+        .arg(&sock_path)
+        .args(["-O", "check", "127.0.0.1"])
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert!(check.status.success(), "{check:?}");
+    assert_eq!(
+        std::str::from_utf8(&check.stdout).unwrap(),
+        "Master running (pid=4242)\n"
+    );
+    assert!(check.stderr.is_empty(), "{check:?}");
+}
+
+#[test]
+fn windows_cmd_pipeline_exit_255_triggers_shell_probe_and_cmd_bootstrap() {
+    // Real Windows OpenSSH cmd.exe returns exit code 255 for piped POSIX
+    // bootstrap commands (`printf '...' | 'etterminal' ...`).
+    // 1. With an active ControlMaster, ET probes directly over the master.
+    let (port, server) = initial_payload_server();
+    let fake = FakeSsh::new();
+    let output = fake
+        .command(RESOLVED_CONFIG, VALID_MARKER, 0, "")
+        .env("TERM", "xterm-256color")
+        .env("ET_FAKE_CMD_REMOTE", "1")
+        .env("ET_FAKE_CMD_EXIT", "255")
+        .env(
+            "ET_FAKE_PROBE_STDOUT",
+            "__ET_COMSPEC__C:\\WINDOWS\\system32\\cmd.exe\r\n",
+        )
+        .args(["--no-terminal", &format!("server-alias:{port}")])
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let invocations = fake.work_invocations();
+    assert_eq!(invocations.len(), 4, "{invocations:?}");
+    assert!(invocations[1].last().unwrap().starts_with("printf '%s\\n'"));
+    assert!(invocations[2]
+        .last()
+        .unwrap()
+        .contains(WINDOWS_PROBE_SENTINEL));
+    assert!(
+        !invocations[2].iter().any(|arg| arg == "-oBatchMode=yes"),
+        "active master should not force BatchMode=yes on shell probe: {:?}",
+        invocations[2]
+    );
+    assert!(invocations[3].last().unwrap().starts_with("echo "));
+
+    // 2. Without an active ControlMaster (e.g. ControlMaster failure or Windows
+    // client), exit 255 probes in BatchMode=yes so interactive auth failures
+    // never prompt twice while key-authenticated Windows hosts still auto-detect.
+    let (port2, server2) = initial_payload_server();
+    let fake2 = FakeSsh::new();
+    let output2 = fake2
+        .command(RESOLVED_CONFIG, VALID_MARKER, 0, "")
+        .env("TERM", "xterm-256color")
+        .env("ET_FAKE_MASTER_EXIT", "255")
+        .env("ET_FAKE_CMD_REMOTE", "1")
+        .env("ET_FAKE_CMD_EXIT", "255")
+        .env(
+            "ET_FAKE_PROBE_STDOUT",
+            "__ET_COMSPEC__C:\\WINDOWS\\system32\\cmd.exe\r\n",
+        )
+        .args(["--no-terminal", &format!("server-alias:{port2}")])
+        .output()
+        .unwrap();
+    server2.join().unwrap();
+    assert!(output2.status.success(), "{}", stderr(&output2));
+
+    let invocations2 = fake2.work_invocations();
+    assert_eq!(invocations2.len(), 4, "{invocations2:?}");
+    assert!(invocations2[2]
+        .last()
+        .unwrap()
+        .contains(WINDOWS_PROBE_SENTINEL));
+    assert_eq!(
+        invocations2[2].first().map(String::as_str),
+        Some("-oBatchMode=yes"),
+        "unmultiplexed 255 probe must force BatchMode=yes: {:?}",
+        invocations2[2]
+    );
+    assert!(invocations2[3].last().unwrap().starts_with("echo "));
 }

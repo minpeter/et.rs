@@ -21,16 +21,61 @@ use crate::resolver::{EndpointResolver, SystemResolver};
 use crate::ssh_config::{resolve_ssh_config_on_port, validate_ssh_config_file, SshConfigQuery};
 use crate::ssh_process::{
     run_bootstrap, run_shell_probe, SshMasterTarget, SshRunner, SshSession, SystemSsh,
+    UserControlPath,
 };
 
 const RECONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const RECONNECT_RETRY_DELAY: Duration = Duration::from_secs(1);
+/// Capped exponential backoff schedule for transient reconnect retries
+/// (100 ms -> 200 ms -> 500 ms -> 1000 ms).
+const RECONNECT_BACKOFF_SCHEDULE: [Duration; 4] = [
+    Duration::from_millis(100),
+    Duration::from_millis(200),
+    Duration::from_millis(500),
+    Duration::from_millis(1000),
+];
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ReconnectBackoff {
+    step: usize,
+}
+
+impl ReconnectBackoff {
+    pub(crate) fn next_delay(&mut self) -> Duration {
+        let delay = RECONNECT_BACKOFF_SCHEDULE[self.step.min(RECONNECT_BACKOFF_SCHEDULE.len() - 1)];
+        if self.step + 1 < RECONNECT_BACKOFF_SCHEDULE.len() {
+            self.step += 1;
+        }
+        delay
+    }
+
+    #[cfg(any(unix, test))]
+    pub(crate) fn reset(&mut self) {
+        self.step = 0;
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RemoteMode {
     bootstrap_shell: RemoteShell,
     terminal_shell: RemoteShellKind,
     terminal_path: Option<String>,
+}
+
+/// Interactive sessions without an explicit `--name` receive an auto-generated
+/// `YYYYMMDD-xxxx` name unless persistence or interactive PTY mode is disabled.
+fn should_auto_name_session(args: &ClientArgs) -> bool {
+    args.session_name.is_none()
+        && !args.no_persist
+        && !args.no_terminal
+        && !args.no_pty
+        && !args.no_remote_command
+        && args.stdio_forward.is_none()
+        && args.jumphost.is_none()
+        && args.command.is_none()
+        && args.command_operands.is_empty()
+        && !args.ctl
+        && !args.background
+        && args.control_path.is_none()
 }
 
 fn resolve_remote_mode(args: &ClientArgs, detected_shell: Option<RemoteShell>) -> RemoteMode {
@@ -167,6 +212,13 @@ fn run_client(
         print!("{}", resolved.dump);
         return Ok(0);
     }
+    let cli_control_path_override = args.control_path.is_some()
+        || args.control_path_explicit_none
+        || args.session_options.iter().any(|option| {
+            et_cli::client::split_ssh_option(option)
+                .0
+                .eq_ignore_ascii_case("controlpath")
+        });
     let effective = effective_ssh_args(args, &resolved)?;
     let args = &effective;
     #[cfg(unix)]
@@ -272,19 +324,22 @@ fn run_client(
     }
 
     let user = requested_user.or_else(|| resolved.user.clone());
-    let ssh_session = SshSession::start(
-        runner,
-        SshMasterTarget {
-            host_alias: &destination.host,
-            user: user.as_deref(),
-            resolved_host: &resolved.hostname,
-            resolved_port: resolved.port,
-            jumphost: args.jumphost.as_deref(),
-        },
-        &args.ssh_option,
-        ssh_config.as_deref(),
-        deadline,
-    );
+    let ssh_session = (!args.forward_ssh_agent).then(|| {
+        SshSession::start(
+            runner,
+            SshMasterTarget {
+                host_alias: &destination.host,
+                user: user.as_deref(),
+                resolved_host: &resolved.hostname,
+                resolved_port: resolved.port,
+                jumphost: args.jumphost.as_deref(),
+                user_control_path: resolved_user_control_path(&resolved, cli_control_path_override),
+            },
+            &args.ssh_option,
+            ssh_config.as_deref(),
+            deadline,
+        )
+    });
     let has_forwarding = !forward_config.local_sources.is_empty()
         || !forward_config.initial_payload.reversetunnels.is_empty()
         || x11_forward.is_some();
@@ -307,100 +362,96 @@ fn run_client(
         remote_shell: RemoteShell::Posix,
         session_shell: None,
     };
-    let detected_shell = if args.remote_shell.is_some() || args.winserver {
-        None
+    let auto_detect_shell = args.remote_shell.is_none() && !args.winserver;
+    let cached_shell = if auto_detect_shell {
+        ssh_session
+            .as_ref()
+            .and_then(SshSession::cached_remote_shell)
     } else {
-        let probe = build_shell_probe(&probe_request);
-        Some(run_shell_probe(&ssh_session, &probe, deadline)?)
+        None
     };
-    let remote_mode = resolve_remote_mode(args, detected_shell);
-    if remote_mode.terminal_shell != RemoteShellKind::Posix {
-        // Windows environment variable names are case-insensitive: re-filter
-        // with case-insensitive reserved-name checks and first-wins deduplication.
-        let reserved = reserved_environment_value_lengths(
-            std::iter::empty(),
-            initial_payload
-                .reversetunnels
-                .iter()
-                .filter_map(|request| request.environmentvariable.as_deref()),
-        );
-        let mut windows_names = std::collections::BTreeSet::new();
-        locale_environment = bounded_locale_environment(
-            resolved
-                .set_env
-                .iter()
-                .cloned()
-                .chain(crate::client_environment::ssh_send_environment(
-                    &resolved.send_env,
-                ))
-                .filter(|(name, _)| {
-                    !reserved
-                        .keys()
-                        .any(|reserved| reserved.eq_ignore_ascii_case(name))
-                        && windows_names.insert(name.to_ascii_uppercase())
-                }),
-            &reserved,
-            initial_payload.flowcontrol,
-            initial_payload.command.as_deref(),
-        )
-        .map_err(crate::forward_config::ForwardConfigError::EnvironmentPacketTooLarge)?;
-        if args.jumphost.is_some() {
-            bound_jumphost_locale_environment(&initial_payload, &mut locale_environment)
-                .map_err(crate::forward_config::ForwardConfigError::JumphostPacketTooLarge)?;
-        }
-    }
+    let mut remote_mode = resolve_remote_mode(
+        args,
+        if auto_detect_shell {
+            Some(cached_shell.unwrap_or(RemoteShell::Posix))
+        } else {
+            None
+        },
+    );
     let provisional = provisional_credentials()?;
-
-    let request = BootstrapRequest {
-        user,
-        host_alias: destination.host,
+    let make_bootstrap_request = |mode: &RemoteMode| BootstrapRequest {
+        user: user.clone(),
+        host_alias: destination.host.clone(),
         jumphost: args.jumphost.clone(),
-        terminal_path: remote_mode.terminal_path.clone(),
+        terminal_path: mode.terminal_path.clone(),
         server_fifo: args.serverfifo.clone(),
         kill_other_sessions: args.kill_other_sessions,
         verbose: args.verbose,
         ssh_options: args.ssh_option.clone(),
         ssh_config: ssh_config.clone(),
-        term,
-        remote_shell: remote_mode.bootstrap_shell,
-        session_shell: (remote_mode.terminal_shell == RemoteShellKind::Powershell)
+        term: term.clone(),
+        remote_shell: mode.bootstrap_shell,
+        session_shell: (mode.terminal_shell == RemoteShellKind::Powershell)
             .then(|| "powershell.exe".to_owned()),
     };
-    if remote_mode.bootstrap_shell == RemoteShell::Cmd {
-        // cmd.exe cannot quote the credential line, so anything unusual in
-        // TERM or the paths must be rejected before it reaches the remote.
-        for value in [
-            request.term.as_str(),
-            provisional.id.as_str(),
-            provisional.passkey.as_str(),
-        ] {
-            if !cmd_safe(value) {
-                return Err(ClientError::Unsupported(
-                    "Windows bootstrap requires alphanumeric TERM and credentials",
-                ));
+    let mut request = make_bootstrap_request(&remote_mode);
+    let (mut credentials, mut session_binds) = match run_destination_bootstrap(
+        args,
+        runner,
+        ssh_session.as_ref(),
+        &resolved.dump,
+        &request,
+        &provisional,
+        deadline,
+    ) {
+        Ok(result) => result,
+        Err(initial_error) if auto_detect_shell && is_shell_mismatch_candidate(&initial_error) => {
+            if cached_shell.is_some() {
+                if let Some(session) = ssh_session.as_ref() {
+                    session.clear_cached_remote_shell();
+                }
+            }
+            let mut probe = build_shell_probe(&probe_request);
+            // Windows cmd.exe returns exit code 255 when a piped POSIX bootstrap
+            // (`printf ... | ...`) fails. When we don't already have an active
+            // SSH ControlMaster, probe in BatchMode=yes so an interactive SSH
+            // auth/transport 255 fails immediately without re-prompting.
+            let ssh_master_active = ssh_session
+                .as_ref()
+                .is_some_and(SshSession::has_active_master);
+            if matches!(initial_error, ClientError::SshNonZero(Some(255))) && !ssh_master_active {
+                probe.args.insert(0, "-oBatchMode=yes".to_owned());
+            }
+            let probe_runner: &dyn SshRunner = match ssh_session.as_ref() {
+                Some(session) => session,
+                None => runner,
+            };
+            match run_shell_probe(probe_runner, &probe, deadline) {
+                Ok(probed_shell) if probed_shell != remote_mode.bootstrap_shell => {
+                    if let Some(session) = ssh_session.as_ref() {
+                        session.cache_remote_shell(probed_shell);
+                    }
+                    remote_mode = resolve_remote_mode(args, Some(probed_shell));
+                    request = make_bootstrap_request(&remote_mode);
+                    run_destination_bootstrap(
+                        args,
+                        runner,
+                        ssh_session.as_ref(),
+                        &resolved.dump,
+                        &request,
+                        &provisional,
+                        deadline,
+                    )?
+                }
+                _ => return Err(initial_error),
             }
         }
-    }
-    let invocation = build_invocation(&request, &provisional);
-    et_cli::logging::verbose(1, bootstrap_log_message(&request));
-    // #879: the ssh that opens the connection must see the recorder. Bypass
-    // the private control master for that invocation so it authenticates
-    // through IdentityAgent instead of an already-open master.
-    let (mut credentials, mut session_binds) = if args.forward_ssh_agent {
-        let (credentials, bind) = crate::ssh_agent_bootstrap::run_capturing(
-            runner,
-            &invocation,
-            &resolved.dump,
-            "destination",
-            deadline,
-        )?;
-        (credentials, bind.into_iter().collect::<Vec<_>>())
-    } else {
-        (
-            run_bootstrap(&ssh_session, &invocation, deadline)?,
-            Vec::new(),
-        )
+        Err(initial_error) => return Err(initial_error),
     };
+    if remote_mode.terminal_shell != RemoteShellKind::Posix {
+        locale_environment =
+            build_windows_locale_environment(&resolved, &initial_payload, args.jumphost.is_some())?;
+    }
     et_cli::logging::info("etserver started");
     // Without a jumphost the ET connection goes straight to the destination.
     // With one, upstream starts a second `etterminal --jump` on the jumphost
@@ -446,25 +497,12 @@ fn run_client(
         let jump_effective_user = jump_user
             .map(str::to_owned)
             .or_else(|| jump_resolved.user.clone());
-        let jump_session = SshSession::start(
-            runner,
-            SshMasterTarget {
-                host_alias: &jump_host,
-                user: jump_effective_user.as_deref(),
-                resolved_host: &jump_resolved.hostname,
-                resolved_port: jump_resolved.port,
-                jumphost: None,
-            },
-            &[],
-            ssh_config.as_deref(),
-            deadline,
-        );
         let jump_request = JumpBootstrapRequest {
             jumphost: jumphost.to_owned(),
             destination_host: endpoint.host.clone(),
             destination_port: endpoint.port,
             jump_server_fifo: args.jserverfifo.clone(),
-            terminal_path: args.terminal_path.clone(),
+            terminal_path: jump_terminal_path(args, remote_mode.bootstrap_shell),
             kill_other_sessions: args.kill_other_sessions,
             verbose: args.verbose,
             ssh_config: ssh_config.clone(),
@@ -487,6 +525,20 @@ fn run_client(
                 session_binds.insert(0, bind);
             }
         } else {
+            let jump_session = SshSession::start(
+                runner,
+                SshMasterTarget {
+                    host_alias: &jump_host,
+                    user: jump_effective_user.as_deref(),
+                    resolved_host: &jump_resolved.hostname,
+                    resolved_port: jump_resolved.port,
+                    jumphost: None,
+                    user_control_path: resolved_user_control_path(&jump_resolved, false),
+                },
+                &[],
+                ssh_config.as_deref(),
+                deadline,
+            );
             credentials = run_bootstrap(&jump_session, &jump_invocation, deadline)?;
         }
         endpoint = Endpoint {
@@ -518,6 +570,7 @@ fn run_client(
         deadline,
     )?;
     agent_forward.established();
+    let mut persisted_session_name: Option<String> = None;
     if let Some(name) = args.session_name.as_deref() {
         if args.jumphost.is_none() && !args.no_pty && !args.no_persist {
             crate::session_store::save_direct(
@@ -528,6 +581,24 @@ fn run_client(
                 &credentials.id,
                 &credentials.passkey,
             )?;
+            persisted_session_name = Some(name.to_owned());
+        }
+    } else if should_auto_name_session(args) {
+        let name = crate::session_store::make_default_session_name();
+        match crate::session_store::save_direct(
+            &name,
+            &endpoint.host,
+            endpoint.port,
+            probe_request.user.as_deref(),
+            &credentials.id,
+            &credentials.passkey,
+        ) {
+            Ok(()) => persisted_session_name = Some(name),
+            Err(error) => {
+                et_cli::logging::warn(format!(
+                    "could not persist auto-generated session '{name}': {error}"
+                ));
+            }
         }
     }
     #[cfg(unix)]
@@ -543,6 +614,14 @@ fn run_client(
         crate::local_daemon::ready().map_err(|e| ClientError::Terminal(e.to_string()))?;
         return Ok(0);
     }
+    #[cfg(unix)]
+    let (forwarder, skipped) = et_net::forward::Forwarder::start_with_origins_deadline_inline(
+        local_sources,
+        deadline.expires_at(),
+        std::sync::Arc::new(et_net::forward::SystemForwardResolver),
+    )
+    .map_err(|error| ClientError::Terminal(error.to_string()))?;
+    #[cfg(not(unix))]
     let (forwarder, skipped) = et_net::forward::Forwarder::start_with_origins_deadline(
         local_sources,
         deadline.expires_at(),
@@ -581,6 +660,8 @@ fn run_client(
     // Keystrokes read while waiting between reconnect attempts; the terminal
     // loop sends them once the session recovers, like upstream's BackedWriter.
     let reconnect_input = crate::client_terminal::ReconnectInput::default();
+    let touch_name = persisted_session_name.clone();
+    let touch_id = credentials.id.clone();
     let reconnect_session = |connection: &mut Connection| {
         let outcome = if local_mode {
             reconnect(
@@ -599,14 +680,28 @@ fn run_client(
                 &reconnect_input,
             )
         }?;
-        agent_forward.reconnected(outcome)
+        let outcome = agent_forward.reconnected(outcome)?;
+        if outcome == ReconnectOutcome::Recovered {
+            if let Some(name) = touch_name.as_deref() {
+                let _ = crate::session_store::touch_session(name, &touch_id);
+            }
+        }
+        Ok(outcome)
     };
+    let session_ref =
+        persisted_session_name
+            .as_deref()
+            .map(|name| crate::session_store::SessionRef {
+                name,
+                id: &credentials.id,
+            });
     #[cfg(unix)]
     if let Some(prepared) = local_session {
         return crate::local_session::run(
             connection,
             args,
             &credentials.id,
+            session_ref,
             prepared,
             forwarder,
             reconnect_session,
@@ -628,15 +723,14 @@ fn run_client(
             no_pty: args.no_pty,
             stdio_forward: args.stdio_forward.is_some(),
             reconnect_input: &reconnect_input,
+            session: session_ref,
         },
         forwarder,
         reconnect_session,
     )?;
     if finish.remote_ended {
-        if let Some(name) = args.session_name.as_deref() {
-            if !args.no_persist && args.jumphost.is_none() {
-                crate::session_store::forget_ended(name, &credentials.id);
-            }
+        if let Some(name) = persisted_session_name.as_deref() {
+            crate::session_store::forget_ended(name, &credentials.id);
         }
     }
     Ok(finish.code)
@@ -657,6 +751,7 @@ fn reconnect_with_retry(
     resolver: &dyn EndpointResolver,
     input: &crate::client_terminal::ReconnectInput,
 ) -> Result<ReconnectOutcome, ClientError> {
+    let mut backoff = ReconnectBackoff::default();
     retry_transient(
         || {
             reconnect(
@@ -669,7 +764,7 @@ fn reconnect_with_retry(
         },
         |error| {
             et_cli::logging::info(format!("reconnect attempt failed, retrying: {error}"));
-            reconnect_wait_aborted(RECONNECT_RETRY_DELAY, input)
+            reconnect_wait_aborted(backoff.next_delay(), input)
         },
     )
 }
@@ -725,7 +820,47 @@ fn wait_for_interrupt(
     delay: Duration,
     input: &crate::client_terminal::ReconnectInput,
 ) -> bool {
-    use rustix::event::{poll, PollFd, PollFlags};
+    wait_for_interrupt_with_fallback(&stdin, None::<&std::io::Stdout>, delay, input)
+}
+
+/// EternalTerminal #947: like [`wait_for_interrupt`], switching to a readable
+/// tty `fallback` (stdout) on `POLLNVAL`, and sleeping the remaining backoff
+/// delay if input remains unpollable instead of tight-looping reconnects.
+#[cfg(unix)]
+fn wait_for_interrupt_with_fallback(
+    stdin: impl std::os::fd::AsFd,
+    fallback: Option<impl std::os::fd::AsFd>,
+    delay: Duration,
+    input: &crate::client_terminal::ReconnectInput,
+) -> bool {
+    wait_for_interrupt_with_poll(stdin, fallback, delay, input, |fd, timeout| {
+        let mut descriptors = [rustix::event::PollFd::new(
+            &fd,
+            rustix::event::PollFlags::IN,
+        )];
+        match rustix::event::poll(&mut descriptors, Some(timeout)) {
+            Ok(0) => Ok(None),
+            Ok(_) => Ok(Some(descriptors[0].revents())),
+            Err(error) => Err(error),
+        }
+    })
+}
+
+#[cfg(unix)]
+fn wait_for_interrupt_with_poll<P>(
+    stdin: impl std::os::fd::AsFd,
+    fallback: Option<impl std::os::fd::AsFd>,
+    delay: Duration,
+    input: &crate::client_terminal::ReconnectInput,
+    mut poll_fd: P,
+) -> bool
+where
+    P: FnMut(
+        std::os::fd::BorrowedFd<'_>,
+        &rustix::time::Timespec,
+    ) -> Result<Option<rustix::event::PollFlags>, rustix::io::Errno>,
+{
+    use rustix::event::PollFlags;
     use rustix::time::Timespec;
 
     const CTRL_C: u8 = 0x03;
@@ -736,6 +871,7 @@ fn wait_for_interrupt(
             std::thread::sleep(left);
         }
     };
+    let mut use_fallback = false;
     loop {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
@@ -744,18 +880,42 @@ fn wait_for_interrupt(
         let Ok(timeout) = Timespec::try_from(remaining) else {
             return false;
         };
-        let mut descriptors = [PollFd::new(&stdin, PollFlags::IN)];
-        match poll(&mut descriptors, Some(&timeout)) {
-            Ok(0) => return false,
-            Ok(_) => {
-                if !descriptors[0].revents().contains(PollFlags::IN) {
+        let active_fd = if use_fallback {
+            fallback
+                .as_ref()
+                .expect("fallback enabled only when available")
+                .as_fd()
+        } else {
+            stdin.as_fd()
+        };
+        match poll_fd(active_fd, &timeout) {
+            Ok(None) => return false,
+            Ok(Some(revents)) => {
+                if revents.contains(PollFlags::NVAL) {
+                    if !use_fallback {
+                        if let Some(candidate) = fallback.as_ref() {
+                            if crate::client_terminal::should_fallback_to_stdout_tty(
+                                true,
+                                rustix::termios::isatty(&stdin),
+                                rustix::termios::isatty(candidate),
+                                rustix::fs::fcntl_getfl(candidate).ok(),
+                            ) {
+                                use_fallback = true;
+                                continue;
+                            }
+                        }
+                    }
+                    sleep_remaining();
+                    return false;
+                }
+                if !revents.contains(PollFlags::IN) {
                     sleep_remaining();
                     return false;
                 }
                 // Read the descriptor directly: bytes left in std's stdin
                 // buffer would be invisible to the terminal loop's poll.
                 let mut bytes = [0u8; 256];
-                match rustix::io::read(stdin.as_fd(), &mut bytes) {
+                match rustix::io::read(active_fd, &mut bytes) {
                     // EOF: stdin is gone, nothing to poll for any more.
                     Ok(0) => {
                         sleep_remaining();
@@ -763,7 +923,7 @@ fn wait_for_interrupt(
                     }
                     Ok(count) if bytes[..count].contains(&CTRL_C) => return true,
                     Ok(count) => input.keep(&bytes[..count]),
-                    Err(error) if error == rustix::io::Errno::INTR => {}
+                    Err(rustix::io::Errno::INTR | rustix::io::Errno::AGAIN) => continue,
                     Err(_) => {
                         sleep_remaining();
                         return false;
@@ -859,7 +1019,25 @@ fn effective_user(
     command_user(positional, option).or(ssh_config)
 }
 
+fn jump_terminal_path(args: &ClientArgs, destination_shell: RemoteShell) -> Option<String> {
+    let path = args.terminal_path.as_deref()?;
+    // A destination-only Windows executable path (e.g. `C:\...\et.exe`) cannot
+    // execute on a POSIX jumphost; let the jumphost resolve `etterminal` via PATH.
+    if destination_shell == RemoteShell::Cmd
+        && (path.contains('\\') || path.to_ascii_lowercase().ends_with(".exe"))
+    {
+        return None;
+    }
+    Some(path.to_owned())
+}
+
 fn validate_bootstrap_mode(args: &ClientArgs) -> Result<(), ClientError> {
+    #[cfg(windows)]
+    if args.forward_ssh_agent {
+        return Err(ClientError::Unsupported(
+            "SSH agent forwarding is not supported on Windows",
+        ));
+    }
     if args.jserverfifo.is_some() && args.jumphost.is_none() {
         return Err(ClientError::Unsupported(
             "--jserverfifo requires --jumphost",
@@ -967,6 +1145,111 @@ fn effective_ssh_args(
         }
     }
     Ok(args)
+}
+
+fn resolved_user_control_path(
+    resolved: &crate::ssh_config::ResolvedSshConfig,
+    cli_control_path_override: bool,
+) -> UserControlPath<'_> {
+    if cli_control_path_override {
+        return UserControlPath::Unknown;
+    }
+    match resolved.raw_control_path.as_deref() {
+        Some(path) if path.eq_ignore_ascii_case("none") => UserControlPath::None,
+        Some(path) => UserControlPath::Configured(path),
+        None if resolved.saw_control_directive => UserControlPath::None,
+        None => UserControlPath::Unknown,
+    }
+}
+
+fn is_shell_mismatch_candidate(error: &ClientError) -> bool {
+    matches!(error, ClientError::SshNonZero(Some(_)))
+        || matches!(error, ClientError::MissingIdPasskeyMarker)
+}
+
+fn build_windows_locale_environment(
+    resolved: &crate::ssh_config::ResolvedSshConfig,
+    initial_payload: &et_core::proto::InitialPayload,
+    has_jumphost: bool,
+) -> Result<Vec<(String, String)>, ClientError> {
+    // Windows environment variable names are case-insensitive: re-filter
+    // with case-insensitive reserved-name checks and first-wins deduplication.
+    let reserved = reserved_environment_value_lengths(
+        std::iter::empty(),
+        initial_payload
+            .reversetunnels
+            .iter()
+            .filter_map(|request| request.environmentvariable.as_deref()),
+    );
+    let mut windows_names = std::collections::BTreeSet::new();
+    let mut locale_environment = bounded_locale_environment(
+        resolved
+            .set_env
+            .iter()
+            .cloned()
+            .chain(crate::client_environment::ssh_send_environment(
+                &resolved.send_env,
+            ))
+            .filter(|(name, _)| {
+                !reserved
+                    .keys()
+                    .any(|reserved| reserved.eq_ignore_ascii_case(name))
+                    && windows_names.insert(name.to_ascii_uppercase())
+            }),
+        &reserved,
+        initial_payload.flowcontrol,
+        initial_payload.command.as_deref(),
+    )
+    .map_err(crate::forward_config::ForwardConfigError::EnvironmentPacketTooLarge)?;
+    if has_jumphost {
+        bound_jumphost_locale_environment(initial_payload, &mut locale_environment)
+            .map_err(crate::forward_config::ForwardConfigError::JumphostPacketTooLarge)?;
+    }
+    Ok(locale_environment)
+}
+
+fn run_destination_bootstrap(
+    args: &ClientArgs,
+    runner: &dyn SshRunner,
+    ssh_session: Option<&SshSession<'_>>,
+    resolved_dump: &str,
+    request: &BootstrapRequest,
+    provisional: &Credentials,
+    deadline: Deadline,
+) -> Result<(Credentials, Vec<Vec<u8>>), ClientError> {
+    if request.remote_shell == RemoteShell::Cmd {
+        // cmd.exe cannot quote the credential line, so anything unusual in
+        // TERM or the paths must be rejected before it reaches the remote.
+        for value in [
+            request.term.as_str(),
+            provisional.id.as_str(),
+            provisional.passkey.as_str(),
+        ] {
+            if !cmd_safe(value) {
+                return Err(ClientError::Unsupported(
+                    "Windows bootstrap requires alphanumeric TERM and credentials",
+                ));
+            }
+        }
+    }
+    let invocation = build_invocation(request, provisional);
+    et_cli::logging::verbose(1, bootstrap_log_message(request));
+    // #879: the ssh that opens the connection must see the recorder. Bypass
+    // the private control master for that invocation so it authenticates
+    // through IdentityAgent instead of an already-open master.
+    if args.forward_ssh_agent {
+        let (credentials, bind) = crate::ssh_agent_bootstrap::run_capturing(
+            runner,
+            &invocation,
+            resolved_dump,
+            "destination",
+            deadline,
+        )?;
+        Ok((credentials, bind.into_iter().collect()))
+    } else {
+        let session = ssh_session.expect("ssh session started when agent forwarding is disabled");
+        Ok((run_bootstrap(session, &invocation, deadline)?, Vec::new()))
+    }
 }
 
 /// Session `-o` scalars use the last value, while OpenSSH uses the first.
@@ -1406,6 +1689,19 @@ mod tests {
     }
 
     #[test]
+    fn reconnect_backoff_escalates_caps_and_resets() {
+        let mut backoff = ReconnectBackoff::default();
+        assert_eq!(backoff.next_delay(), Duration::from_millis(100));
+        assert_eq!(backoff.next_delay(), Duration::from_millis(200));
+        assert_eq!(backoff.next_delay(), Duration::from_millis(500));
+        assert_eq!(backoff.next_delay(), Duration::from_millis(1000));
+        assert_eq!(backoff.next_delay(), Duration::from_millis(1000));
+        backoff.reset();
+        assert_eq!(backoff.next_delay(), Duration::from_millis(100));
+        assert_eq!(backoff.next_delay(), Duration::from_millis(200));
+    }
+
+    #[test]
     fn selected_ssh_config_maps_flags_and_none() {
         let ambient = ClientArgs::try_parse_from(["et", "host"]).unwrap();
         assert_eq!(selected_ssh_config(&ambient).unwrap(), None);
@@ -1647,6 +1943,148 @@ mod tests {
                 terminal_shell: RemoteShellKind::Posix,
                 terminal_path: None,
             }
+        );
+    }
+
+    #[test]
+    fn jump_terminal_path_drops_windows_destination_exe_for_posix_jumphost() {
+        let args = ClientArgs::try_parse_from([
+            "et",
+            "-J",
+            "jump",
+            "--winserver",
+            "--terminal-path",
+            r"C:\Users\dev\AppData\Local\et\et.exe",
+            "winhost",
+        ])
+        .unwrap();
+        assert_eq!(jump_terminal_path(&args, RemoteShell::Cmd), None);
+
+        let posix = ClientArgs::try_parse_from([
+            "et",
+            "-J",
+            "jump",
+            "--terminal-path",
+            "/opt/et/bin/etterminal",
+            "linhost",
+        ])
+        .unwrap();
+        assert_eq!(
+            jump_terminal_path(&posix, RemoteShell::Posix).as_deref(),
+            Some("/opt/et/bin/etterminal")
+        );
+    }
+
+    #[test]
+    fn should_auto_name_session_excludes_non_interactive_and_opt_out_modes() {
+        let interactive = ClientArgs::try_parse_from(["et", "host"]).unwrap();
+        assert!(should_auto_name_session(&interactive));
+        for argv in [
+            &["et", "--name", "work", "host"][..],
+            &["et", "--no-persist", "host"][..],
+            &["et", "--no-terminal", "host"][..],
+            &["et", "-T", "host", "true"][..],
+            &["et", "-N", "host"][..],
+            &["et", "-W", "127.0.0.1:80", "host"][..],
+            &["et", "-J", "jump", "host"][..],
+            &["et", "--command", "echo hi", "host"][..],
+            &["et", "host", "echo", "hi"][..],
+            &["et", "--ctl", "host"][..],
+            &["et", "-f", "-N", "host"][..],
+            &["et", "-S", "/tmp/mux.sock", "host"][..],
+        ] {
+            let parsed = ClientArgs::try_parse_from(argv).unwrap();
+            assert!(
+                !should_auto_name_session(&parsed),
+                "expected no auto-generated session name for {argv:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reconnect_wait_poll_nval_falls_back_to_readable_tty_stdout() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+
+        let pair = portable_pty::native_pty_system()
+            .openpty(portable_pty::PtySize::default())
+            .unwrap();
+        let tty_name = pair.master.tty_name().unwrap();
+        let tty_in = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&tty_name)
+            .unwrap();
+        let tty_out = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&tty_name)
+            .unwrap();
+        let mut master = pair.master.take_writer().unwrap();
+        master.write_all(b"ok\n").unwrap();
+
+        let input = crate::client_terminal::ReconnectInput::default();
+        let mut polled_fds = Vec::new();
+        let aborted = wait_for_interrupt_with_poll(
+            &tty_in,
+            Some(&tty_out),
+            Duration::from_millis(80),
+            &input,
+            |fd, timeout| {
+                polled_fds.push(fd.as_raw_fd());
+                if fd.as_raw_fd() == tty_in.as_raw_fd() {
+                    return Ok(Some(rustix::event::PollFlags::NVAL));
+                }
+                let mut descriptors = [rustix::event::PollFd::new(
+                    &fd,
+                    rustix::event::PollFlags::IN,
+                )];
+                match rustix::event::poll(&mut descriptors, Some(timeout)) {
+                    Ok(0) => Ok(None),
+                    Ok(_) => Ok(Some(descriptors[0].revents())),
+                    Err(error) => Err(error),
+                }
+            },
+        );
+        assert!(!aborted);
+        assert!(
+            polled_fds.len() >= 2,
+            "expected fallback poll: {polled_fds:?}"
+        );
+        assert_eq!(polled_fds[0], tty_in.as_raw_fd());
+        assert!(polled_fds
+            .iter()
+            .skip(1)
+            .all(|&fd| fd == tty_out.as_raw_fd()));
+        let mut kept = [0u8; 32];
+        let count = input.take_into(&mut kept);
+        assert_eq!(&kept[..count], b"ok\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reconnect_wait_poll_nval_without_fallback_sleeps_remaining_delay() {
+        let (local, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let input = crate::client_terminal::ReconnectInput::default();
+        let mut polls = 0usize;
+        let started = std::time::Instant::now();
+        let aborted = wait_for_interrupt_with_poll(
+            &local,
+            None::<&std::os::unix::net::UnixStream>,
+            Duration::from_millis(60),
+            &input,
+            |_, _| {
+                polls += 1;
+                Ok(Some(rustix::event::PollFlags::NVAL))
+            },
+        );
+        assert!(!aborted);
+        assert_eq!(polls, 1);
+        assert!(
+            started.elapsed() >= Duration::from_millis(45),
+            "POLLNVAL returned without sleeping backoff: {:?}",
+            started.elapsed()
         );
     }
 }

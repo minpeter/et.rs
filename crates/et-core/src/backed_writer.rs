@@ -23,12 +23,15 @@ pub const DISCONNECT_BUFFER_BYTES: i64 = 64 * 1024 * 1024;
 pub const MAX_RECOVERY_BACKUP_BYTES: i64 = 76 * 1024 * 1024;
 pub const MAX_BACKUP_PACKETS: usize = 262_144;
 pub const MAX_DISCONNECT_PACKETS: usize = 262_144;
-/// Per-packet container overhead (`Vec<u8>` header + `Arc` pointer) included
-/// in `backup_size` and `disconnected_bytes` accounting (EternalTerminal #946)
-/// so tiny-packet floods cannot pin unbounded heap overhead under the 64 MiB
-/// byte cap.
+/// Estimated per-entry container and allocator overhead in `backup`:
+/// the `VecDeque` slot (`Arc<[u8]>`), the `Arc` control block inline with
+/// the slice payload (`2 * usize`), the 4-byte wire length prefix stored in
+/// the frame buffer, and allocator metadata for the single heap allocation.
+/// Accounting for this keeps actual RSS within [`MAX_BACKUP_BYTES`] even
+/// under streams of tiny packets (e.g. keepalives and 1-byte interactive echoes).
 pub const PACKET_OVERHEAD_BYTES: i64 =
-    (std::mem::size_of::<Vec<u8>>() + std::mem::size_of::<std::sync::Arc<Vec<u8>>>()) as i64;
+    (std::mem::size_of::<std::sync::Arc<[u8]>>() + 2 * std::mem::size_of::<usize>() + 4 + 16)
+        as i64;
 
 /// Total memory bytes accounted for a queued packet with `payload_len` bytes:
 /// 2-byte inner header + payload + AEAD MAC + per-packet container overhead.
@@ -87,7 +90,7 @@ pub const ACK_RETAIN_FLOOR_PACKETS: usize = 16;
 pub enum WriterOutcome {
     Skipped,
     BufferedOnly,
-    Send(std::sync::Arc<Vec<u8>>),
+    Send(std::sync::Arc<[u8]>),
 }
 
 pub struct ReservedWrite {
@@ -95,16 +98,13 @@ pub struct ReservedWrite {
     nonce: [u8; crate::crypto::NONCE_LEN],
     key: [u8; crate::crypto::KEY_LEN],
     packet_wire_len: usize,
+    sodium: et_sodium::Initialized,
 }
 
 impl ReservedWrite {
-    pub fn encrypt(&self, payload: &[u8]) -> std::sync::Arc<Vec<u8>> {
-        std::sync::Arc::new(CryptoHandler::encrypt_detached(
-            &self.prefix,
-            payload,
-            &self.nonce,
-            &self.key,
-        ))
+    pub fn encrypt(&self, payload: &[u8]) -> std::sync::Arc<[u8]> {
+        self.sodium
+            .secretbox_with_prefix_arc(&self.prefix, payload, &self.nonce, &self.key)
     }
 
     pub fn header(&self) -> u8 {
@@ -136,7 +136,7 @@ impl std::error::Error for RecoverError {}
 #[derive(Clone)]
 pub struct BackedWriter {
     crypto: CryptoHandler,
-    backup: VecDeque<std::sync::Arc<Vec<u8>>>,
+    backup: VecDeque<std::sync::Arc<[u8]>>,
     backup_size: i64,
     disconnected_bytes: i64,
     disconnected_packets: usize,
@@ -196,13 +196,14 @@ impl BackedWriter {
             nonce,
             key,
             packet_wire_len,
+            sodium: self.crypto.sodium(),
         })
     }
 
     pub fn commit_write(
         &mut self,
         reserved: ReservedWrite,
-        frame: std::sync::Arc<Vec<u8>>,
+        frame: std::sync::Arc<[u8]>,
     ) -> WriterOutcome {
         let packet_wire_len = reserved.packet_wire_len;
         let entry_bytes = packet_wire_len as i64 + PACKET_OVERHEAD_BYTES;
@@ -456,7 +457,7 @@ mod tests {
     fn connected_backup_without_acknowledgements_keeps_upstream_cap() {
         // A peer that never acknowledges (upstream client) keeps 64 MiB.
         let mut w = writer(true);
-        let chunk = vec![0u8; 4 * 1024 * 1024 - 64];
+        let chunk = vec![0u8; 4 * 1024 * 1024 - (2 + MAC_LEN + PACKET_OVERHEAD_BYTES as usize)];
         for _ in 0..3 {
             w.write_packet(0, &chunk).unwrap();
         }
@@ -464,7 +465,7 @@ mod tests {
         for _ in 3..17 {
             w.write_packet(0, &chunk).unwrap();
         }
-        // 17 x ~4 MiB exceeds 64 MiB: only the oldest packet is gone.
+        // 17 x 4 MiB exceeds 64 MiB: only the oldest packet is gone.
         assert_eq!(w.recover(0), Err(RecoverError::TooFarBehind));
         assert_eq!(w.recover(1).unwrap().len(), 16);
     }

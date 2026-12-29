@@ -121,3 +121,29 @@ fn a_recovered_transport_starts_a_fresh_interval() {
     assert!(!clock.probe_due(recovered + PROBE - Duration::from_millis(1)));
     assert!(clock.probe_due(recovered + PROBE));
 }
+
+/// EternalTerminal #943: writing outbound traffic (or volume ACKs) over a
+/// black-holed link proves nothing about the peer and must not postpone either
+/// the keepalive probe or the dead-link verdict.
+#[test]
+fn outbound_writes_never_postpone_probe_or_dead_verdict() {
+    let start = Instant::now();
+    let clock = KeepaliveClock::new(INTERVAL, start);
+    // Simulate continuous outbound ticks every 100ms with zero inbound reads.
+    let mut probe_sent_at = None;
+    let mut dead_at = None;
+    for step in 0..=(INTERVAL.as_millis() as u64 * 2 + 200) / 100 {
+        let now = start + Duration::from_millis(step * 100);
+        if clock.probe_due(now) {
+            assert!(probe_sent_at.is_none());
+            probe_sent_at = Some(now - start);
+            clock.probe_sent(now);
+        }
+        if clock.dead(now, true) {
+            dead_at = Some(now - start);
+            break;
+        }
+    }
+    assert_eq!(probe_sent_at, Some(PROBE));
+    assert_eq!(dead_at, Some(INTERVAL * 2));
+}

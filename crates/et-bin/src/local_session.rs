@@ -117,6 +117,7 @@ struct Passenger {
     orphaned: bool,
     failed: bool,
     read_input: bool,
+    read_from_output: bool,
     queued: Vec<u8>,
     marker: Option<ExitMarker>,
     status: Option<u32>,
@@ -137,6 +138,15 @@ impl Passenger {
         let input = NonblockingFile::new(fds.next().unwrap(), flags[0])?;
         let output = NonblockingFile::new(fds.next().unwrap(), flags[1])?;
         let stderr = fds.next().unwrap();
+        // EternalTerminal #947: on macOS `/dev/tty` stdin can return POLLNVAL
+        // on poll(2); fall back to reading from stdout when both are ttys and
+        // stdout is readable.
+        let read_from_output = crate::client_terminal::should_fallback_to_stdout_tty(
+            crate::client_terminal::probe_poll_nval(&input.file),
+            input.file.is_terminal(),
+            output.file.is_terminal(),
+            Some(flags[1]),
+        );
         Ok(Self {
             peer,
             input,
@@ -145,11 +155,42 @@ impl Passenger {
             orphaned: false,
             failed: false,
             read_input: true,
+            read_from_output,
             queued: Vec::new(),
             marker: command.then(ExitMarker::new),
             status: None,
             size: None,
         })
+    }
+    fn input_file(&self) -> &File {
+        if self.read_from_output {
+            &self.output.file
+        } else {
+            &self.input.file
+        }
+    }
+    fn input_file_mut(&mut self) -> &mut File {
+        if self.read_from_output {
+            &mut self.output.file
+        } else {
+            &mut self.input.file
+        }
+    }
+    /// EternalTerminal #947: switch to a readable tty stdout once on `POLLNVAL`,
+    /// or disable passenger input polling so the loop can never spin at 100% CPU.
+    fn handle_input_poll_nval(&mut self) {
+        if !self.read_from_output
+            && crate::client_terminal::should_fallback_to_stdout_tty(
+                true,
+                self.input.file.is_terminal(),
+                self.output.file.is_terminal(),
+                Some(self.output.original),
+            )
+        {
+            self.read_from_output = true;
+        } else {
+            self.read_input = false;
+        }
     }
     fn receive(&mut self, bytes: &[u8]) -> io::Result<()> {
         let bytes = if let Some(marker) = self.marker.as_mut() {
@@ -196,6 +237,10 @@ struct Runtime {
     idle: Instant,
     primary_finished: bool,
     primary_status: i32,
+    title_tracker: Option<crate::session_store::TitleTracker>,
+    /// Reused 16 KiB passenger stdin buffer so `pump_passenger` avoids stack
+    /// zeroing and per-read heap churn.
+    passenger_input_buf: Vec<u8>,
 }
 
 pub struct Prepared {
@@ -208,9 +253,10 @@ pub fn prepare(args: &ClientArgs) -> Result<Option<Prepared>, ClientError> {
     if !enabled(args) {
         return Ok(None);
     }
+    let needs_posix_shell = args.ctl || mux::master(args);
     if (args.no_pty && !args.no_remote_command)
         || args.stdio_forward.is_some()
-        || args.remote_is_windows()
+        || (needs_posix_shell && args.remote_is_windows())
     {
         return Err(ClientError::Unsupported(
             "local mux/control sessions require a POSIX shell (no -T/-W)",
@@ -273,6 +319,8 @@ impl Runtime {
                 || (args.background && args.command.is_none())
                 || args.no_terminal,
             primary_status: 0,
+            title_tracker: None,
+            passenger_input_buf: vec![0u8; 16 * 1024],
         };
         if !runtime.primary_finished {
             let fds = vec![
@@ -539,12 +587,11 @@ impl Runtime {
         let Some(passenger) = self.passenger.as_mut() else {
             return false;
         };
-        let mut input = Vec::new();
         let queued = passenger.queued.len();
         let mut failed = passenger.flush().is_err();
         let output_progress = passenger.queued.len() < queued;
         if self.pending.len() < MAX_PENDING && self.stopping.is_none() {
-            if let Ok(size) = rustix::termios::tcgetwinsize(&passenger.input.file) {
+            if let Ok(size) = rustix::termios::tcgetwinsize(passenger.input_file()) {
                 let dimensions = (size.ws_row, size.ws_col);
                 if passenger.size != Some(dimensions) {
                     passenger.size = Some(dimensions);
@@ -562,11 +609,14 @@ impl Runtime {
                 }
             }
         }
+        let mut read_count = 0usize;
         if passenger.read_input && passenger.status.is_none() && self.pending.len() < MAX_PENDING {
-            let mut bytes = [0; 16 * 1024];
-            match passenger.input.file.read(&mut bytes) {
+            match passenger
+                .input_file_mut()
+                .read(&mut self.passenger_input_buf)
+            {
                 Ok(0) => passenger.read_input = false,
-                Ok(count) => input.extend_from_slice(&bytes[..count]),
+                Ok(count) => read_count = count,
                 Err(e)
                     if matches!(
                         e.kind(),
@@ -597,8 +647,16 @@ impl Runtime {
             }
             self.idle = Instant::now();
         }
-        self.input(&input);
-        output_progress || done || !input.is_empty()
+        if read_count > 0 {
+            self.pending.push_back(Packet::new(
+                Kind::TerminalBuffer as u8,
+                et_core::packet::encode_terminal_buffer(
+                    &self.passenger_input_buf[..read_count],
+                    false,
+                ),
+            ));
+        }
+        output_progress || done || read_count > 0
     }
     fn output_blocked(&self, count: usize) -> bool {
         self.passenger
@@ -607,18 +665,34 @@ impl Runtime {
     }
     fn output(&mut self, bytes: &[u8]) {
         self.control.output(bytes);
+        if let Some(tracker) = self.title_tracker.as_mut() {
+            tracker.observe(bytes);
+        }
         if let Some(passenger) = self.passenger.as_mut() {
             if passenger.receive(bytes).is_err() {
                 passenger.fail();
             }
         }
     }
+    #[cfg(test)]
+    fn poll_descriptors<'a>(&'a self, descriptors: &mut Vec<PollFd<'a>>) -> Option<usize> {
+        self.poll_descriptors_with(|fd| {
+            let idx = descriptors.len();
+            descriptors.push(fd);
+            idx
+        })
+    }
+
     /// Local descriptors whose readiness lets [`Runtime::local`] or
     /// [`Runtime::pump_passenger`] progress: pending connections, peer
     /// frames, descriptors, closes and reply space, and the passenger.
-    fn poll_descriptors<'a>(&'a self, descriptors: &mut Vec<PollFd<'a>>) {
+    /// Returns the poll slot watching passenger input, if any.
+    fn poll_descriptors_with<'a>(
+        &'a self,
+        mut push: impl FnMut(PollFd<'a>) -> usize,
+    ) -> Option<usize> {
         for listener in [&self.mux, &self.ctl].into_iter().flatten() {
-            descriptors.push(PollFd::new(listener, PollFlags::IN));
+            push(PollFd::new(listener, PollFlags::IN));
         }
         for peer in self.peers.values() {
             let mut flags = PollFlags::empty();
@@ -629,20 +703,40 @@ impl Runtime {
                 flags |= PollFlags::OUT;
             }
             if !flags.is_empty() {
-                descriptors.push(PollFd::new(&peer.socket, flags));
+                push(PollFd::new(&peer.socket, flags));
             }
         }
+        let mut passenger_input_index = None;
         if let Some(passenger) = self.passenger.as_ref() {
-            if !passenger.queued.is_empty() {
-                descriptors.push(PollFd::new(&passenger.output.file, PollFlags::OUT));
-            }
-            if passenger.read_input
+            let poll_output = !passenger.queued.is_empty();
+            let poll_input = passenger.read_input
                 && passenger.status.is_none()
-                && self.pending.len() < MAX_PENDING
-            {
-                descriptors.push(PollFd::new(&passenger.input.file, PollFlags::IN));
+                && self.pending.len() < MAX_PENDING;
+            if passenger.read_from_output {
+                let mut flags = PollFlags::empty();
+                if poll_output {
+                    flags |= PollFlags::OUT;
+                }
+                if poll_input {
+                    flags |= PollFlags::IN;
+                }
+                if !flags.is_empty() {
+                    let idx = push(PollFd::new(&passenger.output.file, flags));
+                    if poll_input {
+                        passenger_input_index = Some(idx);
+                    }
+                }
+            } else {
+                if poll_output {
+                    push(PollFd::new(&passenger.output.file, PollFlags::OUT));
+                }
+                if poll_input {
+                    passenger_input_index =
+                        Some(push(PollFd::new(&passenger.input.file, PollFlags::IN)));
+                }
             }
         }
+        passenger_input_index
     }
     /// The next local timer: peer and shutdown timeouts, ControlPersist
     /// expiry, and the passenger's terminal size sample.
@@ -659,6 +753,13 @@ impl Runtime {
                 deadline = earliest(deadline, self.idle + Duration::from_secs(persist.seconds));
             }
         }
+        if let Some(at) = self
+            .title_tracker
+            .as_ref()
+            .and_then(crate::session_store::TitleTracker::next_flush_at)
+        {
+            deadline = earliest(deadline, at);
+        }
         deadline
     }
 }
@@ -667,6 +768,7 @@ pub fn run<F>(
     mut connection: Connection,
     args: &ClientArgs,
     session_id: &str,
+    session: Option<crate::session_store::SessionRef<'_>>,
     prepared: Prepared,
     mut forwarder: Forwarder,
     mut reconnect: F,
@@ -675,6 +777,8 @@ where
     F: FnMut(&mut Connection) -> Result<ReconnectOutcome, ClientError>,
 {
     let mut runtime = Runtime::new(args, prepared).map_err(error)?;
+    runtime.title_tracker =
+        session.map(|entry| crate::session_store::TitleTracker::new(entry.name, entry.id));
     struct Raw(bool);
     impl Drop for Raw {
         fn drop(&mut self) {
@@ -694,6 +798,9 @@ where
         &mut runtime,
         &mut reconnect,
     );
+    if let Some(tracker) = runtime.title_tracker.as_mut() {
+        tracker.flush();
+    }
     if let Some(passenger) = runtime.passenger.as_mut() {
         if passenger.status.is_none() {
             passenger.status = Some(
@@ -785,8 +892,9 @@ where
     let mut pending_forward = VecDeque::with_capacity(FORWARD_BACKLOG);
     let mut stream = connection.try_clone_stream().map_err(error)?;
     let forward_wake = forwarder
-        .wake()
-        .and_then(|wake| wake.try_clone().map_err(Into::into))
+        .wake_if_threaded()
+        .map(UnixStream::try_clone)
+        .transpose()
         .map_err(error)?;
     let mut fast_poll = FastPollState::new();
     let mut delivery_gate = DeliveryGate::default();
@@ -795,7 +903,11 @@ where
     let mut pending_output: Option<Vec<u8>> = None;
     let mut transport_ready = true;
     let mut retry = Instant::now();
+    let mut reconnect_backoff = crate::client::ReconnectBackoff::default();
     loop {
+        if let Some(tracker) = runtime.title_tracker.as_mut() {
+            tracker.tick();
+        }
         if stopped.load(std::sync::atomic::Ordering::Relaxed) && runtime.stopping.is_none() {
             runtime.stop();
             if args.close_on_hangup {
@@ -860,6 +972,7 @@ where
             if runtime.stopping.is_none() && Instant::now() >= retry {
                 match reconnect(connection) {
                     Ok(ReconnectOutcome::Recovered) => {
+                        reconnect_backoff.reset();
                         forwarder.set_peer_connected(true);
                         stream = connection.try_clone_stream().map_err(error)?;
                         clock.alive(Instant::now());
@@ -867,7 +980,7 @@ where
                     }
                     Ok(ReconnectOutcome::SessionEnded) => return Ok(0),
                     Err(e) if e.is_transient_reconnect() => {
-                        retry = Instant::now() + Duration::from_secs(1)
+                        retry = Instant::now() + reconnect_backoff.next_delay()
                     }
                     Err(e) => return Err(e),
                 }
@@ -877,64 +990,120 @@ where
             // keeps their order while further transport packets join it.
             flush_forwarding(forwarder, &mut pending_forward)?;
             let mut read_batch = 0;
+            let mut forward_read = 0usize;
             let mut broke_for_credit = false;
             // Read only on readiness (or packets already decoded), like the
             // interactive loop: an upload turn otherwise pays an EAGAIN recv.
             let readable = transport_ready || inbound_ready || connection.has_buffered_read();
+            enum LocalInbound {
+                KeepAlive(Option<i64>),
+                ForwardAccepted,
+                ForwardBacklog(Packet),
+                ForwardError(ClientError),
+                TerminalHandled,
+                TerminalDisconnect,
+                TerminalError(ClientError),
+                Exit(i32),
+            }
             while readable
                 && pending_forward.len() < FORWARD_BACKLOG
                 && pending_output.is_none()
                 && read_batch < READ_BATCH
             {
                 read_batch += 1;
-                match connection.try_read_packet() {
-                    Ok(Some(packet)) => {
-                        progressed = true;
-                        clock.alive(Instant::now());
-                        if packet.header() == Kind::KeepAlive as u8 {
-                            if let Some(ack) = et_core::keepalive::decode_ack(packet.payload()) {
-                                connection.acknowledge_delivery(ack);
+                match connection.try_read_packet_with(|header, payload| {
+                    progressed = true;
+                    clock.alive(Instant::now());
+                    if header == Kind::KeepAlive as u8 {
+                        return LocalInbound::KeepAlive(et_core::keepalive::decode_ack(payload));
+                    }
+                    bytes_since_ack = bytes_since_ack.saturating_add(payload.len());
+                    if is_forward_packet(header) {
+                        if pending_forward.is_empty() {
+                            match forwarder.try_receive_slice(header, payload) {
+                                Ok(true) => return LocalInbound::ForwardAccepted,
+                                Ok(false) => {}
+                                Err(e) => return LocalInbound::ForwardError(error(e)),
                             }
-                            continue;
                         }
-                        bytes_since_ack = bytes_since_ack.saturating_add(packet.payload().len());
-                        if is_forward_packet(packet.header()) {
-                            pending_forward.push_back(packet);
-                            if pending_forward.len() >= 4 {
-                                flush_forwarding(forwarder, &mut pending_forward)?;
-                                // Let window credit the engine just queued
-                                // out before reading the next batch.
-                                if !connection.write_pending() && forwarder.has_fast_outbound() {
-                                    broke_for_credit = true;
-                                    break;
-                                }
-                            }
-                        } else if packet.header() == Kind::TerminalBuffer as u8 {
-                            let bytes = match TerminalBuffer::decode(packet.payload()) {
-                                Ok(message) => message.buffer.unwrap_or_default(),
-                                Err(_) => {
-                                    connection.disconnect();
-                                    break;
-                                }
-                            };
+                        return LocalInbound::ForwardBacklog(Packet::new(header, payload.to_vec()));
+                    }
+                    if header == Kind::TerminalBuffer as u8 {
+                        if let Some((bytes, _is_stderr)) =
+                            et_core::packet::decode_terminal_buffer(payload)
+                        {
                             if bytes.len() + 128 > ipc::MAX_REPLY {
-                                return Err(error(
+                                return LocalInbound::TerminalError(error(
                                     "terminal output packet exceeds local queue limit",
                                 ));
                             }
                             if runtime.output_blocked(bytes.len()) {
-                                pending_output = Some(bytes);
+                                pending_output = Some(bytes.to_vec());
                             } else {
-                                runtime.output(&bytes);
+                                runtime.output(bytes);
                             }
-                        } else if packet.header() == Kind::TerminalExitStatus as u8 {
-                            let code = TerminalExitStatus::decode(packet.payload())
-                                .map_err(error)?
-                                .exitcode
-                                .unwrap_or(0);
-                            return Ok(code);
+                            return LocalInbound::TerminalHandled;
+                        }
+                        let bytes = match TerminalBuffer::decode(payload) {
+                            Ok(message) => message.buffer.unwrap_or_default(),
+                            Err(_) => return LocalInbound::TerminalDisconnect,
+                        };
+                        if bytes.len() + 128 > ipc::MAX_REPLY {
+                            return LocalInbound::TerminalError(error(
+                                "terminal output packet exceeds local queue limit",
+                            ));
+                        }
+                        if runtime.output_blocked(bytes.len()) {
+                            pending_output = Some(bytes);
+                        } else {
+                            runtime.output(&bytes);
+                        }
+                        return LocalInbound::TerminalHandled;
+                    }
+                    if header == Kind::TerminalExitStatus as u8 {
+                        return match TerminalExitStatus::decode(payload) {
+                            Ok(message) => LocalInbound::Exit(message.exitcode.unwrap_or(0)),
+                            Err(e) => LocalInbound::TerminalError(error(e)),
+                        };
+                    }
+                    LocalInbound::TerminalHandled
+                }) {
+                    Ok(Some(LocalInbound::KeepAlive(ack))) => {
+                        if let Some(ack) = ack {
+                            connection.acknowledge_delivery(ack);
                         }
                     }
+                    Ok(Some(LocalInbound::ForwardAccepted)) => {
+                        forward_read += 1;
+                        if forward_read >= 4
+                            && !connection.write_pending()
+                            && forwarder.has_fast_outbound()
+                        {
+                            broke_for_credit = true;
+                            break;
+                        }
+                    }
+                    Ok(Some(LocalInbound::ForwardBacklog(packet))) => {
+                        forward_read += 1;
+                        pending_forward.push_back(packet);
+                        if pending_forward.len() >= 4 {
+                            flush_forwarding(forwarder, &mut pending_forward)?;
+                            // Let window credit the engine just queued
+                            // out before reading the next batch.
+                            if !connection.write_pending() && forwarder.has_fast_outbound() {
+                                broke_for_credit = true;
+                                break;
+                            }
+                        }
+                    }
+                    Ok(Some(LocalInbound::ForwardError(e))) => return Err(e),
+                    Ok(Some(LocalInbound::TerminalHandled)) => {}
+                    Ok(Some(LocalInbound::TerminalDisconnect)) => {
+                        connection.disconnect();
+                        break;
+                    }
+                    Ok(Some(LocalInbound::TerminalError(e))) => return Err(e),
+                    Ok(Some(LocalInbound::Exit(code))) => return Ok(code),
                     Ok(None) => break,
                     Err(e) if crate::client_terminal::connection_ended(&e) => break,
                     Err(e) => return Err(error(e)),
@@ -1080,8 +1249,11 @@ where
                 deadline = earliest(deadline, at);
             }
         }
-        let (signalled, readable) = {
-            let mut descriptors = vec![PollFd::new(&signal_wake, PollFlags::IN)];
+        let (signalled, readable, passenger_input_nval) = {
+            let mut fast_fds = Vec::new();
+            if producers_polled {
+                fast_poll.push_descriptors(&mut fast_fds);
+            }
             let mut transport = PollFlags::empty();
             if reads_transport {
                 transport |= PollFlags::IN;
@@ -1089,46 +1261,135 @@ where
             if connected && write_pending {
                 transport |= PollFlags::OUT;
             }
-            let transport_index = descriptors.len();
-            if !transport.is_empty() {
-                descriptors.push(PollFd::new(&stream, transport));
-            }
-            runtime.poll_descriptors(&mut descriptors);
-            // A worker thread that could not be taken over still signals
-            // outbound packets here; they drain only while connected.
-            if producers_polled && connected {
-                descriptors.push(PollFd::new(&forward_wake, PollFlags::IN));
-            }
-            let fast_offset = descriptors.len();
-            if producers_polled {
-                fast_poll.push_descriptors(&mut descriptors);
-            }
             let timeout = deadline.map_or(Ok(None), |deadline| {
                 Timespec::try_from(deadline.saturating_duration_since(Instant::now())).map(Some)
             });
             let timeout = timeout.map_err(error)?;
-            // Signals arrive through `signal_wake` whichever thread they
-            // interrupt, so EINTR needs no retry here.
-            match poll(&mut descriptors, timeout.as_ref()) {
-                Ok(_) => {}
-                Err(errno) if errno == rustix::io::Errno::INTR => {}
-                Err(errno) => return Err(error(io::Error::from(errno))),
+            if fast_fds.is_empty() && runtime.peers.is_empty() {
+                let mut stack_fds = [
+                    PollFd::new(&signal_wake, PollFlags::IN),
+                    PollFd::new(&signal_wake, PollFlags::empty()),
+                    PollFd::new(&signal_wake, PollFlags::empty()),
+                    PollFd::new(&signal_wake, PollFlags::empty()),
+                    PollFd::new(&signal_wake, PollFlags::empty()),
+                    PollFd::new(&signal_wake, PollFlags::empty()),
+                    PollFd::new(&signal_wake, PollFlags::empty()),
+                ];
+                let mut count = 1usize;
+                let transport_index = count;
+                if !transport.is_empty() {
+                    stack_fds[count] = PollFd::new(&stream, transport);
+                    count += 1;
+                }
+                let passenger_input_index = runtime.poll_descriptors_with(|fd| {
+                    let idx = count;
+                    stack_fds[count] = fd;
+                    count += 1;
+                    idx
+                });
+                if producers_polled && connected {
+                    if let Some(fw) = forward_wake.as_ref() {
+                        stack_fds[count] = PollFd::new(fw, PollFlags::IN);
+                        count += 1;
+                    }
+                }
+                match poll(&mut stack_fds[..count], timeout.as_ref()) {
+                    Ok(_) => {}
+                    Err(errno) if errno == rustix::io::Errno::INTR => {}
+                    Err(errno) => return Err(error(io::Error::from(errno))),
+                }
+                let readable = !transport.is_empty()
+                    && stack_fds[transport_index]
+                        .revents()
+                        .intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR);
+                let passenger_input_nval = passenger_input_index
+                    .is_some_and(|index| stack_fds[index].revents().contains(PollFlags::NVAL));
+                (
+                    !stack_fds[0].revents().is_empty(),
+                    readable,
+                    passenger_input_nval,
+                )
+            } else {
+                let mut descriptors = Vec::with_capacity(7 + runtime.peers.len() + fast_fds.len());
+                descriptors.push(PollFd::new(&signal_wake, PollFlags::IN));
+                let transport_index = descriptors.len();
+                if !transport.is_empty() {
+                    descriptors.push(PollFd::new(&stream, transport));
+                }
+                let passenger_input_index = runtime.poll_descriptors_with(|fd| {
+                    let idx = descriptors.len();
+                    descriptors.push(fd);
+                    idx
+                });
+                // A worker thread that could not be taken over still signals
+                // outbound packets here; they drain only while connected.
+                if producers_polled && connected {
+                    if let Some(fw) = forward_wake.as_ref() {
+                        descriptors.push(PollFd::new(fw, PollFlags::IN));
+                    }
+                }
+                let fast_offset = descriptors.len();
+                descriptors.extend(fast_fds);
+                // Signals arrive through `signal_wake` whichever thread they
+                // interrupt, so EINTR needs no retry here.
+                match poll(&mut descriptors, timeout.as_ref()) {
+                    Ok(_) => {}
+                    Err(errno) if errno == rustix::io::Errno::INTR => {}
+                    Err(errno) => return Err(error(io::Error::from(errno))),
+                }
+                if producers_polled {
+                    fast_poll.record_revents(&descriptors[fast_offset..]);
+                }
+                let readable = !transport.is_empty()
+                    && descriptors[transport_index]
+                        .revents()
+                        .intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR);
+                let passenger_input_nval = passenger_input_index
+                    .is_some_and(|index| descriptors[index].revents().contains(PollFlags::NVAL));
+                (
+                    !descriptors[0].revents().is_empty(),
+                    readable,
+                    passenger_input_nval,
+                )
             }
-            if producers_polled {
-                fast_poll.record_revents(&descriptors[fast_offset..]);
-            }
-            let readable = !transport.is_empty()
-                && descriptors[transport_index]
-                    .revents()
-                    .intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR);
-            (!descriptors[0].revents().is_empty(), readable)
         };
         transport_ready = readable;
+        if passenger_input_nval {
+            if let Some(passenger) = runtime.passenger.as_mut() {
+                passenger.handle_input_poll_nval();
+            }
+        }
         if signalled {
             drain_wake(&signal_wake)?;
         }
         if producers_polled {
-            forwarder.service_fast_poll(&mut fast_poll);
+            forwarder.service_fast_poll_with(
+                &mut fast_poll,
+                |header, payload| -> Result<bool, ClientError> {
+                    if !connection.connected()
+                        || connection.write_pending()
+                        || !runtime.pending.is_empty()
+                        || runtime.stopping.is_some()
+                        || bytes_since_ack >= et_core::keepalive::ACK_INTERVAL_BYTES
+                        || delivery_gate.blocked(connection, interval)
+                    {
+                        return Ok(false);
+                    }
+                    match send_slice(connection, header, payload)? {
+                        SendSliceOutcome::Admitted => {
+                            bytes_since_ack = bytes_since_ack
+                                .saturating_add(counted_bytes_parts(header, payload.len()));
+                            Ok(true)
+                        }
+                        SendSliceOutcome::BeforeReplayDisconnected => {
+                            runtime
+                                .pending
+                                .push_front(Packet::new(header, payload.to_vec()));
+                            Ok(true)
+                        }
+                    }
+                },
+            )?;
         }
     }
 }
@@ -1140,10 +1401,14 @@ fn earliest(deadline: Option<Instant>, at: Instant) -> Option<Instant> {
 /// Payload bytes a written packet adds toward the next volume
 /// acknowledgement; keepalives are the acknowledgements themselves.
 fn counted_bytes(packet: &Packet) -> usize {
-    if packet.header() == Kind::KeepAlive as u8 {
+    counted_bytes_parts(packet.header(), packet.payload().len())
+}
+
+fn counted_bytes_parts(header: u8, payload_len: usize) -> usize {
+    if header == Kind::KeepAlive as u8 {
         0
     } else {
-        packet.payload().len()
+        payload_len
     }
 }
 
@@ -1154,30 +1419,47 @@ fn flush_forwarding(
     forwarder.try_receive_queue(queue).map_err(error)
 }
 
+enum SendSliceOutcome {
+    Admitted,
+    BeforeReplayDisconnected,
+}
+
+fn send_slice(
+    connection: &mut Connection,
+    header: u8,
+    payload: &[u8],
+) -> Result<SendSliceOutcome, ClientError> {
+    // Data, window updates, and keepalives skip the MSG_PEEK connectivity
+    // probe, as in the interactive loop: a dead peer fails the live write
+    // instead and replay owns the frame either way.
+    let result = if header == Kind::PortForwardData as u8
+        || header == Kind::TerminalBuffer as u8
+        || header == Kind::KeepAlive as u8
+    {
+        connection.start_write_packet_owned_unprobed(header, payload)
+    } else {
+        connection.start_write_packet_owned(header, payload)
+    };
+    match result {
+        Ok(()) => Ok(SendSliceOutcome::Admitted),
+        Err(WritePacketError::ReplayOwned(e)) if crate::client_terminal::connection_ended(&e) => {
+            Ok(SendSliceOutcome::Admitted)
+        }
+        Err(WritePacketError::BeforeReplay(e)) if crate::client_terminal::connection_ended(&e) => {
+            connection.disconnect();
+            Ok(SendSliceOutcome::BeforeReplayDisconnected)
+        }
+        Err(e) => Err(error(e.into_inner())),
+    }
+}
+
 /// Admit one packet to replay and start its live write. Returns the packet
 /// when the transport ended before replay owned it, so it goes first on the
 /// recovered connection.
 fn send(connection: &mut Connection, packet: Packet) -> Result<Option<Packet>, ClientError> {
-    // Data skips the MSG_PEEK connectivity probe, as in the interactive
-    // loop: a dead peer fails the live write instead and replay owns the
-    // frame either way.
-    let result = if packet.header() == Kind::PortForwardData as u8
-        || packet.header() == Kind::TerminalBuffer as u8
-    {
-        connection.start_write_packet_owned_unprobed(packet.header(), packet.payload())
-    } else {
-        connection.start_write_packet_owned(packet.header(), packet.payload())
-    };
-    match result {
-        Ok(()) => Ok(None),
-        Err(WritePacketError::ReplayOwned(e)) if crate::client_terminal::connection_ended(&e) => {
-            Ok(None)
-        }
-        Err(WritePacketError::BeforeReplay(e)) if crate::client_terminal::connection_ended(&e) => {
-            connection.disconnect();
-            Ok(Some(packet))
-        }
-        Err(e) => Err(error(e.into_inner())),
+    match send_slice(connection, packet.header(), packet.payload())? {
+        SendSliceOutcome::Admitted => Ok(None),
+        SendSliceOutcome::BeforeReplayDisconnected => Ok(Some(packet)),
     }
 }
 

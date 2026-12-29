@@ -46,6 +46,15 @@ pub struct ResolvedSshConfig {
     pub control_master: Option<et_cli::client::ControlMasterMode>,
     pub control_path: Option<String>,
     pub control_persist: Option<et_cli::client::ControlPersist>,
+    /// Raw `controlpath` value emitted by `ssh -G` (including `"none"`),
+    /// captured even for jumphost lookups so bootstrap can skip `ssh -O check`
+    /// when no user ControlMaster can exist.
+    pub raw_control_path: Option<String>,
+    /// Whether `ssh -G` emitted any ControlMaster/ControlPath/ControlPersist
+    /// directive. OpenSSH omits the `controlpath` line entirely when unset, so
+    /// seeing `controlmaster`/`controlpersist` without `controlpath` proves no
+    /// user ControlPath is configured.
+    pub saw_control_directive: bool,
     /// Original local query output, used by `et -G` without a connection.
     pub dump: String,
 }
@@ -463,22 +472,34 @@ fn parse_ssh_config(
                     .parse()
                     .map_err(|_| ClientError::SshConfigMalformed("serveraliveinterval"))?;
             }
-            Some(key) if parse_local_forwards && key.eq_ignore_ascii_case("controlmaster") => {
-                extra.control_master = Some(
-                    value
-                        .parse()
-                        .map_err(|_| ClientError::SshConfigMalformed("controlmaster"))?,
-                );
+            Some(key) if key.eq_ignore_ascii_case("controlmaster") => {
+                extra.saw_control_directive = true;
+                if parse_local_forwards {
+                    extra.control_master = Some(
+                        value
+                            .parse()
+                            .map_err(|_| ClientError::SshConfigMalformed("controlmaster"))?,
+                    );
+                }
             }
-            Some(key) if parse_local_forwards && key.eq_ignore_ascii_case("controlpath") => {
-                extra.control_path = (value != "none").then(|| value.to_owned());
+            Some(key) if key.eq_ignore_ascii_case("controlpath") => {
+                extra.saw_control_directive = true;
+                if !value.is_empty() {
+                    extra.raw_control_path = Some(value.to_owned());
+                }
+                if parse_local_forwards {
+                    extra.control_path = (value != "none").then(|| value.to_owned());
+                }
             }
-            Some(key) if parse_local_forwards && key.eq_ignore_ascii_case("controlpersist") => {
-                extra.control_persist = Some(
-                    value
-                        .parse()
-                        .map_err(|_| ClientError::SshConfigMalformed("controlpersist"))?,
-                );
+            Some(key) if key.eq_ignore_ascii_case("controlpersist") => {
+                extra.saw_control_directive = true;
+                if parse_local_forwards {
+                    extra.control_persist = Some(
+                        value
+                            .parse()
+                            .map_err(|_| ClientError::SshConfigMalformed("controlpersist"))?,
+                    );
+                }
             }
             Some(key) if key.eq_ignore_ascii_case("hostname") => {
                 hostname = fields.next().map(str::to_string);

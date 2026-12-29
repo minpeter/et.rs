@@ -194,8 +194,12 @@ fn terminal_disconnected(
     }
     #[cfg(test)]
     notify_raw_scan_complete(identity);
-    match core.sessions.remove_registration_with(identity, |_| {}) {
-        Ok(Some(removed)) => {
+    let defer_starting = core.registry.startup_completed(identity);
+    match core
+        .sessions
+        .disconnect_registration(identity, defer_starting)
+    {
+        Ok(crate::session_table::DisconnectRegistration::Removed(removed)) => {
             crate::diag::info(format!(
                 "id={}: removed session after terminal disconnect",
                 identity.id()
@@ -222,7 +226,16 @@ fn terminal_disconnected(
                 None => {}
             }
         }
-        Ok(None) => {
+        Ok(crate::session_table::DisconnectRegistration::DeferredStarting) => {
+            crate::diag::verbose(
+                1,
+                format!(
+                    "id={}: terminal disconnected after startup acknowledgement; draining in bridge",
+                    identity.id()
+                ),
+            );
+        }
+        Ok(crate::session_table::DisconnectRegistration::Missing) => {
             crate::diag::verbose(
                 1,
                 format!(

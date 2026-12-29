@@ -326,7 +326,10 @@ fn finish_socks_handshake(
 ) -> Option<Command> {
     use crate::socks::{feed_socks_handshake, SocksHandshake, SocksParseStatus};
 
+    #[cfg(unix)]
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+    #[cfg(windows)]
+    let _ = stream.set_nonblocking(true);
     let mut state = SocksHandshake::default();
     let mut buffer = [0u8; 1024];
     let outcome = loop {
@@ -337,7 +340,10 @@ fn finish_socks_handshake(
             SocksParseStatus::Complete => break true,
             SocksParseStatus::Error => {
                 if !state.reply.is_empty() {
+                    #[cfg(unix)]
                     let _ = stream.write_all(&state.reply);
+                    #[cfg(windows)]
+                    let _ = write_all_cancellable(&mut stream, &state.reply, cancel);
                 }
                 break false;
             }
@@ -345,20 +351,40 @@ fn finish_socks_handshake(
                 if std::time::Instant::now() >= deadline {
                     break false;
                 }
-                if !state.reply.is_empty()
-                    && stream.write_all(&std::mem::take(&mut state.reply)).is_err()
-                {
-                    break false;
+                if !state.reply.is_empty() {
+                    let reply = std::mem::take(&mut state.reply);
+                    #[cfg(unix)]
+                    let wrote = stream.write_all(&reply).is_ok();
+                    #[cfg(windows)]
+                    let wrote =
+                        matches!(write_all_cancellable(&mut stream, &reply, cancel), Ok(true));
+                    if !wrote {
+                        break false;
+                    }
                 }
                 match stream.read(&mut buffer) {
                     Ok(0) => break false,
                     Ok(count) => state.push(&buffer[..count]),
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    #[cfg(unix)]
                     Err(error)
                         if matches!(
                             error.kind(),
                             io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                         ) => {}
+                    #[cfg(windows)]
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        let wait_until = deadline
+                            .min(std::time::Instant::now() + std::time::Duration::from_millis(200));
+                        match crate::connection_nonblocking::wait_readable(
+                            stream.tcp_stream(),
+                            wait_until,
+                        ) {
+                            Ok(()) => {}
+                            Err(error) if error.kind() == io::ErrorKind::TimedOut => {}
+                            Err(_) => break false,
+                        }
+                    }
                     Err(_) => break false,
                 }
             }
@@ -369,14 +395,20 @@ fn finish_socks_handshake(
         return None;
     }
     // Follow-on bytes can already be buffered after CONNECT completes.
+    // Cap at one forwarding data packet so pipelined clients cannot cause
+    // unbounded memory growth or exceed MAX_DATA_PACKET; remaining bytes
+    // stay in the socket receive buffer and are read in order once active.
     let _ = stream.set_nonblocking(true);
-    loop {
-        match stream.read(&mut buffer) {
+    while state.early_data.len() < crate::forward_worker::MAX_DATA_PACKET {
+        let remaining = crate::forward_worker::MAX_DATA_PACKET - state.early_data.len();
+        let limit = remaining.min(buffer.len());
+        match stream.read(&mut buffer[..limit]) {
             Ok(0) | Err(_) => break,
             Ok(count) => state.early_data.extend_from_slice(&buffer[..count]),
         }
     }
     let _ = stream.set_nonblocking(false);
+    #[cfg(unix)]
     let _ = stream.set_read_timeout(None);
     Some(Command::Accepted {
         client_fd,
@@ -427,6 +459,7 @@ where
     O: Write + Send + 'static,
 {
     let (bridge_open, mut bridge_wake) = bridge;
+    let stdout_commands = bridge_wake.is_none().then(|| commands.clone());
     let (worker_end, app_end) = std::os::unix::net::UnixStream::pair()?;
     let client_fd = next_client_fd.fetch_add(1, Ordering::Relaxed);
     if client_fd <= 0 {
@@ -481,6 +514,8 @@ where
         }
         if let Some(wake) = bridge_wake.as_mut() {
             let _ = wake.write(&[1]);
+        } else if let Some(commands) = stdout_commands {
+            commands.force_wake();
         }
     });
     Ok(thread::spawn(move || {
@@ -636,26 +671,21 @@ fn spawn_io_inner(
         || Arc::new(AtomicBool::new(true)),
         |lanes| lanes.active_flag.clone(),
     );
-    #[cfg(windows)]
-    {
-        #[allow(irrefutable_let_patterns)]
-        if let ForwardStream::Tcp(tcp) = &stream {
-            let _ = tcp.set_nodelay(true);
-        }
-        // Winsock does not reliably interrupt an in-flight synchronous I/O
-        // call when another handle for the same socket is shut down. Finite
-        // deadlines make both sibling threads observe hard cancellation.
-        stream.set_read_timeout(Some(IO_CANCEL_INTERVAL))?;
-    }
-    // Removed sockets can still be draining queued writes. Their controls no
-    // longer live in the worker map, so the writer must observe cancellation
-    // itself even when its peer never reads.
-    stream.set_write_timeout(Some(IO_CANCEL_INTERVAL))?;
+    let _ = stream.tcp_stream().set_nodelay(true);
+    // Never use SO_RCVTIMEO/SO_SNDTIMEO with retry-on-TimedOut on Winsock:
+    // when a blocking send() times out (WSAETIMEDOUT), AFD.SYS may already
+    // have queued part or all of the buffer into TCP before cancelling the
+    // IRP, so retrying from offset 0 silently duplicates stream bytes.
+    // Nonblocking I/O + WSAPoll reports exact transfer counts (or 0 bytes on
+    // WSAEWOULDBLOCK) while still observing cancellation every
+    // IO_CANCEL_INTERVAL on both reader and writer threads.
+    stream.set_nonblocking(true)?;
     let mut reader = stream.try_clone()?;
     let control = stream.try_clone()?;
     let (writer_tx, writer_rx) = channel::bounded::<Vec<u8>>(128);
     let reader_commands = commands.clone();
     let reader_cancel = cancel.clone();
+    let reader_active_flag = active_flag.clone();
     let in_flight = Arc::new(AtomicI64::new(0));
     let packets_in_flight = Arc::new(AtomicI64::new(0));
     let reserved_bytes = Arc::new(AtomicI64::new(0));
@@ -685,8 +715,8 @@ fn spawn_io_inner(
         let mut buffer = [0u8; READ_CHUNK];
         let mut uncommitted = 0usize;
         loop {
-            #[cfg(windows)]
-            if cancellation_requested(&reader_cancel) {
+            if cancellation_requested(&reader_cancel) || !reader_active_flag.load(Ordering::Acquire)
+            {
                 return;
             }
             let (read_len, windowed) = loop {
@@ -854,18 +884,38 @@ fn spawn_io_inner(
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {
                     release_reservation(i64::try_from(read_len).unwrap_or(i64::MAX));
                 }
-                #[cfg(windows)]
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) =>
-                {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     release_reservation(i64::try_from(read_len).unwrap_or(i64::MAX));
+                    if cancellation_requested(&reader_cancel)
+                        || !reader_active_flag.load(Ordering::Acquire)
+                    {
+                        return;
+                    }
+                    match crate::connection_nonblocking::wait_readable(
+                        reader.tcp_stream(),
+                        std::time::Instant::now() + IO_CANCEL_INTERVAL,
+                    ) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == io::ErrorKind::TimedOut => {}
+                        Err(error) => {
+                            if !cancellation_requested(&reader_cancel)
+                                && reader_active_flag.load(Ordering::Acquire)
+                            {
+                                let _ = reader_commands.send(Command::IoFailed {
+                                    role,
+                                    socket_id,
+                                    error,
+                                });
+                            }
+                            return;
+                        }
+                    }
                 }
                 Err(error) => {
                     release_reservation(i64::try_from(read_len).unwrap_or(i64::MAX));
-                    if !cancellation_requested(&reader_cancel) {
+                    if !cancellation_requested(&reader_cancel)
+                        && reader_active_flag.load(Ordering::Acquire)
+                    {
                         let _ = reader_commands.send(Command::IoFailed {
                             role,
                             socket_id,
@@ -1080,11 +1130,16 @@ fn write_all_cancellable(
             Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
             Ok(written) => remaining = &remaining[written..],
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                match crate::connection_nonblocking::wait_writable(
+                    writer.tcp_stream(),
+                    std::time::Instant::now() + IO_CANCEL_INTERVAL,
+                ) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::TimedOut => {}
+                    Err(error) => return Err(error),
+                }
+            }
             Err(error) => return Err(error),
         }
     }
@@ -1301,5 +1356,86 @@ mod socks_limits {
             }
             _ => panic!("expected an accepted command"),
         }
+    }
+
+    #[test]
+    fn pipelined_socks_early_data_is_capped_and_preserves_stream_order() {
+        use crate::forward_worker::MAX_DATA_PACKET;
+
+        let (mut peer, accepted) = pair();
+        let (_cancel_tx, cancel) = channel::bounded::<()>(1);
+        let mut request = vec![0x05, 0x01, 0x00, 0x05, 0x01, 0x00, 0x03, 11];
+        request.extend_from_slice(b"example.com");
+        request.extend_from_slice(&[0x00, 80]);
+        let payload: Vec<u8> = (0..(MAX_DATA_PACKET + 4096))
+            .map(|index| (index % 251) as u8)
+            .collect();
+        let expected = payload.clone();
+        let writer = std::thread::spawn(move || {
+            peer.write_all(&request).unwrap();
+            peer.write_all(&payload).unwrap();
+            let _ = peer.shutdown(std::net::Shutdown::Write);
+        });
+        writer.join().unwrap();
+
+        let accepted = finish_socks_handshake(
+            9,
+            ForwardStream::Tcp(accepted),
+            &cancel,
+            Instant::now() + Duration::from_secs(2),
+        )
+        .expect("handshake");
+        match accepted {
+            Command::Accepted {
+                mut stream, early, ..
+            } => {
+                assert_eq!(early.len(), MAX_DATA_PACKET);
+                let mut rest = Vec::new();
+                stream.read_to_end(&mut rest).unwrap();
+                assert_eq!(rest.len(), 4096);
+                let mut combined = early;
+                combined.extend_from_slice(&rest);
+                assert_eq!(combined, expected);
+            }
+            _ => panic!("expected an accepted command"),
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn write_all_cancellable_preserves_exact_bytes_under_backpressure() {
+        let (mut peer, accepted) = pair();
+        let mut writer = ForwardStream::Tcp(accepted);
+        writer.set_nonblocking(true).unwrap();
+        let (_cancel_tx, cancel) = channel::bounded::<()>(1);
+        let payload: Vec<u8> = (0..(2 * 1024 * 1024))
+            .map(|index| ((index * 31 + 17) % 251) as u8)
+            .collect();
+        let expected = payload.clone();
+        let reader = std::thread::spawn(move || {
+            let mut received = Vec::with_capacity(expected.len());
+            let mut chunk = [0u8; 4096];
+            loop {
+                match peer.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(count) => {
+                        received.extend_from_slice(&chunk[..count]);
+                        if received.len() % (256 * 1024) < count {
+                            std::thread::sleep(Duration::from_millis(25));
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(error) => panic!("peer read failed: {error}"),
+                }
+            }
+            received
+        });
+        for chunk in payload.chunks(65_536) {
+            assert!(super::write_all_cancellable(&mut writer, chunk, &cancel).unwrap());
+        }
+        super::shutdown_write(&writer);
+        let received = reader.join().unwrap();
+        assert_eq!(received.len(), payload.len());
+        assert_eq!(received, payload);
     }
 }

@@ -76,13 +76,20 @@ impl StaleOutput {
 
     /// Account one packet read off the transport; whether it is terminal
     /// output that was queued before the interrupt.
+    #[cfg(test)]
     pub(crate) fn read(&mut self, packet: &et_core::packet::Packet) -> bool {
+        self.read_parts(packet.header(), packet.payload().len())
+    }
+
+    /// Account one packet read off the transport by header and payload length;
+    /// whether it is terminal output that was queued before the interrupt.
+    pub(crate) fn read_parts(&mut self, header: u8, payload_len: usize) -> bool {
         if self.bytes == 0 {
             return false;
         }
-        // Frame length prefix, packet header and payload, and the MAC.
-        let wire = 4 + packet.wire_len() + et_core::crypto::MAC_LEN;
+        // Frame length prefix, 2-byte packet header + payload, and the MAC.
+        let wire = 4 + et_core::packet::HEADER_LEN + payload_len + et_core::crypto::MAC_LEN;
         self.bytes = self.bytes.saturating_sub(wire);
-        packet.header() == et_core::proto::TerminalPacketType::TerminalBuffer as u8
+        header == et_core::proto::TerminalPacketType::TerminalBuffer as u8
     }
 }

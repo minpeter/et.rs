@@ -69,6 +69,14 @@ impl RuntimeHandle {
             .map_err(HandleError::Session)
     }
 
+    #[doc(hidden)]
+    pub fn handler_thread_count(&self) -> Result<usize, HandleError> {
+        self.core
+            .handlers
+            .count()
+            .map_err(|_| HandleError::Session(SessionError::Unavailable))
+    }
+
     pub fn session_state(&self, id: &str) -> Result<Option<SessionState>, HandleError> {
         self.core
             .sessions

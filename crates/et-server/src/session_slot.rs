@@ -10,6 +10,10 @@ pub(crate) enum Slot {
     Starting {
         registration: Registration,
         socket: TcpStream,
+        /// Terminal reported `STARTUP_STATUS(Ok)` and then disconnected before
+        /// `SessionStart::activate()` ran; keep the client socket open so the
+        /// bridge can drain already-buffered output and exit status.
+        terminal_disconnected: bool,
     },
     Active {
         registration: Registration,
@@ -33,20 +37,26 @@ impl SessionStart {
         if state.shutdown {
             return Err(SessionTableError::ShuttingDown);
         }
-        let valid = state.slots.get(&self.registration.id).is_some_and(|slot| {
-            matches!(slot, Slot::Starting { .. })
-                && slot.registration().same_generation(&self.registration)
-        });
-        if !valid {
-            return Err(SessionTableError::InvalidTransition);
+        let terminal_disconnected = match state.slots.get(&self.registration.id) {
+            Some(Slot::Starting {
+                registration,
+                terminal_disconnected,
+                ..
+            }) if registration.same_generation(&self.registration) => *terminal_disconnected,
+            _ => return Err(SessionTableError::InvalidTransition),
+        };
+        if terminal_disconnected {
+            state.slots.remove(&self.registration.id);
+            session.detach();
+        } else {
+            state.slots.insert(
+                self.registration.id.clone(),
+                Slot::Active {
+                    registration: self.registration.clone(),
+                    session,
+                },
+            );
         }
-        state.slots.insert(
-            self.registration.id.clone(),
-            Slot::Active {
-                registration: self.registration.clone(),
-                session,
-            },
-        );
         self.committed = true;
         self.table.inner.changed.notify_all();
         Ok(())
@@ -59,15 +69,25 @@ impl Drop for SessionStart {
             return;
         }
         if let Ok(mut state) = self.table.inner.state.lock() {
-            let valid = state.slots.get(&self.registration.id).is_some_and(|slot| {
-                matches!(slot, Slot::Starting { .. })
-                    && slot.registration().same_generation(&self.registration)
-            });
-            if valid {
-                state.slots.insert(
-                    self.registration.id.clone(),
-                    Slot::Registered(self.registration.clone()),
-                );
+            let starting = match state.slots.get(&self.registration.id) {
+                Some(Slot::Starting {
+                    registration,
+                    terminal_disconnected,
+                    ..
+                }) if registration.same_generation(&self.registration) => {
+                    Some(*terminal_disconnected)
+                }
+                _ => None,
+            };
+            if let Some(terminal_disconnected) = starting {
+                if terminal_disconnected {
+                    state.slots.remove(&self.registration.id);
+                } else {
+                    state.slots.insert(
+                        self.registration.id.clone(),
+                        Slot::Registered(self.registration.clone()),
+                    );
+                }
                 self.table.inner.changed.notify_all();
             }
         }

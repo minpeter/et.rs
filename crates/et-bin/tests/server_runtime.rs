@@ -166,8 +166,9 @@ fn daemon_mode_detaches_and_writes_a_pid_file() {
         if log_to_stdout {
             arguments.push("--logtostdout".to_owned());
         }
-        // Replace the rejected port with an ephemeral one the OS assigns.
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
+        // Replace the rejected port with an ephemeral one the OS assigns on
+        // the wildcard address that the daemon itself will bind.
+        let port = std::net::TcpListener::bind("0.0.0.0:0")
             .unwrap()
             .local_addr()
             .unwrap()

@@ -550,8 +550,14 @@ fn terminal_hup_releases_session_whose_held_output_no_client_can_recover() {
             writer.join().unwrap();
             hangup.shutdown(std::net::Shutdown::Both).unwrap();
         } else {
+            // Filling the 64 MiB default disconnected queue in 4 KiB packets
+            // can exceed 3 s in debug builds under heavy parallel test load.
+            let fill_deadline = Instant::now() + ACTIVATION_TIMEOUT;
             while session.can_buffer_write(64 * 1024).unwrap() {
-                assert!(Instant::now() < deadline, "terminal output never filled");
+                assert!(
+                    Instant::now() < fill_deadline,
+                    "terminal output never filled"
+                );
                 std::thread::sleep(Duration::from_millis(5));
             }
             hangup.shutdown(std::net::Shutdown::Both).unwrap();
@@ -1023,5 +1029,237 @@ fn pipe_mode_jumphost_preserves_output_on_binary_interrupt_bytes() {
     expected.extend_from_slice(b"END_BINARY");
     assert_eq!(received, expected);
     drop(terminal);
+    runtime.shutdown().unwrap();
+}
+
+/// EternalTerminal #942 (`runtime_handler.rs:301` race): if a superseding
+/// registration replaces a dead registration in the registry before
+/// `TerminalDisconnected(G1)` clears `SessionTable`, a client connecting for
+/// the new generation sees `SessionState::Active` and hits
+/// `SessionClaim::New { replaced: Some(S1), .. }`. That path must shut down
+/// `S1` so its backpressured bridge exits immediately instead of leaking.
+#[test]
+fn superseded_session_replaced_during_claim_shuts_down_old_bridge() {
+    use et_net::local_packet::encode_local_packet;
+    use std::io::Write;
+    use std::net::Shutdown;
+    use std::os::unix::net::UnixStream;
+
+    let directory = TestDirectory::new();
+    let router_path = select_router_path_for(
+        rustix::process::getuid().as_raw(),
+        Some(&directory.socket()),
+        None,
+        None,
+    )
+    .unwrap();
+    let mut runtime =
+        Runtime::start_with_settings(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, router_path, 128, 3600)
+            .unwrap();
+    let address = runtime.tcp_addresses()[0];
+    let uid = rustix::process::getuid().as_raw();
+    let gid = rustix::process::getgid().as_raw();
+    let make_user_info = || TerminalUserInfo {
+        id: Some(ID.to_owned()),
+        passkey: Some(KEY.to_owned()),
+        uid: Some(i64::from(uid)),
+        gid: Some(i64::from(gid)),
+        fd: None,
+        ptyactive: None,
+        hadreversetunnels: None,
+        disconnect_timeout_seconds: None,
+        upstream_router_stream: None,
+        supports_socket_connect: None,
+    };
+
+    // Register G1 directly in the registry (bypassing RouterPoll's watcher list)
+    // so dropping peer1 cannot race against the router loop removing G1 before
+    // G2 supersedes it in the registry.
+    let (server1, mut peer1) = UnixStream::pair().unwrap();
+    let registered1 = runtime
+        .core
+        .registry
+        .register(
+            make_user_info(),
+            server1,
+            crate::registry_validation::PeerIdentity::Unix { uid, gid },
+        )
+        .unwrap();
+    assert!(registered1.superseded.is_none());
+
+    let (stream, response) = handshake(address);
+    assert_eq!(response.status, Some(ConnectStatus::NewClient as i32));
+    let mut client = Connection::new_client(stream, &passkey_to_key(KEY).unwrap());
+    let payload = InitialPayload {
+        jumphost: Some(false),
+        reversetunnels: Vec::new(),
+        environmentvariables: HashMap::new(),
+        flowcontrol: Some(FlowControlMode::Backpressure as i32),
+        no_pty: None,
+        command: None,
+        supports_exit_status: None,
+        no_shell: None,
+        disconnect_timeout_seconds: None,
+        x11: None,
+    };
+    client.write_packet(253, &payload.encode_to_vec()).unwrap();
+    assert_eq!(
+        InitialResponse::decode(client.read_packet().unwrap().payload())
+            .unwrap()
+            .error,
+        None
+    );
+    peer1.set_read_timeout(Some(TIMEOUT)).unwrap();
+    assert_eq!(
+        read_local_packet(&mut peer1).unwrap().header(),
+        TerminalPacketType::TerminalInit as u8
+    );
+
+    let deadline = Instant::now() + TIMEOUT;
+    let session = loop {
+        if let Some(session) = runtime.core.sessions.active(ID).unwrap() {
+            break session;
+        }
+        assert!(Instant::now() < deadline, "session never became active");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+
+    // Disconnect the client, prime OutputQueue (64 KiB limit) with 60 KiB so
+    // accept_output turns false, then stage >= 1 complete 5 KiB packet in the
+    // socket buffer so even on terminal HUP the bridge hits QueuePushError::Full
+    // and remains parked waiting on wake (3600 s timeout).
+    drop(client);
+    while session.connection_state().unwrap().0 {
+        assert!(Instant::now() < deadline, "client drop was not noticed");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let prime_frame = encode_local_packet(&Packet::new(
+        TerminalPacketType::TerminalBuffer as u8,
+        TerminalBuffer {
+            buffer: Some(vec![b'p'; 60 * 1024]),
+            is_stderr: None,
+        }
+        .encode_to_vec(),
+    ))
+    .unwrap();
+    let flood_frame = encode_local_packet(&Packet::new(
+        TerminalPacketType::TerminalBuffer as u8,
+        TerminalBuffer {
+            buffer: Some(vec![b'z'; 5 * 1024]),
+            is_stderr: None,
+        }
+        .encode_to_vec(),
+    ))
+    .unwrap();
+    peer1.set_nonblocking(true).unwrap();
+    let mut offset = 0usize;
+    while offset < prime_frame.len() {
+        assert!(Instant::now() < deadline, "timed out priming output queue");
+        match peer1.write(&prime_frame[offset..]) {
+            Ok(0) => panic!("peer1 returned write zero"),
+            Ok(count) => offset += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(error) => panic!("unexpected peer1 prime write error: {error}"),
+        }
+    }
+    while session.can_buffer_write(32 * 1024).unwrap() {
+        assert!(Instant::now() < deadline, "flow queue never filled");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let mut offset = 0usize;
+    let mut frames_written = 0usize;
+    let mut stalled_polls = 0usize;
+    loop {
+        assert!(Instant::now() < deadline, "peer1 never hit backpressure");
+        match peer1.write(&flood_frame[offset..]) {
+            Ok(0) => panic!("peer1 returned write zero"),
+            Ok(count) => {
+                stalled_polls = 0;
+                offset += count;
+                if offset == flood_frame.len() {
+                    offset = 0;
+                    frames_written += 1;
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                if frames_written >= 1 {
+                    stalled_polls += 1;
+                    if stalled_polls >= 3 {
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => panic!("unexpected peer1 flood write error: {error}"),
+        }
+    }
+
+    let weak_old = std::sync::Arc::downgrade(&session);
+    drop(session);
+
+    // Close G1 and supersede it with G2 in the registry without delivering
+    // LifecycleEvent::TerminalDisconnected(G1), leaving G1's Active slot in
+    // SessionTable while S1 remains parked in backpressure.
+    peer1.shutdown(Shutdown::Both).unwrap();
+    drop(peer1);
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        weak_old.upgrade().is_some(),
+        "S1 unexpectedly exited on HUP before supersession claim"
+    );
+
+    let (server2, mut peer2) = UnixStream::pair().unwrap();
+    let registered2 = runtime
+        .core
+        .registry
+        .register(
+            make_user_info(),
+            server2,
+            crate::registry_validation::PeerIdentity::Unix { uid, gid },
+        )
+        .unwrap();
+    assert!(registered2.superseded.is_some());
+    assert!(weak_old.upgrade().is_some());
+
+    // A client arriving during this window hits SessionClaim::New { replaced: Some(S1) }
+    // in runtime_handler::handle and rolls back, shutting down S1 immediately.
+    let mut raced = TcpStream::connect(address).unwrap();
+    raced.set_read_timeout(Some(TIMEOUT)).unwrap();
+    raced.set_write_timeout(Some(TIMEOUT)).unwrap();
+    write_proto(&mut raced, &client_request(ID)).unwrap();
+    let mut byte = [0u8; 1];
+    let _ = raced.read(&mut byte);
+
+    let deadline = Instant::now() + TIMEOUT;
+    while weak_old.upgrade().is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "replaced session S1 leaked instead of shutting down on SessionClaim::New"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // The subsequent fresh client connects cleanly to G2.
+    let (stream2, response2) = handshake(address);
+    assert_eq!(response2.status, Some(ConnectStatus::NewClient as i32));
+    let mut client2 = Connection::new_client(stream2, &passkey_to_key(KEY).unwrap());
+    client2.write_packet(253, &payload.encode_to_vec()).unwrap();
+    assert_eq!(
+        InitialResponse::decode(client2.read_packet().unwrap().payload())
+            .unwrap()
+            .error,
+        None
+    );
+    peer2.set_read_timeout(Some(TIMEOUT)).unwrap();
+    assert_eq!(
+        read_local_packet(&mut peer2).unwrap().header(),
+        TerminalPacketType::TerminalInit as u8
+    );
+    drop(client2);
+    drop(peer2);
     runtime.shutdown().unwrap();
 }

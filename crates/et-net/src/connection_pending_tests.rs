@@ -409,3 +409,72 @@ fn stuck_output_write_counts_peer_packets_this_side_has_not_read() {
     assert!(sender.connected());
     assert!(sender.pending_write_deadline().unwrap() > now);
 }
+
+#[test]
+fn batch_write_unprobed_delivers_multiple_frames_and_in_place_read_decodes_them() {
+    let (mut sender, mut peer) = pair();
+    let payloads: Vec<(u8, Vec<u8>)> = (0..5u8)
+        .map(|i| (i + 1, vec![i.wrapping_mul(37); 1024 * (usize::from(i) + 1)]))
+        .collect();
+    let admitted = sender
+        .start_write_batch_owned_unprobed(payloads.iter().map(|(h, p)| (*h, p.as_slice())))
+        .unwrap();
+    assert_eq!(admitted, payloads.len());
+
+    let expected = payloads.clone();
+    let receiver = thread::spawn(move || {
+        let mut received = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while received.len() < expected.len() {
+            assert!(Instant::now() < deadline, "timed out reading batch");
+            let mut got = false;
+            if let Some((header, bytes)) = peer
+                .try_read_packet_with(|header, payload| (header, payload.to_vec()))
+                .unwrap()
+            {
+                received.push((header, bytes));
+                got = true;
+            }
+            if !got {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        (received, peer.reader_sequence())
+    });
+    drain(&mut sender);
+    let (received, sequence) = receiver.join().unwrap();
+    assert_eq!(received, payloads);
+    assert_eq!(sequence, payloads.len() as i64);
+    assert_eq!(sender.writer_sequence(), payloads.len() as i64);
+}
+
+#[test]
+fn batch_write_unprobed_handles_partial_send_under_small_window_and_recovery() {
+    let (mut sender, mut peer) = pair();
+    let frames: Vec<(u8, Vec<u8>)> = (0..4u8).map(|i| (7, vec![0x20 + i; 300 * 1024])).collect();
+    let admitted = sender
+        .start_write_batch_owned_unprobed(frames.iter().map(|(h, p)| (*h, p.as_slice())))
+        .unwrap();
+    assert_eq!(admitted, frames.len());
+    assert!(sender.write_pending());
+    assert!(matches!(
+        sender.write_packet_owned(0, b"blocked"),
+        Err(WritePacketError::BeforeReplay(ConnError::Backpressure))
+    ));
+
+    let expected = frames.clone();
+    let receiver = thread::spawn(move || {
+        let mut got = Vec::new();
+        for _ in 0..expected.len() {
+            let packet = peer.read_packet().unwrap();
+            got.push((packet.header(), packet.into_payload()));
+        }
+        (got, peer.reader_sequence())
+    });
+    drain(&mut sender);
+    let (got, sequence) = receiver.join().unwrap();
+    assert_eq!(got, frames);
+    assert_eq!(sequence, frames.len() as i64);
+    assert_eq!(sender.writer_sequence(), frames.len() as i64);
+    assert_eq!(sender.writer.recover(0).unwrap().len(), frames.len());
+}

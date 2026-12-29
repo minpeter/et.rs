@@ -213,8 +213,14 @@ impl RouterPoll {
                 ReadOutcome::Pending => {}
                 ReadOutcome::Packet(packet) => {
                     let connection = self.pending.swap_remove(index);
-                    let Some(terminal) =
-                        complete_registration(connection, packet, &self.registry, &self.events)?
+                    let Some(terminal) = complete_registration(
+                        connection,
+                        packet,
+                        &self.registry,
+                        &self.events,
+                        &mut self.watched,
+                        self.lifecycle.as_ref(),
+                    )?
                     else {
                         continue;
                     };
@@ -332,8 +338,14 @@ fn run_windows(
                 ReadOutcome::Packet(packet) => {
                     progress = true;
                     let connection = pending.swap_remove(index);
-                    let Some(terminal) =
-                        complete_registration(connection, packet, &registry, &events)?
+                    let Some(terminal) = complete_registration(
+                        connection,
+                        packet,
+                        &registry,
+                        &events,
+                        &mut watched,
+                        lifecycle.as_ref(),
+                    )?
                     else {
                         continue;
                     };
@@ -564,10 +576,15 @@ fn complete_registration(
     packet: Packet,
     registry: &Registry,
     events: &SyncSender<RouterEvent>,
+    watched: &mut Vec<WatchedRegistration>,
+    lifecycle: Option<&LifecycleSender>,
 ) -> Result<Option<RegisteredTerminal>, RouterError> {
     let mut status = connection.stream.try_clone().map_err(RouterError::Io)?;
     match router_registration::process(packet, connection.stream, registry, connection.peer) {
-        Ok(terminal) => {
+        Ok(mut terminal) => {
+            if let Some(superseded) = terminal.superseded.take() {
+                retire_superseded(superseded, watched, events, lifecycle);
+            }
             if terminal.startup_ack
                 && write_local_packet(
                     &mut status,
@@ -588,6 +605,28 @@ fn complete_registration(
             emit(events, RouterEvent::Rejected(rejection.reason));
             Ok(None)
         }
+    }
+}
+
+/// Immediately retire a dead-peer registration that was superseded in-place
+/// (EternalTerminal #942): drop its stale watcher and notify lifecycle so its
+/// bridge exits without waiting for a later HUP scan that would miss it.
+fn retire_superseded(
+    superseded: RegistrationIdentity,
+    watched: &mut Vec<WatchedRegistration>,
+    events: &SyncSender<RouterEvent>,
+    lifecycle: Option<&LifecycleSender>,
+) {
+    if let Some(index) = watched
+        .iter()
+        .position(|registration| registration.identity.same_generation(&superseded))
+    {
+        watched.swap_remove(index);
+    }
+    let id = superseded.id().to_owned();
+    emit(events, RouterEvent::Disconnected { id });
+    if let Some(sender) = lifecycle {
+        sender.send(LifecycleEvent::TerminalDisconnected(superseded));
     }
 }
 
@@ -696,6 +735,215 @@ mod tests {
         // Poll descriptors are constructed only after this point, so no stale
         // readiness index can address the removed connection.
         assert_eq!(pending.len(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn superseded_registration_retires_old_watcher_and_notifies_lifecycle() {
+        use et_core::proto::{TerminalPacketType, TerminalUserInfo};
+        use prost::Message;
+        use std::io::Write;
+        use std::net::Shutdown;
+        use std::os::unix::net::UnixStream;
+
+        const ID: &str = "routersuper00001";
+        const KEY_A: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef";
+        const KEY_B: &str = "0123456789abcdefghijklmnopqrstuv";
+
+        let peer_id = PeerIdentity::Unix {
+            uid: rustix::process::getuid().as_raw(),
+            gid: rustix::process::getgid().as_raw(),
+        };
+        let packet = |key: &str, startup_ack: bool| {
+            Packet::new(
+                TerminalPacketType::TerminalUserInfo as u8,
+                TerminalUserInfo {
+                    id: Some(ID.to_owned()),
+                    passkey: Some(key.to_owned()),
+                    uid: Some(i64::from(rustix::process::getuid().as_raw())),
+                    gid: Some(i64::from(rustix::process::getgid().as_raw())),
+                    fd: startup_ack.then_some(-6),
+                    ptyactive: None,
+                    hadreversetunnels: None,
+                    disconnect_timeout_seconds: None,
+                    upstream_router_stream: None,
+                    supports_socket_connect: None,
+                }
+                .encode_to_vec(),
+            )
+        };
+        let pending_conn = |stream: UnixStream| PendingConnection {
+            stream,
+            decoder: registration_decoder(),
+            accepted: Instant::now(),
+            peer: peer_id,
+        };
+
+        let registry = Registry::new();
+        let core = crate::runtime_state::RuntimeCore {
+            registry: registry.clone(),
+            sessions: crate::session_table::SessionTable::new(),
+            raw_sockets: Arc::new(crate::runtime_state::RawSockets::new()),
+            handlers: crate::runtime_state::HandlerThreads::new(),
+            pre_auth_slots: Arc::new(crate::runtime_state::PreAuthSlots::new(4)),
+            shutdown: AtomicBool::new(false),
+            forward_resolver: Arc::new(et_net::forward::SystemForwardResolver),
+            started: Instant::now(),
+            disconnect_timeout_seconds: 0,
+        };
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let listener_addr = listener.local_addr().unwrap();
+        let tcp_pair = || {
+            let client =
+                std::thread::spawn(move || std::net::TcpStream::connect(listener_addr).unwrap());
+            let (server, _) = listener.accept().unwrap();
+            (server, client.join().unwrap())
+        };
+        let (events_tx, events_rx) = std::sync::mpsc::sync_channel(16);
+        let (lifecycle_tx, mut lifecycle_rx) = crate::runtime_lifecycle::channel().unwrap();
+        let mut watched = Vec::new();
+
+        // Register T1, occupy its SessionTable slot, and leave unread bytes on
+        // its socket before dropping its peer.
+        let (server1, mut peer1) = UnixStream::pair().unwrap();
+        let t1 = complete_registration(
+            pending_conn(server1),
+            packet(KEY_A, false),
+            &registry,
+            &events_tx,
+            &mut watched,
+            Some(&lifecycle_tx),
+        )
+        .unwrap()
+        .expect("initial registration succeeds");
+        let t1_identity = t1.identity.clone();
+        watched.push(WatchedRegistration {
+            stream: t1.watcher,
+            identity: t1.identity,
+            startup: None,
+        });
+        let (server_tcp1, _client_tcp1) = tcp_pair();
+        let reg1 = registry.get(ID).unwrap().unwrap();
+        let _start1 = match core.sessions.claim(reg1, &server_tcp1, &registry).unwrap() {
+            crate::session_table::SessionClaim::New { start, .. } => start,
+            crate::session_table::SessionClaim::Returning(_) => panic!("expected new claim"),
+        };
+        assert_eq!(
+            core.sessions.state(ID).unwrap(),
+            Some(crate::session_table::SessionState::Starting)
+        );
+        peer1.write_all(b"unread-output").unwrap();
+        drop(peer1);
+
+        // Wrong passkey against dead T1 is rejected without retiring T1's watcher.
+        let (server_bad, _peer_bad) = UnixStream::pair().unwrap();
+        assert!(complete_registration(
+            pending_conn(server_bad),
+            packet(KEY_B, false),
+            &registry,
+            &events_tx,
+            &mut watched,
+            Some(&lifecycle_tx),
+        )
+        .unwrap()
+        .is_none());
+        assert_eq!(watched.len(), 1);
+        assert!(watched[0].identity.same_generation(&t1_identity));
+        assert_eq!(
+            events_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            RouterEvent::Rejected(RouterReject::Duplicate)
+        );
+        assert!(registry.contains(&t1_identity).unwrap());
+        assert_eq!(
+            core.sessions.state(ID).unwrap(),
+            Some(crate::session_table::SessionState::Starting)
+        );
+
+        // Matching passkey supersedes T1, immediately drops T1's watcher,
+        // emits Disconnected, and queues TerminalDisconnected(T1) which clears
+        // T1's SessionTable slot without touching T2.
+        let (server2, mut peer2) = UnixStream::pair().unwrap();
+        let t2 = complete_registration(
+            pending_conn(server2),
+            packet(KEY_A, false),
+            &registry,
+            &events_tx,
+            &mut watched,
+            Some(&lifecycle_tx),
+        )
+        .unwrap()
+        .expect("matching dead-peer replacement succeeds");
+        let t2_identity = t2.identity.clone();
+        assert!(
+            watched.is_empty(),
+            "old watcher must be dropped on supersession"
+        );
+        assert_eq!(
+            events_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            RouterEvent::Disconnected { id: ID.to_owned() }
+        );
+        assert!(!lifecycle_rx.service(&core, true));
+        assert_eq!(
+            core.sessions.state(ID).unwrap(),
+            None,
+            "TerminalDisconnected(T1) must clear superseded T1's session slot"
+        );
+        assert!(registry.contains(&t2_identity).unwrap());
+        watched.push(WatchedRegistration {
+            stream: t2.watcher,
+            identity: t2.identity,
+            startup: None,
+        });
+
+        // Occupy T2's SessionTable slot. Even if T3's startup_ack write fails
+        // and rolls back, superseded T2 must still be retired immediately so
+        // its watcher is dropped and TerminalDisconnected(T2) clears its slot.
+        let (server_tcp2, _client_tcp2) = tcp_pair();
+        let reg2 = registry.get(ID).unwrap().unwrap();
+        let _start2 = match core.sessions.claim(reg2, &server_tcp2, &registry).unwrap() {
+            crate::session_table::SessionClaim::New { start, .. } => start,
+            crate::session_table::SessionClaim::Returning(_) => panic!("expected new claim"),
+        };
+        assert_eq!(
+            core.sessions.state(ID).unwrap(),
+            Some(crate::session_table::SessionState::Starting)
+        );
+        peer2.write_all(b"unread-output-2").unwrap();
+        drop(peer2);
+        let (server3, peer3) = UnixStream::pair().unwrap();
+        peer3.shutdown(Shutdown::Read).unwrap();
+        assert!(complete_registration(
+            pending_conn(server3),
+            packet(KEY_A, true),
+            &registry,
+            &events_tx,
+            &mut watched,
+            Some(&lifecycle_tx),
+        )
+        .unwrap()
+        .is_none());
+        assert!(
+            watched.is_empty(),
+            "superseded T2 watcher must be dropped even when T3 rolls back"
+        );
+        assert!(registry.is_empty().unwrap());
+        assert_eq!(
+            events_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            RouterEvent::Disconnected { id: ID.to_owned() }
+        );
+        assert_eq!(
+            events_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            RouterEvent::Rejected(RouterReject::RegistryUnavailable)
+        );
+
+        assert!(!lifecycle_rx.service(&core, true));
+        assert_eq!(
+            core.sessions.state(ID).unwrap(),
+            None,
+            "TerminalDisconnected(T2) must clear superseded T2's session slot even when T3 rolls back"
+        );
+        assert!(!registry.contains(&t1_identity).unwrap());
+        assert!(!registry.contains(&t2_identity).unwrap());
     }
 
     #[cfg(windows)]

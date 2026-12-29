@@ -237,7 +237,8 @@ fn socket_reads_grow_for_bulk_and_release_the_buffer_once_traffic_is_small() {
         let WriterOutcome::Send(frame) = writer.write_packet(0, b"ka").unwrap() else {
             panic!();
         };
-        socket_read(&mut reader, &mut frame.as_slice());
+        let mut slice: &[u8] = &frame;
+        socket_read(&mut reader, &mut slice);
         drain_packets(&mut reader);
     }
     assert_eq!(reader.prepare_socket_read().len(), MIN_SOCKET_READ);
@@ -272,4 +273,81 @@ fn data_sequence_follows_the_latest_packet_that_is_not_a_keepalive() {
     writer.write_packet(output, b"output").unwrap();
     reader.revive(writer.recover(1).unwrap()).unwrap();
     assert_eq!((reader.sequence(), reader.data_sequence()), (2, 2));
+}
+
+#[test]
+fn pop_with_decrypts_in_place_and_preserves_nonce_on_tamper() {
+    let (mut writer, mut reader) = pair();
+    let WriterOutcome::Send(frame1) = writer.write_packet(7, b"in-place-payload").unwrap() else {
+        panic!();
+    };
+    let WriterOutcome::Send(frame2) = writer.write_packet(9, b"second-frame").unwrap() else {
+        panic!();
+    };
+    let mut tampered = frame1.to_vec();
+    tampered[6] ^= 0x80;
+
+    reader.feed(&tampered);
+    let mut invoked = false;
+    assert_eq!(
+        reader.pop_with(|_, _| {
+            invoked = true;
+        }),
+        Err(ReadError::Crypto(DecryptError::BadMac))
+    );
+    assert!(!invoked);
+    assert_eq!(reader.sequence(), 0);
+
+    let mut combined = Vec::new();
+    combined.extend_from_slice(&frame1);
+    combined.extend_from_slice(&frame2);
+    reader.feed(&combined);
+
+    let first = reader.pop_with(|h, p| (h, p.to_vec())).unwrap().unwrap();
+    assert_eq!(first, (7, b"in-place-payload".to_vec()));
+    let second = reader.pop_with(|h, p| (h, p.to_vec())).unwrap().unwrap();
+    assert_eq!(second, (9, b"second-frame".to_vec()));
+    assert_eq!(reader.pop_with(|_, _| ()).unwrap(), None);
+    assert_eq!(reader.sequence(), 2);
+    assert_eq!(reader.data_sequence(), 2);
+}
+
+#[test]
+fn prepare_socket_read_spare_avoids_zero_fill_and_releases_when_idle() {
+    let (mut writer, mut reader) = pair();
+    let mut stream = Vec::new();
+    for _ in 0..8 {
+        let WriterOutcome::Send(frame) = writer.write_packet(3, &[0x55; 32 * 1024]).unwrap() else {
+            panic!();
+        };
+        stream.extend_from_slice(&frame);
+    }
+    let mut cursor = stream.as_slice();
+    while !cursor.is_empty() {
+        let (buf, limit) = reader.prepare_socket_read_spare();
+        assert!(buf.capacity() - buf.len() >= limit);
+        let take = limit.min(cursor.len());
+        buf.extend_from_slice(&cursor[..take]);
+        cursor = &cursor[take..];
+        reader.commit_socket_read(take);
+        assert_eq!(reader.partial.len(), reader.filled);
+        while let Some((h, p)) = reader.pop_with(|h, p| (h, p.len())).unwrap() {
+            assert_eq!((h, p), (3, 32 * 1024));
+        }
+    }
+    assert_eq!(reader.sequence(), 8);
+    assert!(reader.partial.capacity() > 4 * MIN_SOCKET_READ);
+
+    for _ in 0..5 {
+        let WriterOutcome::Send(frame) = writer.write_packet(0, b"ka").unwrap() else {
+            panic!();
+        };
+        let (buf, _) = reader.prepare_socket_read_spare();
+        buf.extend_from_slice(&frame);
+        reader.commit_socket_read(frame.len());
+        assert!(reader.pop_with(|_, _| ()).unwrap().is_some());
+    }
+    let (buf, limit) = reader.prepare_socket_read_spare();
+    assert_eq!(limit, MIN_SOCKET_READ);
+    assert!(buf.capacity() <= 2 * MIN_SOCKET_READ);
 }

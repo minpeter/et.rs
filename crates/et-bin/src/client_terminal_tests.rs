@@ -76,6 +76,7 @@ fn unavailable_initial_terminal_size_does_not_skip_command_validation() {
             no_pty: false,
             stdio_forward: false,
             reconnect_input: &super::ReconnectInput::default(),
+            session: None,
         },
         et_net::forward::Forwarder::start(Vec::new()).unwrap(),
         |_| panic!("a size observation must not reconnect"),
@@ -123,6 +124,7 @@ fn unavailable_live_terminal_size_keeps_the_pump_alive() {
             hangup: &crate::client_hangup::HangupClose::disabled(),
             remote_exit: &crate::client_terminal::RemoteExit::new(false),
             stdio_forward: false,
+            title_tracker: None,
         },
         &mut et_net::forward::Forwarder::start(Vec::new()).unwrap(),
         |_| {
@@ -180,6 +182,84 @@ fn outbound_forwarding_prevents_successful_remote_completion() {
     assert!(classify_forward_completion(Some(current), false).is_err());
     assert!(classify_forward_completion(None, true).is_err());
     assert!(classify_forward_completion(None, false).is_ok());
+
+    let data_packet = Packet::new(
+        TerminalPacketType::PortForwardData as u8,
+        et_core::proto::PortForwardData {
+            sourcetodestination: Some(false),
+            socketid: Some(7),
+            buffer: Some(b"payload".to_vec()),
+            error: None,
+            closed: Some(true),
+            half_close: None,
+            window: None,
+        }
+        .encode_to_vec(),
+    );
+    assert!(classify_forward_completion(Some(data_packet), false).is_err());
+
+    let error_packet = Packet::new(
+        TerminalPacketType::PortForwardData as u8,
+        et_core::proto::PortForwardData {
+            sourcetodestination: Some(false),
+            socketid: Some(7),
+            buffer: None,
+            error: Some("reset".to_owned()),
+            closed: Some(true),
+            half_close: None,
+            window: None,
+        }
+        .encode_to_vec(),
+    );
+    assert!(classify_forward_completion(Some(error_packet), false).is_err());
+
+    let benign_eof = Packet::new(
+        TerminalPacketType::PortForwardData as u8,
+        et_core::proto::PortForwardData {
+            sourcetodestination: Some(false),
+            socketid: Some(7),
+            buffer: None,
+            error: None,
+            closed: Some(true),
+            half_close: None,
+            window: None,
+        }
+        .encode_to_vec(),
+    );
+    assert!(classify_forward_completion(Some(benign_eof), false).is_ok());
+
+    let benign_half_close = Packet::new(
+        TerminalPacketType::PortForwardData as u8,
+        et_core::proto::PortForwardData {
+            sourcetodestination: Some(false),
+            socketid: Some(7),
+            buffer: None,
+            error: None,
+            closed: None,
+            half_close: Some(true),
+            window: None,
+        }
+        .encode_to_vec(),
+    );
+    assert!(classify_forward_completion(Some(benign_half_close), false).is_ok());
+
+    let benign_credit = Packet::new(
+        TerminalPacketType::PortForwardData as u8,
+        et_core::proto::PortForwardData {
+            sourcetodestination: Some(false),
+            socketid: Some(7),
+            buffer: None,
+            error: None,
+            closed: None,
+            half_close: None,
+            window: Some(et_core::proto::PortForwardWindow {
+                bytes: Some(65536),
+                packets: Some(16),
+            }),
+        }
+        .encode_to_vec(),
+    );
+    assert!(classify_forward_completion(Some(benign_credit), false).is_ok());
 }
 
 #[test]
@@ -493,6 +573,56 @@ fn alternate_screen_tracking_handles_split_enter_and_leave_sequences() {
     assert!(modes.alternate_screen());
     modes.observe(b"9lafter");
     assert!(!modes.alternate_screen());
+}
+
+#[cfg(unix)]
+#[test]
+fn poll_nval_stdout_tty_fallback_predicate_matches_upstream() {
+    use rustix::fs::OFlags;
+    use std::os::unix::net::UnixStream;
+
+    assert!(super::should_fallback_to_stdout_tty(
+        true,
+        true,
+        true,
+        Some(OFlags::RDWR)
+    ));
+    assert!(super::should_fallback_to_stdout_tty(
+        true,
+        true,
+        true,
+        Some(OFlags::RDONLY)
+    ));
+    assert!(!super::should_fallback_to_stdout_tty(
+        true,
+        true,
+        true,
+        Some(OFlags::WRONLY)
+    ));
+    assert!(!super::should_fallback_to_stdout_tty(
+        true,
+        true,
+        false,
+        Some(OFlags::RDWR)
+    ));
+    assert!(!super::should_fallback_to_stdout_tty(
+        true,
+        false,
+        true,
+        Some(OFlags::RDWR)
+    ));
+    assert!(!super::should_fallback_to_stdout_tty(
+        false,
+        true,
+        true,
+        Some(OFlags::RDWR)
+    ));
+    assert!(!super::should_fallback_to_stdout_tty(
+        true, true, true, None
+    ));
+
+    let (stream, _peer) = UnixStream::pair().unwrap();
+    assert!(!super::probe_poll_nval(&stream));
 }
 
 fn tcp_pair() -> (TcpStream, TcpStream) {

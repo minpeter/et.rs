@@ -133,9 +133,10 @@ fn line_first_token(line: &[u8]) -> &[u8] {
 
 /// State of the prefix already handed to the transport/console writer.
 /// Never truncate a line whose prefix a tmux client has already received.
-#[derive(Clone, Default)]
+#[derive(Clone, Copy, Default)]
 pub struct TerminalStream {
-    token: Vec<u8>,
+    token: [u8; 32],
+    token_len: u8,
     token_done: bool,
     midline: bool,
     control: bool,
@@ -144,14 +145,34 @@ pub struct TerminalStream {
 }
 
 impl TerminalStream {
+    #[inline]
+    fn token(&self) -> &[u8] {
+        &self.token[..usize::from(self.token_len)]
+    }
+
+    #[inline]
+    fn clear_token(&mut self) {
+        self.token_len = 0;
+    }
+
+    #[inline]
+    fn push_token(&mut self, byte: u8) {
+        let len = usize::from(self.token_len);
+        if len < self.token.len() {
+            self.token[len] = byte;
+            self.token_len += 1;
+        }
+    }
+
     fn token_may_be_control(&self) -> bool {
-        if self.token.is_empty() {
+        let token_buf = self.token();
+        if token_buf.is_empty() {
             return false;
         }
-        if TMUX_DCS.starts_with(&self.token) {
+        if TMUX_DCS.starts_with(token_buf) {
             return true;
         }
-        let token = self.token.strip_prefix(TMUX_DCS).unwrap_or(&self.token);
+        let token = token_buf.strip_prefix(TMUX_DCS).unwrap_or(token_buf);
         token == b"%"
             || (token.starts_with(b"%") && token.get(1).is_some_and(u8::is_ascii_lowercase))
     }
@@ -183,12 +204,12 @@ impl TerminalStream {
             && memchr::memchr2(b'%', b'\x1b', bytes).is_none()
         {
             if let Some(last_nl) = memchr::memrchr(b'\n', bytes) {
-                self.token.clear();
+                self.clear_token();
                 self.token_done = false;
                 self.midline = false;
                 self.escape = false;
                 i = last_nl + 1;
-            } else if self.token_done || self.token.len() >= 32 {
+            } else if self.token_done || usize::from(self.token_len) >= self.token.len() {
                 if !bytes.is_empty() {
                     self.midline = true;
                     self.escape = false;
@@ -197,7 +218,8 @@ impl TerminalStream {
             }
         }
         while i < bytes.len() {
-            if !self.control && (self.token_done || self.token.len() >= 32) {
+            if !self.control && (self.token_done || usize::from(self.token_len) >= self.token.len())
+            {
                 if let Some(rel) = memchr::memchr(b'\n', &bytes[i..]) {
                     i += rel;
                 } else {
@@ -210,7 +232,7 @@ impl TerminalStream {
             i += 1;
             if self.control && !self.block && self.escape && byte == b'\\' {
                 self.control = false;
-                self.token.clear();
+                self.clear_token();
                 self.token_done = false;
                 self.midline = false;
                 self.escape = false;
@@ -218,7 +240,8 @@ impl TerminalStream {
             }
             self.escape = byte == b'\x1b';
             if byte == b'\n' {
-                let token = self.token.strip_prefix(TMUX_DCS).unwrap_or(&self.token);
+                let token_buf = &self.token[..usize::from(self.token_len)];
+                let token = token_buf.strip_prefix(TMUX_DCS).unwrap_or(token_buf);
                 if arms_control_mode(token) {
                     self.control = true;
                 }
@@ -227,22 +250,22 @@ impl TerminalStream {
                     b"%end" | b"%error" => self.block = false,
                     _ => {}
                 }
-                self.token.clear();
+                self.clear_token();
                 self.token_done = false;
                 self.midline = false;
             } else {
                 self.midline = true;
                 if byte.is_ascii_whitespace() {
-                    if !self.token_done && arms_control_mode(&self.token) {
+                    if !self.token_done && arms_control_mode(self.token()) {
                         self.control = true;
                     }
                     self.token_done = true;
                 }
-                if !self.token_done && self.token.len() < 32 {
-                    self.token.push(byte);
-                    if self.token == TMUX_DCS {
+                if !self.token_done && usize::from(self.token_len) < self.token.len() {
+                    self.push_token(byte);
+                    if self.token() == TMUX_DCS {
                         self.control = true;
-                        self.token.clear();
+                        self.clear_token();
                         self.midline = false;
                     }
                 }
@@ -250,43 +273,69 @@ impl TerminalStream {
         }
     }
 
-    /// True when every non-response line in `bytes` is a `%` control message,
-    /// the only shape `tmux -CC` emits outside `%begin ... %end/%error`
-    /// response blocks. A leading partial line (when `self.midline` is true)
-    /// is observed through its newline first; at a line boundary, plain text
-    /// or a blank line outside a response block means the stream is ordinary
-    /// shell output under a stale latch, so its lines must not be reordered
-    /// (EternalTerminal #930).
-    fn tmux_cc_lines_are_control(&self, bytes: &[u8]) -> bool {
-        let mut state = self.clone();
-        let mut offset = 0;
-        if state.midline && !bytes.is_empty() {
-            let first_end = bytes
-                .iter()
-                .position(|byte| *byte == b'\n')
-                .map_or(bytes.len(), |newline| newline + 1);
-            state.observe(&bytes[..first_end]);
-            offset = first_end;
-        }
-        while offset < bytes.len() {
-            let end = bytes[offset..]
-                .iter()
-                .position(|byte| *byte == b'\n')
-                .map_or(bytes.len(), |newline| offset + newline + 1);
-            let line = &bytes[offset..end];
-            let effective = line.strip_prefix(TMUX_DCS).unwrap_or(line);
-            if !state.block && !effective.starts_with(b"%") {
-                return false;
-            }
-            state.observe(line);
-            offset = end;
-        }
-        true
-    }
-
     /// Filter a contiguous unsent suffix; the caller owns any trailing skip.
     pub fn filter(&self, bytes: &[u8]) -> FilteredOutput {
         self.partition(bytes, false)
+    }
+
+    /// True if every line of `bytes` is shaped like a `tmux -CC` control
+    /// stream (`%` messages, plus response bodies inside `%begin`..`%end`/
+    /// `%error` blocks). A leading partial line is skipped only when the
+    /// stream is already mid-line inside a control line or response block.
+    /// Plain text or blank lines outside a response block mean a stale latch
+    /// over ordinary shell output, so lines must stay in byte order.
+    fn tmux_cc_lines_are_control(&self, bytes: &[u8]) -> bool {
+        if bytes.is_empty() {
+            return false;
+        }
+        let mut state = *self;
+        let mut start = 0;
+        if state.midline {
+            if !state.control {
+                return false;
+            }
+            let valid_midline = state.block
+                || state.token().starts_with(b"%")
+                || (!state.token_done
+                    && !state.token().is_empty()
+                    && TMUX_DCS.strip_prefix(state.token()).is_some_and(|rest| {
+                        bytes
+                            .strip_prefix(rest)
+                            .is_some_and(|after| after.starts_with(b"%"))
+                    }));
+            if !valid_midline {
+                return false;
+            }
+            let Some(nl) = memchr::memchr(b'\n', bytes) else {
+                return false;
+            };
+            state.observe(&bytes[..=nl]);
+            if !state.control {
+                return false;
+            }
+            start = nl + 1;
+        }
+        while start < bytes.len() {
+            let end =
+                memchr::memchr(b'\n', &bytes[start..]).map_or(bytes.len(), |rel| start + rel + 1);
+            let line = &bytes[start..end];
+            if !state.block {
+                let is_control_line = match line.strip_prefix(TMUX_DCS) {
+                    Some(rest) => rest.starts_with(b"%"),
+                    None if state.control => line.starts_with(b"%"),
+                    None => arms_control_mode(line_first_token(line)),
+                };
+                if !is_control_line {
+                    return false;
+                }
+            }
+            state.observe(line);
+            if !state.control {
+                return false;
+            }
+            start = end;
+        }
+        true
     }
 
     /// Make command responses available before pane floods without losing bytes.
@@ -306,7 +355,7 @@ impl TerminalStream {
         }
         // The incomplete suffix is an ordering barrier, including response
         // blocks whose lines are complete but whose %end has not arrived yet.
-        let mut observed = self.clone();
+        let mut observed = *self;
         let mut offset = 0;
         let mut complete = 0;
         for line in bytes.split_inclusive(|byte| *byte == b'\n') {
@@ -325,7 +374,7 @@ impl TerminalStream {
         Some(result.kept)
     }
     fn partition(&self, bytes: &[u8], retain_droppable: bool) -> FilteredOutput {
-        let mut state = self.clone();
+        let mut state = *self;
         let mut kept = Vec::new();
         let mut droppable = Vec::new();
         let mut skip_until_newline = false;

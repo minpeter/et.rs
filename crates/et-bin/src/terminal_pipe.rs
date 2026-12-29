@@ -218,14 +218,33 @@ fn shell_command(script: &str) -> Command {
     }
     #[cfg(windows)]
     {
-        let shell = std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_owned());
-        let flag = if shell.to_ascii_lowercase().contains("cmd") {
-            "/c"
+        use std::os::windows::process::CommandExt;
+
+        let shell = std::env::var("ET_SHELL")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| {
+                std::env::var("COMSPEC")
+                    .ok()
+                    .filter(|value| !value.trim().is_empty())
+            })
+            .unwrap_or_else(|| "cmd.exe".to_owned());
+        let lower = shell.to_ascii_lowercase();
+        let mut command = Command::new(&shell);
+        if lower.contains("powershell") || lower.ends_with("pwsh") || lower.ends_with("pwsh.exe") {
+            command
+                .arg("-NoProfile")
+                .arg("-NonInteractive")
+                .arg("-Command")
+                .arg(script);
+        } else if lower.contains("cmd") {
+            // cmd.exe /S /C "<script>" strips exactly the outer quote pair and
+            // executes <script> verbatim without MSVC \" escaping mangling
+            // internal quotes (e.g. quoted paths or PowerShell -Command args).
+            command.arg("/S").arg("/C").raw_arg(format!("\"{script}\""));
         } else {
-            "-c"
-        };
-        let mut command = Command::new(shell);
-        command.arg(flag).arg(script);
+            command.arg("-c").arg(script);
+        }
         command
     }
 }

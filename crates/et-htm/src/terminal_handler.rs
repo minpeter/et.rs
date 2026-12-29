@@ -13,7 +13,55 @@ use portable_pty::{Child, CommandBuilder, MasterPty, PtySize};
 
 const MAX_BUFFER_LINES: usize = 1024;
 const MAX_BUFFER_CHARS: i64 = 128 * MAX_BUFFER_LINES as i64;
-const READ_BUFFER: usize = 16 * 1024;
+pub(crate) const READ_BUFFER: usize = 16 * 1024;
+
+/// Coalesced wakeup signal shared by pane PTY reader threads to interrupt the
+/// daemon's `poll(2)` loop when output or EOF arrives.
+#[cfg(unix)]
+#[derive(Clone)]
+pub(crate) struct PaneWakeup {
+    inner: std::sync::Arc<(
+        std::os::unix::net::UnixStream,
+        std::sync::atomic::AtomicBool,
+    )>,
+}
+
+#[cfg(unix)]
+impl PaneWakeup {
+    pub(crate) fn pair() -> std::io::Result<(std::os::unix::net::UnixStream, Self)> {
+        let (rx, tx) = std::os::unix::net::UnixStream::pair()?;
+        rx.set_nonblocking(true)?;
+        tx.set_nonblocking(true)?;
+        Ok((
+            rx,
+            Self {
+                inner: std::sync::Arc::new((tx, std::sync::atomic::AtomicBool::new(false))),
+            },
+        ))
+    }
+
+    pub(crate) fn notify(&self) {
+        use std::sync::atomic::Ordering;
+        if !self.inner.1.swap(true, Ordering::SeqCst) {
+            let _ = (&self.inner.0).write(&[1]);
+        }
+    }
+
+    pub(crate) fn reset(&self, rx: &std::os::unix::net::UnixStream) {
+        use std::sync::atomic::Ordering;
+        let mut buf = [0u8; 64];
+        loop {
+            match (&*rx).read(&mut buf) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        self.inner.1.store(false, Ordering::SeqCst);
+    }
+}
 
 pub struct TerminalHandler {
     master: Box<dyn MasterPty + Send>,
@@ -41,6 +89,21 @@ impl TerminalHandler {
         cwd: Option<PathBuf>,
         cols: u16,
         rows: u16,
+    ) -> std::io::Result<Self> {
+        Self::start_in_size_with_wakeup(
+            cwd,
+            cols,
+            rows,
+            #[cfg(unix)]
+            None,
+        )
+    }
+
+    pub(crate) fn start_in_size_with_wakeup(
+        cwd: Option<PathBuf>,
+        cols: u16,
+        rows: u16,
+        #[cfg(unix)] wakeup: Option<PaneWakeup>,
     ) -> std::io::Result<Self> {
         let pty = portable_pty::native_pty_system()
             .openpty(PtySize {
@@ -91,10 +154,21 @@ impl TerminalHandler {
                 let mut chunk = [0u8; READ_BUFFER];
                 loop {
                     match reader.read(&mut chunk) {
-                        Ok(0) | Err(_) => return,
+                        Ok(0) | Err(_) => {
+                            drop(sender);
+                            #[cfg(unix)]
+                            if let Some(ref wakeup) = wakeup {
+                                wakeup.notify();
+                            }
+                            return;
+                        }
                         Ok(count) => {
                             if sender.send(chunk[..count].to_vec()).is_err() {
                                 return;
+                            }
+                            #[cfg(unix)]
+                            if let Some(ref wakeup) = wakeup {
+                                wakeup.notify();
                             }
                         }
                     }
@@ -111,6 +185,11 @@ impl TerminalHandler {
             buffer: VecDeque::new(),
             buffer_length: 0,
         })
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn exit_deadline(&self) -> Option<Instant> {
+        self.exit_deadline
     }
 
     /// Drain a bounded batch of PTY output, retaining diagnostic history.

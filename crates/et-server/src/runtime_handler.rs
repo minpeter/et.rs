@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use et_core::crypto::{
-    random_bytes, reset_decision_proof, verify_connection_proof, AUTH_CHALLENGE_BYTES,
-    EPOCH_SALT_BYTES, KEY_LEN,
+    constant_time_eq, random_bytes, reset_decision_proof, verify_connection_proof,
+    AUTH_CHALLENGE_BYTES, EPOCH_SALT_BYTES, KEY_LEN,
 };
 use et_core::proto::{
     ConnectAuth, ConnectResponse, ConnectStatus, EtPacketType, InitialPayload, InitialResponse,
@@ -194,7 +194,9 @@ pub(crate) fn handle(
     };
     if !legacy {
         match core.registry.get(&id) {
-            Ok(Some(current)) if current.key == registration.key => registration = current,
+            Ok(Some(current)) if constant_time_eq(&current.key, &registration.key) => {
+                registration = current
+            }
             // The terminal ended after the challenge was issued. The proof
             // already matched; this is a missing session, not a bad passkey.
             Ok(None) | Err(_) => {
@@ -299,7 +301,10 @@ pub(crate) fn handle(
         }
     };
     match claim {
-        SessionClaim::New { .. } => {
+        SessionClaim::New { replaced, .. } => {
+            if let Some(replaced) = replaced {
+                let _ = replaced.shutdown();
+            }
             // The active session changed while this connection was being
             // classified. Roll back and let the client retry from a fresh
             // plaintext handshake rather than assigning the wrong status.
@@ -555,31 +560,39 @@ fn handle_new(
         let registration = start.registration();
         (registration.uid, registration.gid)
     };
+    #[cfg(unix)]
+    let forward_start = et_net::forward::Forwarder::start_with_user_deadline_inline(
+        payload.reversetunnels.clone(),
+        Some(owner),
+        initialization_deadline - INITIALIZATION_RESPONSE_MARGIN,
+        core.forward_resolver.clone(),
+    );
+    #[cfg(windows)]
+    let forward_start = et_net::forward::Forwarder::start_with_user_deadline(
+        payload.reversetunnels.clone(),
+        Some(owner),
+        initialization_deadline - INITIALIZATION_RESPONSE_MARGIN,
+        core.forward_resolver.clone(),
+    );
     #[cfg_attr(windows, allow(unused_mut))]
-    let (mut forwarder, forward_environment) =
-        match et_net::forward::Forwarder::start_with_user_deadline(
-            payload.reversetunnels.clone(),
-            Some(owner),
-            initialization_deadline - INITIALIZATION_RESPONSE_MARGIN,
-            core.forward_resolver.clone(),
-        ) {
-            Ok(started) => started,
-            Err(error) => {
-                crate::diag::info(format!(
-                    "id={id}: reverse-tunnel setup failed for {peer}: {error}"
-                ));
-                let message = error.to_string();
-                if error.is_timeout() {
-                    send_initial_error(
-                        &mut connection,
-                        &et_net::forward::encode_forward_timeout(&message),
-                    );
-                } else {
-                    send_initial_error(&mut connection, &message);
-                }
-                return;
+    let (mut forwarder, forward_environment) = match forward_start {
+        Ok(started) => started,
+        Err(error) => {
+            crate::diag::info(format!(
+                "id={id}: reverse-tunnel setup failed for {peer}: {error}"
+            ));
+            let message = error.to_string();
+            if error.is_timeout() {
+                send_initial_error(
+                    &mut connection,
+                    &et_net::forward::encode_forward_timeout(&message),
+                );
+            } else {
+                send_initial_error(&mut connection, &message);
             }
-        };
+            return;
+        }
+    };
     #[cfg(unix)]
     let mut x11_authority = None;
     #[cfg_attr(windows, allow(unused_mut))]
@@ -827,7 +840,11 @@ fn run_jumphost(
         return;
     }
     // A jumphost session owns no local forwarding: the destination side does.
-    let Ok(forwarder) = et_net::forward::Forwarder::start(Vec::new()) else {
+    #[cfg(unix)]
+    let forwarder_result = et_net::forward::Forwarder::start_inline(Vec::new());
+    #[cfg(windows)]
+    let forwarder_result = et_net::forward::Forwarder::start(Vec::new());
+    let Ok(forwarder) = forwarder_result else {
         crate::diag::info(format!("id={id}: jumphost forwarder start failed"));
         let _ = active.shutdown();
         return;
@@ -1181,7 +1198,15 @@ fn resume_pty_session(
             start,
             replaced: None,
         }) => start,
-        Ok(_) => {
+        Ok(SessionClaim::New {
+            replaced: Some(replaced),
+            ..
+        }) => {
+            let _ = replaced.shutdown();
+            crate::diag::info(format!("id={id}: session changed during resume"));
+            return;
+        }
+        Ok(SessionClaim::Returning(_)) => {
             crate::diag::info(format!("id={id}: session changed during resume"));
             return;
         }
@@ -1223,7 +1248,11 @@ fn resume_pty_session(
     if start.activate(active.clone()).is_err() {
         return;
     }
-    let Ok(forwarder) = et_net::forward::Forwarder::start(Vec::new()) else {
+    #[cfg(unix)]
+    let forwarder_result = et_net::forward::Forwarder::start_inline(Vec::new());
+    #[cfg(windows)]
+    let forwarder_result = et_net::forward::Forwarder::start(Vec::new());
+    let Ok(forwarder) = forwarder_result else {
         let _ = active.shutdown();
         return;
     };

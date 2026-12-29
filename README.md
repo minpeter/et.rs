@@ -406,13 +406,14 @@ server. OpenSSH on Windows must be reachable.
 - ET-native jumphost relay (client, `etserver` `JUMPHOST_INIT` dispatch, and `etterminal --jump`).
 - `etserver` INI configuration, daemon mode with pid file, log files honouring `--logdir`,
   `--logtostdout`, `--silent`, `--verbose`, and log rollover.
-- Headless terminal multiplexer (`htm`/`htmd`) with upstream's base64 IPC framing, JSON state,
-  tabs/splits/panes, and pane buffer replay.
+- Headless terminal multiplexer (`htm`/`htmd`) with tmux extended control-mode framing,
+  server-assigned sessions/windows/panes, Wasm-sandboxed `libvterm` screen state, and replay.
 - Native Windows server and terminal: ConPTY shells, a loopback router authenticated with a
   per-server token, job-object breakaway so sessions survive the bootstrap ssh, and a console client
   that maps keys (including navigation keys upstream drops) to ANSI sequences.
 - No telemetry: `--telemetry` is accepted for compatibility and ignored.
-- `#![forbid(unsafe_code)]` across every crate.
+- `#![forbid(unsafe_code)]` across every crate except the audited libsodium FFI boundary in
+  `crates/et-sodium`.
 
 ### Windows notes
 

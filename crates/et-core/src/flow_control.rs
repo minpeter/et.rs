@@ -203,7 +203,7 @@ impl OutputQueue {
         }?;
         self.prefer_terminal = !self.prefer_terminal;
         if is_terminal_output(&packet) {
-            self.before_take = Some(self.stream.clone());
+            self.before_take = Some(self.stream);
             if let Some((bytes, _)) = crate::packet::decode_terminal_buffer(packet.payload()) {
                 self.stream.observe(bytes);
             } else if let Ok(message) = TerminalBuffer::decode(packet.payload()) {

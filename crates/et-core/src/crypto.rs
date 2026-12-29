@@ -241,6 +241,7 @@ pub struct CryptoHandler {
     base_key: [u8; KEY_LEN],
     nonce: [u8; NONCE_LEN],
     direction: u8,
+    sodium: et_sodium::Initialized,
 }
 
 impl CryptoHandler {
@@ -252,7 +253,15 @@ impl CryptoHandler {
             base_key: *key,
             nonce,
             direction,
+            sodium: et_sodium::init(),
         }
+    }
+
+    /// Return the zero-sized libsodium initialization capability acquired on
+    /// construction.
+    #[inline]
+    pub fn sodium(&self) -> et_sodium::Initialized {
+        self.sodium
     }
 
     /// Derive a new epoch key from the original key and reset the nonce.
@@ -276,12 +285,9 @@ impl CryptoHandler {
             return Err(EncryptError);
         }
         self.bump();
-        Ok(et_sodium::secretbox_into(
-            out,
-            plaintext,
-            &self.nonce,
-            &self.base_key,
-        ))
+        Ok(self
+            .sodium
+            .secretbox_into(out, plaintext, &self.nonce, &self.base_key))
     }
 
     pub fn decrypt_into(&mut self, out: &mut [u8], ciphertext: &[u8]) -> Option<usize> {
@@ -290,7 +296,10 @@ impl CryptoHandler {
         }
         let saved = self.nonce;
         self.bump();
-        match et_sodium::secretbox_open_into(out, ciphertext, &self.nonce, &self.base_key) {
+        match self
+            .sodium
+            .secretbox_open_into(out, ciphertext, &self.nonce, &self.base_key)
+        {
             Some(len) => Some(len),
             None => {
                 self.nonce = saved;
@@ -305,7 +314,10 @@ impl CryptoHandler {
         }
         let saved = self.nonce;
         self.bump();
-        match et_sodium::secretbox_open_in_place(buffer, &self.nonce, &self.base_key) {
+        match self
+            .sodium
+            .secretbox_open_in_place(buffer, &self.nonce, &self.base_key)
+        {
             Some(len) => Some(len),
             None => {
                 self.nonce = saved;
@@ -328,23 +340,31 @@ impl CryptoHandler {
         et_sodium::secretbox_with_prefix(prefix, plaintext, nonce, key)
     }
 
+    pub fn encrypt_detached_arc(
+        prefix: &[u8],
+        plaintext: &[u8],
+        nonce: &[u8; NONCE_LEN],
+        key: &[u8; KEY_LEN],
+    ) -> std::sync::Arc<[u8]> {
+        et_sodium::secretbox_with_prefix_arc(prefix, plaintext, nonce, key)
+    }
+
     pub fn encrypt_with_prefix(
         &mut self,
         prefix: &[u8],
         plaintext: &[u8],
     ) -> Result<Vec<u8>, EncryptError> {
         self.bump();
-        Ok(et_sodium::secretbox_with_prefix(
-            prefix,
-            plaintext,
-            &self.nonce,
-            &self.base_key,
-        ))
+        Ok(self
+            .sodium
+            .secretbox_with_prefix(prefix, plaintext, &self.nonce, &self.base_key))
     }
 
     pub fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, EncryptError> {
         self.bump();
-        Ok(et_sodium::secretbox(plaintext, &self.nonce, &self.base_key))
+        Ok(self
+            .sodium
+            .secretbox(plaintext, &self.nonce, &self.base_key))
     }
 
     pub fn decrypt(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, DecryptError> {
@@ -353,7 +373,10 @@ impl CryptoHandler {
         }
         let saved = self.nonce;
         self.bump();
-        match et_sodium::secretbox_open(ciphertext, &self.nonce, &self.base_key) {
+        match self
+            .sodium
+            .secretbox_open(ciphertext, &self.nonce, &self.base_key)
+        {
             Some(out) => Ok(out),
             None => {
                 self.nonce = saved;

@@ -104,6 +104,7 @@ impl Worker {
         destination: SocketEndpoint,
         pending: super::PendingAccept,
     ) -> Result<(), ForwardError> {
+        self.reap_finished_threads();
         if self.total_sockets() >= MAX_ACTIVE_SOCKETS || self.pending.len() >= MAX_UNASSIGNED_FDS {
             pending.stream.shutdown();
             if pending.stdio {
@@ -169,7 +170,10 @@ impl Worker {
         result: io::Result<ForwardStream>,
         peer_advertised: Option<FlowWindow>,
     ) -> Result<(), ForwardError> {
+        self.reap_finished_threads();
         self.connecting.remove(&socket_id);
+        let queued_window = self.pending_windows.remove(&socket_id).flatten();
+        let peer_advertised = peer_advertised.or(queued_window);
         let pending_binds = self.pending_agent_binds.remove(&socket_id);
         let x11_setup = self.pending_x11_setups.remove(&socket_id);
         let error = match result {
@@ -272,6 +276,110 @@ impl Worker {
         }
     }
 
+    /// Zero-copy fast path for inbound `PortForwardData` slices decrypted
+    /// in-place in the transport reader. Returns `Ok(true)` when the slice
+    /// was fully handled (written straight to the local socket or queued
+    /// without allocating the protobuf wrapper), or `Ok(false)` to fall back
+    /// to the owned [`Packet`] path.
+    #[cfg(unix)]
+    pub(super) fn handle_packet_slice(
+        &mut self,
+        header: u8,
+        payload: &[u8],
+    ) -> Result<bool, ForwardError> {
+        if header != TerminalPacketType::PortForwardData as u8 {
+            return Ok(false);
+        }
+        let Some((source_to_dest, socket_id, start, len)) = try_fast_parse_data(payload) else {
+            return Ok(false);
+        };
+        let role = if source_to_dest {
+            Role::Destination
+        } else {
+            Role::Source
+        };
+        if len == 0 {
+            return Ok(true);
+        }
+        if len > MAX_DATA_PACKET {
+            self.remove(role, socket_id);
+            return Ok(true);
+        }
+        enum DirectOutcome {
+            Done(Option<(i64, i64)>),
+            WriteError(io::Error),
+            Fallback,
+        }
+        let data = &payload[start..start + len];
+        let outcome = {
+            let has_held = !self.held.is_empty();
+            let Some(socket) = self.map_mut(role).get_mut(&socket_id) else {
+                return Ok(true);
+            };
+            if socket.write_closed() {
+                return Ok(true);
+            }
+            if socket.has_x11_setup() {
+                DirectOutcome::Fallback
+            } else if socket.out_is_empty() && !has_held {
+                let mut written = 0usize;
+                let mut err = None;
+                while written < data.len() {
+                    match socket.stream.write_shared(&data[written..]) {
+                        Ok(0) => {
+                            err = Some(io::Error::new(
+                                io::ErrorKind::WriteZero,
+                                "forwarded socket closed during write",
+                            ));
+                            break;
+                        }
+                        Ok(count) => written += count,
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(error) => {
+                            err = Some(error);
+                            break;
+                        }
+                    }
+                }
+                if let Some(error) = err {
+                    DirectOutcome::WriteError(error)
+                } else if written == data.len() {
+                    socket.credit_delivered(data.len());
+                    let credit = socket.credit_due().then(|| socket.take_credit()).flatten();
+                    DirectOutcome::Done(credit)
+                } else {
+                    let remainder = data[written..].to_vec();
+                    let _ = socket.queue_write_remainder(remainder, data.len());
+                    DirectOutcome::Done(None)
+                }
+            } else if !has_held && socket.queue_write(data.to_vec()).is_ok() {
+                match socket.flush_out() {
+                    Ok(()) => {
+                        let credit = socket.credit_due().then(|| socket.take_credit()).flatten();
+                        DirectOutcome::Done(credit)
+                    }
+                    Err(error) => DirectOutcome::WriteError(error),
+                }
+            } else {
+                DirectOutcome::Fallback
+            }
+        };
+        match outcome {
+            DirectOutcome::Done(Some((credit, packet_credit))) => {
+                self.send_credit(role, socket_id, credit, packet_credit)?;
+                Ok(true)
+            }
+            DirectOutcome::Done(None) => Ok(true),
+            DirectOutcome::WriteError(error) => {
+                self.send_data(role, socket_id, Vec::new(), true, Some(error.to_string()))?;
+                self.remove(role, socket_id);
+                Ok(true)
+            }
+            DirectOutcome::Fallback => Ok(false),
+        }
+    }
+
     fn request_destination(
         &mut self,
         request: PortForwardDestinationRequest,
@@ -346,7 +454,7 @@ impl Worker {
         if let Some(pending) = agent_binds {
             self.pending_agent_binds.insert(socket_id, pending);
         }
-        self.threads.push(spawn_connector(
+        self.push_thread(spawn_connector(
             client_fd,
             socket_id,
             destination,
@@ -815,7 +923,7 @@ impl Worker {
             },
         );
         self.map(role).insert(socket_id, active);
-        self.threads.extend(handles);
+        self.extend_threads(handles);
         Ok(())
     }
 
@@ -830,6 +938,7 @@ impl Worker {
         if let Some(active) = self.map(role).remove(&socket_id) {
             super::stop_io(active);
         }
+        self.reap_finished_threads();
     }
 
     #[cfg(windows)]
@@ -944,11 +1053,13 @@ impl Worker {
         // Always write the byte. Gating it on the queues being non-empty
         // loses the wake when the session drains the last packet and goes
         // back to poll between this check and the write.
-        if !self
-            .wake_signalled
-            .swap(true, std::sync::atomic::Ordering::AcqRel)
-        {
-            let _ = (&*self.outbound_wake).write(&[1]);
+        if let Some(wake) = &self.outbound_wake {
+            if !self
+                .wake_signalled
+                .swap(true, std::sync::atomic::Ordering::AcqRel)
+            {
+                let _ = (&**wake).write(&[1]);
+            }
         }
     }
 
@@ -1114,6 +1225,45 @@ fn decode_varint_usize(slice: &[u8], offset: &mut usize) -> Option<usize> {
 }
 
 #[cfg(unix)]
+fn encode_varint_into(mut value: u64, out: &mut [u8], pos: &mut usize) {
+    while value >= 0x80 {
+        out[*pos] = (value as u8) | 0x80;
+        *pos += 1;
+        value >>= 7;
+    }
+    out[*pos] = value as u8;
+    *pos += 1;
+}
+
+/// Write a `PortForwardData` protobuf header right-aligned at the end of
+/// `head` so it sits immediately ahead of raw socket payload bytes read into
+/// `&mut scratch[READ_PREFIX_HEADROOM..]`. Returns the starting index in
+/// `head` (`start..READ_PREFIX_HEADROOM`).
+#[cfg(unix)]
+pub(crate) fn encode_data_packet_prefix(
+    head: &mut [u8; super::READ_PREFIX_HEADROOM],
+    source_to_destination: bool,
+    socket_id: i32,
+    data_len: usize,
+) -> usize {
+    let mut tmp = [0u8; super::READ_PREFIX_HEADROOM];
+    let mut len = 0;
+    tmp[len] = 0x08;
+    len += 1;
+    tmp[len] = u8::from(source_to_destination);
+    len += 1;
+    tmp[len] = 0x10;
+    len += 1;
+    encode_varint_into(socket_id as u64, &mut tmp, &mut len);
+    tmp[len] = 0x1a;
+    len += 1;
+    encode_varint_into(data_len as u64, &mut tmp, &mut len);
+    let start = head.len() - len;
+    head[start..].copy_from_slice(&tmp[..len]);
+    start
+}
+
+#[cfg(unix)]
 pub(crate) fn encode_data_packet(
     source_to_destination: bool,
     socket_id: i32,
@@ -1132,6 +1282,33 @@ pub(crate) fn encode_data_packet(
 #[cfg(test)]
 mod tests {
     use super::{decode_window, FlowWindow, PortForwardWindow, WINDOW_BYTES, WINDOW_PACKETS};
+
+    #[cfg(unix)]
+    #[test]
+    fn encode_data_packet_prefix_matches_encode_data_packet() {
+        for source_to_destination in [false, true] {
+            for socket_id in [0, 1, 127, 128, 16_383, 16_384, i32::MAX, -1] {
+                for data_len in [0, 1, 127, 128, 16_384, 65_472] {
+                    let payload = vec![0x5a; data_len];
+                    let expected =
+                        super::encode_data_packet(source_to_destination, socket_id, &payload);
+                    let mut scratch = vec![0u8; super::super::READ_PREFIX_HEADROOM + data_len];
+                    scratch[super::super::READ_PREFIX_HEADROOM..].copy_from_slice(&payload);
+                    let head: &mut [u8; super::super::READ_PREFIX_HEADROOM] = (&mut scratch
+                        [..super::super::READ_PREFIX_HEADROOM])
+                        .try_into()
+                        .unwrap();
+                    let start = super::encode_data_packet_prefix(
+                        head,
+                        source_to_destination,
+                        socket_id,
+                        data_len,
+                    );
+                    assert_eq!(&scratch[start..], expected.as_slice());
+                }
+            }
+        }
+    }
 
     #[test]
     fn hostile_window_values_are_rejected_or_bounded() {

@@ -5,7 +5,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
     OnceLock,
 };
-use wasmi::{Config, Engine, Instance, Linker, Memory, Module, ResourceLimiter, Store};
+use wasmi::{Config, Engine, Linker, Memory, Module, ResourceLimiter, Store, TypedFunc};
 
 const PANE_MEMORY: usize = 64 * 1024 * 1024;
 const DAEMON_MEMORY: usize = 512 * 1024 * 1024;
@@ -64,8 +64,11 @@ impl ResourceLimiter for Budget {
 
 pub struct PaneScreen {
     store: Store<Budget>,
-    instance: Instance,
     memory: Memory,
+    feed_fn: TypedFunc<i32, ()>,
+    resize_fn: TypedFunc<(i32, i32), ()>,
+    capture_fn: TypedFunc<(i32, i32, i32), i32>,
+    metadata_fn: TypedFunc<i32, i32>,
     input: usize,
     output: usize,
     metadata: [u16; 8],
@@ -125,10 +128,25 @@ impl PaneScreen {
             .map_err(|e| e.to_string())?
             .call(&mut store, ())
             .map_err(|e| e.to_string())? as usize;
+        let feed_fn = instance
+            .get_typed_func::<i32, ()>(&store, "feed")
+            .map_err(|e| e.to_string())?;
+        let resize_fn = instance
+            .get_typed_func::<(i32, i32), ()>(&store, "resize")
+            .map_err(|e| e.to_string())?;
+        let capture_fn = instance
+            .get_typed_func::<(i32, i32, i32), i32>(&store, "capture")
+            .map_err(|e| e.to_string())?;
+        let metadata_fn = instance
+            .get_typed_func::<i32, i32>(&store, "metadata")
+            .map_err(|e| e.to_string())?;
         let mut screen = Self {
             store,
-            instance,
             memory,
+            feed_fn,
+            resize_fn,
+            capture_fn,
+            metadata_fn,
             input,
             output,
             metadata: [0; 8],
@@ -137,19 +155,16 @@ impl PaneScreen {
         screen.update_metadata()?;
         Ok(screen)
     }
-    fn call<P: wasmi::WasmParams, R: wasmi::WasmResults>(
+    fn call_cached<P: wasmi::WasmParams, R: wasmi::WasmResults>(
         &mut self,
         name: &str,
+        func: TypedFunc<P, R>,
         params: P,
     ) -> Result<R> {
         if self.failed {
             return Err("pane screen is poisoned".into());
         }
-        let result = self
-            .instance
-            .get_typed_func::<P, R>(&self.store, name)
-            .and_then(|func| func.call(&mut self.store, params));
-        result.map_err(|e| {
+        func.call(&mut self.store, params).map_err(|e| {
             self.failed = true;
             format!("pane screen {name}: {e}")
         })
@@ -159,7 +174,7 @@ impl PaneScreen {
     }
     fn update_metadata(&mut self) -> Result<()> {
         for key in 0..8 {
-            let value: i32 = self.call("metadata", key)?;
+            let value: i32 = self.call_cached("metadata", self.metadata_fn, key)?;
             self.metadata[key as usize] = value as u16;
         }
         Ok(())
@@ -172,12 +187,12 @@ impl PaneScreen {
         self.memory
             .write(&mut self.store, self.input, bytes)
             .map_err(|e| e.to_string())?;
-        self.call::<_, ()>("feed", bytes.len() as i32)?;
+        self.call_cached("feed", self.feed_fn, bytes.len() as i32)?;
         self.update_metadata()
     }
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<()> {
         self.fuel(100_000_000)?;
-        self.call::<_, ()>("resize", (i32::from(cols), i32::from(rows)))?;
+        self.call_cached("resize", self.resize_fn, (i32::from(cols), i32::from(rows)))?;
         self.update_metadata()
     }
     pub fn capture(&mut self, args: &Capture) -> Result<Vec<u8>> {
@@ -186,7 +201,8 @@ impl PaneScreen {
             | (i32::from(args.alternate) << 1)
             | (i32::from(args.join) << 2)
             | (i32::from(args.trailing) << 3);
-        let len: i32 = self.call("capture", (flags, args.start, args.end))?;
+        let len: i32 =
+            self.call_cached("capture", self.capture_fn, (flags, args.start, args.end))?;
         if len == -1 {
             return Err("capture exceeds reply size limit".into());
         }

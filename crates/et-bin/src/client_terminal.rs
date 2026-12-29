@@ -58,6 +58,8 @@ pub struct TerminalOptions<'a> {
     /// Input the reconnect wait read while the link was down. The Unix loop
     /// sends it after recovery, ahead of newer stdin.
     pub reconnect_input: &'a ReconnectInput,
+    /// Persisted saved-session identity for OSC 0/2 window-title updates.
+    pub session: Option<crate::session_store::SessionRef<'a>>,
 }
 
 /// Terminal input read while waiting between reconnect attempts, kept in
@@ -144,11 +146,16 @@ impl RemoteExit {
     }
 }
 
+#[cfg(windows)]
 pub(crate) fn note_exit_status(remote_exit: &RemoteExit, packet: &et_core::packet::Packet) {
-    if packet.header() != TerminalPacketType::TerminalExitStatus as u8 {
+    note_exit_status_payload(remote_exit, packet.header(), packet.payload());
+}
+
+pub(crate) fn note_exit_status_payload(remote_exit: &RemoteExit, header: u8, payload: &[u8]) {
+    if header != TerminalPacketType::TerminalExitStatus as u8 {
         return;
     }
-    let Ok(message) = TerminalExitStatus::decode(packet.payload()) else {
+    let Ok(message) = TerminalExitStatus::decode(payload) else {
         return;
     };
     remote_exit.mark_ended();
@@ -196,7 +203,10 @@ where
         no_pty,
         stdio_forward,
         reconnect_input,
+        session,
     } = options;
+    let mut title_tracker =
+        session.map(|entry| crate::session_store::TitleTracker::new(entry.name, entry.id));
     let remote_exit = RemoteExit::new(wants_remote_exit_status(command, no_exit, stdio_forward));
     let reconnect_ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let reconnect_flag = std::sync::Arc::clone(&reconnect_ended);
@@ -306,6 +316,7 @@ where
                 hangup: &hangup,
                 remote_exit: &remote_exit,
                 stdio_forward,
+                title_tracker: title_tracker.as_mut(),
             },
             &mut forwarder,
             reconnect,
@@ -328,10 +339,14 @@ where
             hangup: &hangup,
             remote_exit: &remote_exit,
             stdio_forward,
+            title_tracker: title_tracker.as_mut(),
         },
         &mut forwarder,
         reconnect,
     );
+    if let Some(tracker) = title_tracker.as_mut() {
+        tracker.flush();
+    }
     // Windows' reconnect wait leaves console input queued; nothing is kept.
     #[cfg(windows)]
     let _ = reconnect_input;
@@ -380,7 +395,10 @@ pub(crate) fn classify_forward_completion(
     current_outbound: Option<et_core::packet::Packet>,
     abandoned: bool,
 ) -> Result<(), ClientError> {
-    if current_outbound.is_some() || abandoned {
+    let has_undeliverable_outbound = current_outbound
+        .as_ref()
+        .is_some_and(|packet| !et_net::forward::is_benign_teardown_packet(packet));
+    if has_undeliverable_outbound || abandoned {
         return Err(terminal_text(
             "remote session ended with undeliverable outbound forwarding data",
         ));
@@ -422,26 +440,23 @@ impl RetainedCompletion {
     }
 }
 
-pub(crate) fn display_packet_with<F>(
-    packet: et_core::packet::Packet,
+pub(crate) fn display_slice_with<F>(
+    header: u8,
+    payload: &[u8],
     mut output: F,
-) -> Result<DisplayOutcome, ClientError>
+) -> Result<Option<bool>, ClientError>
 where
     F: FnMut(&[u8], bool) -> Result<bool, ClientError>,
 {
-    match packet.header() {
+    match header {
         value if value == TerminalPacketType::TerminalBuffer as u8 => {
-            if let Some((bytes, is_stderr)) =
-                et_core::packet::decode_terminal_buffer(packet.payload())
-            {
+            if let Some((bytes, is_stderr)) = et_core::packet::decode_terminal_buffer(payload) {
                 if !output(bytes, is_stderr)? {
-                    return Ok(DisplayOutcome::Pending(packet));
+                    return Ok(None);
                 }
-                return Ok(DisplayOutcome::Displayed {
-                    cursor_report: !is_stderr && contains_cursor_report_request(bytes),
-                });
+                return Ok(Some(!is_stderr && contains_cursor_report_request(bytes)));
             }
-            let message = match TerminalBuffer::decode(packet.payload()) {
+            let message = match TerminalBuffer::decode(payload) {
                 Ok(message) => message,
                 Err(error) => {
                     return Err(ClientError::MalformedServerPacket(format!(
@@ -454,23 +469,29 @@ where
                 .ok_or_else(|| terminal_text("terminal output is missing bytes"))?;
             let is_stderr = message.is_stderr.unwrap_or(false);
             if !output(&bytes, is_stderr)? {
-                return Ok(DisplayOutcome::Pending(packet));
+                return Ok(None);
             }
-            Ok(DisplayOutcome::Displayed {
-                cursor_report: !is_stderr && contains_cursor_report_request(&bytes),
-            })
+            Ok(Some(!is_stderr && contains_cursor_report_request(&bytes)))
         }
-        value if value == TerminalPacketType::KeepAlive as u8 => Ok(DisplayOutcome::Displayed {
-            cursor_report: false,
-        }),
-        value if value == TerminalPacketType::TerminalExitStatus as u8 => {
-            Ok(DisplayOutcome::Displayed {
-                cursor_report: false,
-            })
-        }
+        value if value == TerminalPacketType::KeepAlive as u8 => Ok(Some(false)),
+        value if value == TerminalPacketType::TerminalExitStatus as u8 => Ok(Some(false)),
         header => Err(ClientError::MalformedServerPacket(format!(
             "unsupported server packet type {header}"
         ))),
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn display_packet_with<F>(
+    packet: et_core::packet::Packet,
+    output: F,
+) -> Result<DisplayOutcome, ClientError>
+where
+    F: FnMut(&[u8], bool) -> Result<bool, ClientError>,
+{
+    match display_slice_with(packet.header(), packet.payload(), output)? {
+        Some(cursor_report) => Ok(DisplayOutcome::Displayed { cursor_report }),
+        None => Ok(DisplayOutcome::Pending(packet)),
     }
 }
 
@@ -959,6 +980,42 @@ pub(crate) fn connection_ended(error: &ConnError) -> bool {
                     | ReadError::Unencrypted
             )
     )
+}
+
+/// EternalTerminal #947: on macOS, `poll(2)` on `/dev/tty` stdin returns
+/// `POLLNVAL` even though the terminal is readable. Fall back to `stdout`
+/// when both descriptors are ttys and `stdout` is not opened write-only.
+#[cfg(unix)]
+pub(crate) fn should_fallback_to_stdout_tty(
+    stdin_poll_nval: bool,
+    stdin_is_tty: bool,
+    stdout_is_tty: bool,
+    stdout_flags: Option<rustix::fs::OFlags>,
+) -> bool {
+    stdin_poll_nval
+        && stdin_is_tty
+        && stdout_is_tty
+        && stdout_flags.is_some_and(|flags| {
+            (flags & rustix::fs::OFlags::ACCMODE) != rustix::fs::OFlags::WRONLY
+        })
+}
+
+#[cfg(unix)]
+pub(crate) fn probe_poll_nval(fd: impl std::os::fd::AsFd) -> bool {
+    let mut probe = [rustix::event::PollFd::new(
+        &fd,
+        rustix::event::PollFlags::IN,
+    )];
+    let zero = rustix::time::Timespec::default();
+    loop {
+        match rustix::event::poll(&mut probe, Some(&zero)) {
+            Ok(count) => {
+                return count > 0 && probe[0].revents().contains(rustix::event::PollFlags::NVAL)
+            }
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(_) => return false,
+        }
+    }
 }
 
 pub(crate) fn terminal_error(error: ConnError) -> ClientError {

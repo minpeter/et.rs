@@ -100,6 +100,8 @@ pub(crate) struct PumpOptions<'a> {
     pub(crate) remote_exit: &'a crate::client_terminal::RemoteExit,
     /// `et -W`: leave when the stdio bridge closes, and do not own stdout.
     pub(crate) stdio_forward: bool,
+    /// Optional OSC 0/2 window-title tracker for persisted sessions.
+    pub(crate) title_tracker: Option<&'a mut crate::session_store::TitleTracker>,
 }
 
 // Windows redirected stdin is a byte stream, not console events. Keep its
@@ -265,6 +267,7 @@ where
         hangup,
         remote_exit,
         stdio_forward,
+        mut title_tracker,
     } = options;
     // Test the descriptor we read, not stdout: a heredoc can feed a client
     // whose output is still a real terminal. Only real TTY closure ends it.
@@ -320,9 +323,7 @@ where
     // command waits until no frame is pending.
     let mut input_eof_pending = false;
     let mut fast_poll = et_net::forward::FastPollState::new();
-    let forward_wake = forwarder
-        .wake()
-        .map_err(|error| terminal_text(error.to_string()))?;
+    let mut stdin_buf = [0u8; 65_472];
     // Test harness only: signal after the encrypted session and local forwarder
     // are live so -N tunnel probes do not race bootstrap.
     if let Ok(path) = std::env::var("ET_SSH_READY") {
@@ -330,6 +331,9 @@ where
     }
     let mut pump_probe = PumpProbe::connect()?;
     loop {
+        if let Some(tracker) = title_tracker.as_deref_mut() {
+            tracker.tick();
+        }
         if crate::client_hangup::take_hangup_close(connection, hangup) {
             return Ok(remote_exit.finish_code());
         }
@@ -362,6 +366,7 @@ where
                 forwarder,
                 None,
                 remote_exit,
+                title_tracker,
             )
             .map(|_code| 0);
         }
@@ -376,6 +381,7 @@ where
                 forwarder,
                 None,
                 remote_exit,
+                title_tracker,
             );
         }
         if let Some(probe) = pump_probe.as_mut() {
@@ -401,6 +407,7 @@ where
                     forwarder,
                     None,
                     remote_exit,
+                    title_tracker,
                 );
             }
         }
@@ -432,6 +439,7 @@ where
                         forwarder,
                         None,
                         remote_exit,
+                        title_tracker,
                     );
                 }
             }
@@ -444,6 +452,7 @@ where
                 terminal_modes,
                 &console_output,
                 remote_exit,
+                title_tracker.as_deref_mut(),
             )? {
                 DisplayOutcome::Displayed { cursor_report }
                     if cursor_report && auto_cursor_report && !console_output.is_async() =>
@@ -469,6 +478,7 @@ where
                             forwarder,
                             None,
                             remote_exit,
+                            title_tracker,
                         );
                     }
                 }
@@ -503,6 +513,7 @@ where
                         forwarder,
                         None,
                         remote_exit,
+                        title_tracker,
                     );
                 }
             }
@@ -531,6 +542,12 @@ where
         // A stalled delivery gate releases after `interval` without progress.
         if let Some(release) = delivery_gate.release_at(interval) {
             deadline = deadline.min(release);
+        }
+        if let Some(at) = title_tracker
+            .as_deref()
+            .and_then(crate::session_store::TitleTracker::next_flush_at)
+        {
+            deadline = deadline.min(at);
         }
         if connection.write_pending() {
             network_flags |= PollFlags::OUT;
@@ -565,88 +582,121 @@ where
             }
         }
         let (network, resize, output_ready, output_status, forward_events, input) = {
-            let mut descriptors = vec![PollFd::new(&stream, network_flags)];
-            console_output
-                .poll_descriptors(&mut descriptors)
-                .map_err(|error| terminal_io("checking console output", error))?;
-            // The worker polls two wakes; the direct console polls stdout
-            // only while output is queued for it.
-            let console_end = descriptors.len();
+            let mut fast_fds = Vec::new();
             if producers_polled {
-                descriptors.push(PollFd::new(&*wake, PollFlags::IN | PollFlags::HUP));
-                descriptors.push(PollFd::new(forward_wake, PollFlags::IN | PollFlags::HUP));
-                if read_stdin {
-                    descriptors.push(PollFd::new(
-                        &stdin,
-                        PollFlags::IN | PollFlags::HUP | PollFlags::ERR,
-                    ));
-                }
+                fast_poll.push_descriptors(&mut fast_fds);
             }
-            let fast_offset = descriptors.len();
-            if producers_polled {
-                fast_poll.push_descriptors(&mut descriptors);
-            }
-            // poll() is never auto-restarted by SA_RESTART, so any signal
-            // delivered to this thread (e.g. SIGWINCH from a window resize,
-            // SIGCONT after job control) interrupts it with EINTR. On Darwin a
-            // 100ms cap also lets the nonblocking read below detect closed
-            // sockets when the expected readiness bit is omitted; elsewhere an
-            // idle session sleeps until its next deadline.
-            loop {
-                // Cap at 10ms while a forwarding packet is held so the retry
-                // above runs even when nothing else becomes ready.
-                let poll_cap = if !pending_forward.is_empty() {
-                    Some(Duration::from_millis(10))
-                } else if cfg!(target_os = "macos") {
-                    Some(Duration::from_millis(100))
-                } else {
-                    None
+            let forward_wake = forwarder.wake_if_threaded();
+            let mut resize_idx = None;
+            let mut forward_idx = None;
+            let mut input_idx = None;
+            let extract = |fds: &[PollFd<'_>],
+                           console_end: usize,
+                           resize_idx: Option<usize>,
+                           forward_idx: Option<usize>,
+                           input_idx: Option<usize>| {
+                let revents = |index: usize| {
+                    fds.get(index)
+                        .map(PollFd::revents)
+                        .unwrap_or(PollFlags::empty())
                 };
-                let poll_deadline =
-                    poll_cap.map_or(deadline, |cap| deadline.min(Instant::now() + cap));
-                let timeout =
-                    Timespec::try_from(poll_deadline.saturating_duration_since(Instant::now()))
-                        .map_err(|_| terminal_text("keepalive deadline exceeds poll range"))?;
-                match poll(&mut descriptors, Some(&timeout)) {
-                    Ok(_) => break,
-                    Err(error) if error == rustix::io::Errno::INTR => {}
-                    Err(error) => {
-                        return Err(terminal_io(
-                            "polling terminal streams",
-                            io::Error::from(error),
+                let console_revents = |index: usize| {
+                    if index < console_end {
+                        revents(index)
+                    } else {
+                        PollFlags::empty()
+                    }
+                };
+                (
+                    revents(0),
+                    resize_idx.map_or(PollFlags::empty(), revents),
+                    console_revents(1),
+                    console_revents(2),
+                    forward_idx.map_or(PollFlags::empty(), revents),
+                    input_idx.map_or(PollFlags::empty(), revents),
+                )
+            };
+            if fast_fds.is_empty() {
+                let mut stack_fds = [
+                    PollFd::new(&stream, network_flags),
+                    PollFd::new(&stream, PollFlags::empty()),
+                    PollFd::new(&stream, PollFlags::empty()),
+                    PollFd::new(&stream, PollFlags::empty()),
+                    PollFd::new(&stream, PollFlags::empty()),
+                    PollFd::new(&stream, PollFlags::empty()),
+                ];
+                let mut count = 1usize;
+                console_output
+                    .poll_descriptors_with(|fd| {
+                        stack_fds[count] = fd;
+                        count += 1;
+                    })
+                    .map_err(|error| terminal_io("checking console output", error))?;
+                // The worker polls two wakes; the direct console polls stdout
+                // only while output is queued for it.
+                let console_end = count;
+                if producers_polled {
+                    resize_idx = Some(count);
+                    stack_fds[count] = PollFd::new(&*wake, PollFlags::IN | PollFlags::HUP);
+                    count += 1;
+                    if let Some(fw) = forward_wake {
+                        forward_idx = Some(count);
+                        stack_fds[count] = PollFd::new(fw, PollFlags::IN | PollFlags::HUP);
+                        count += 1;
+                    }
+                    if read_stdin {
+                        input_idx = Some(count);
+                        stack_fds[count] =
+                            PollFd::new(&stdin, PollFlags::IN | PollFlags::HUP | PollFlags::ERR);
+                        count += 1;
+                    }
+                }
+                poll_until_ready(
+                    &mut stack_fds[..count],
+                    deadline,
+                    !pending_forward.is_empty(),
+                )?;
+                extract(
+                    &stack_fds[..count],
+                    console_end,
+                    resize_idx,
+                    forward_idx,
+                    input_idx,
+                )
+            } else {
+                let mut descriptors = Vec::with_capacity(6 + fast_fds.len());
+                descriptors.push(PollFd::new(&stream, network_flags));
+                console_output
+                    .poll_descriptors_with(|fd| descriptors.push(fd))
+                    .map_err(|error| terminal_io("checking console output", error))?;
+                let console_end = descriptors.len();
+                if producers_polled {
+                    resize_idx = Some(descriptors.len());
+                    descriptors.push(PollFd::new(&*wake, PollFlags::IN | PollFlags::HUP));
+                    if let Some(fw) = forward_wake {
+                        forward_idx = Some(descriptors.len());
+                        descriptors.push(PollFd::new(fw, PollFlags::IN | PollFlags::HUP));
+                    }
+                    if read_stdin {
+                        input_idx = Some(descriptors.len());
+                        descriptors.push(PollFd::new(
+                            &stdin,
+                            PollFlags::IN | PollFlags::HUP | PollFlags::ERR,
                         ));
                     }
                 }
-            }
-            if producers_polled {
+                let fast_offset = descriptors.len();
+                descriptors.extend(fast_fds);
+                poll_until_ready(&mut descriptors, deadline, !pending_forward.is_empty())?;
                 fast_poll.record_revents(&descriptors[fast_offset..]);
+                extract(
+                    &descriptors,
+                    console_end,
+                    resize_idx,
+                    forward_idx,
+                    input_idx,
+                )
             }
-            let revents = |index: usize| {
-                descriptors
-                    .get(index)
-                    .map(PollFd::revents)
-                    .unwrap_or(PollFlags::empty())
-            };
-            let console_revents = |index: usize| {
-                if index < console_end {
-                    revents(index)
-                } else {
-                    PollFlags::empty()
-                }
-            };
-            // `console_end + 1` is the forwarding wake; try_outbound drains it below.
-            (
-                revents(0),
-                revents(console_end),
-                console_revents(1),
-                console_revents(2),
-                revents(console_end + 1),
-                if producers_polled && read_stdin {
-                    revents(console_end + 2)
-                } else {
-                    PollFlags::empty()
-                },
-            )
         };
         #[cfg(test)]
         tests::note_poll_return();
@@ -681,6 +731,7 @@ where
                         forwarder,
                         None,
                         remote_exit,
+                        title_tracker,
                     );
                 }
             }
@@ -692,6 +743,7 @@ where
                     terminal_modes,
                     &console_output,
                     remote_exit,
+                    title_tracker.as_deref_mut(),
                 )? {
                     DisplayOutcome::Displayed { cursor_report }
                         if cursor_report && auto_cursor_report && !console_output.is_async() =>
@@ -717,6 +769,7 @@ where
                                 forwarder,
                                 None,
                                 remote_exit,
+                                title_tracker,
                             );
                         }
                     }
@@ -749,6 +802,7 @@ where
                             forwarder,
                             None,
                             remote_exit,
+                            title_tracker,
                         );
                     }
                 }
@@ -771,6 +825,7 @@ where
                 && forward_events.is_empty()
                 && input.is_empty());
         let mut read_batch = 0;
+        let mut forward_read = 0usize;
         let mut broke_for_credit = false;
         let read_limit = if binary_stdio
             && terminal_enabled
@@ -781,6 +836,21 @@ where
         } else {
             128
         };
+        enum InboundPacket {
+            KeepAlive(Option<i64>),
+            ForwardAccepted,
+            ForwardBacklog(et_core::packet::Packet),
+            ForwardError(ClientError),
+            TerminalDisplayed {
+                cursor_report: bool,
+                stale: bool,
+            },
+            TerminalPending {
+                packet: et_core::packet::Packet,
+                stale: bool,
+            },
+            TerminalError(ClientError),
+        }
         while network_ready
             && (!input.contains(PollFlags::IN)
                 || (binary_stdio && terminal_enabled)
@@ -790,80 +860,128 @@ where
             && read_batch < read_limit
         {
             read_batch += 1;
-            match connection.try_read_packet() {
-                Ok(Some(packet)) => {
-                    keepalive.alive(Instant::now());
-                    if packet.header() == TerminalPacketType::KeepAlive as u8 {
-                        if let Some(ack) = et_core::keepalive::decode_ack(packet.payload()) {
-                            connection.acknowledge_delivery(ack);
+            match connection.try_read_packet_with(|header, payload| {
+                keepalive.alive(Instant::now());
+                if header == TerminalPacketType::KeepAlive as u8 {
+                    return InboundPacket::KeepAlive(et_core::keepalive::decode_ack(payload));
+                }
+                bytes_since_ack = bytes_since_ack.saturating_add(payload.len());
+                if is_forward_packet(header) {
+                    if pending_forward.is_empty() {
+                        match forwarder.try_receive_slice(header, payload) {
+                            Ok(true) => return InboundPacket::ForwardAccepted,
+                            Ok(false) => {}
+                            Err(error) => {
+                                return InboundPacket::ForwardError(terminal_text(
+                                    error.to_string(),
+                                ))
+                            }
                         }
-                    } else {
-                        bytes_since_ack = bytes_since_ack.saturating_add(packet.payload().len());
                     }
-                    if is_forward_packet(packet.header()) {
-                        pending_forward.push_back(packet);
-                        if pending_forward.len() >= 4 {
-                            flush_forwarding(forwarder, &mut pending_forward)?;
-                            if !connection.write_pending() && forwarder.has_fast_outbound() {
-                                broke_for_credit = true;
-                                break;
-                            }
+                    return InboundPacket::ForwardBacklog(et_core::packet::Packet::new(
+                        header,
+                        payload.to_vec(),
+                    ));
+                }
+                let stale = stale_output.read_parts(header, payload.len()) && terminal_enabled;
+                match route_server_slice(
+                    header,
+                    payload,
+                    terminal_enabled,
+                    binary_stdio,
+                    terminal_modes,
+                    &console_output,
+                    remote_exit,
+                    title_tracker.as_deref_mut(),
+                ) {
+                    Ok(Some(cursor_report)) => InboundPacket::TerminalDisplayed {
+                        cursor_report,
+                        stale,
+                    },
+                    Ok(None) => InboundPacket::TerminalPending {
+                        packet: et_core::packet::Packet::new(header, payload.to_vec()),
+                        stale,
+                    },
+                    Err(error) => InboundPacket::TerminalError(error),
+                }
+            }) {
+                Ok(Some(InboundPacket::KeepAlive(ack))) => {
+                    if let Some(ack) = ack {
+                        connection.acknowledge_delivery(ack);
+                    }
+                }
+                Ok(Some(InboundPacket::ForwardAccepted)) => {
+                    forward_read += 1;
+                    if forward_read >= 4
+                        && !connection.write_pending()
+                        && forwarder.has_fast_outbound()
+                    {
+                        broke_for_credit = true;
+                        break;
+                    }
+                }
+                Ok(Some(InboundPacket::ForwardBacklog(packet))) => {
+                    forward_read += 1;
+                    pending_forward.push_back(packet);
+                    if pending_forward.len() >= 4 {
+                        flush_forwarding(forwarder, &mut pending_forward)?;
+                        if !connection.write_pending() && forwarder.has_fast_outbound() {
+                            broke_for_credit = true;
+                            break;
                         }
-                    } else {
-                        let stale = stale_output.read(&packet) && terminal_enabled;
-                        match route_server_packet(
-                            packet,
-                            terminal_enabled,
-                            binary_stdio,
-                            terminal_modes,
-                            &console_output,
-                            remote_exit,
+                    }
+                }
+                Ok(Some(InboundPacket::ForwardError(error))) => return Err(error),
+                Ok(Some(InboundPacket::TerminalError(
+                    error @ ClientError::MalformedServerPacket(_),
+                ))) => {
+                    et_cli::logging::warn(error.to_string());
+                    reconnect_needed = true;
+                    break;
+                }
+                Ok(Some(InboundPacket::TerminalError(error))) => return Err(error),
+                Ok(Some(InboundPacket::TerminalDisplayed {
+                    cursor_report,
+                    stale,
+                })) => {
+                    if cursor_report && auto_cursor_report && !console_output.is_async() {
+                        if connection.write_pending() {
+                            pending_cursor_reports += 1;
+                        } else if matches!(
+                            write_cursor_report(
+                                connection,
+                                &mut reconnect,
+                                &mut stream,
+                                terminal_enabled,
+                            )?,
+                            OwnedWriteOutcome::SessionEnded
                         ) {
-                            Err(error @ ClientError::MalformedServerPacket(_)) => {
-                                et_cli::logging::warn(error.to_string());
-                                reconnect_needed = true;
-                                break;
-                            }
-                            Err(error) => return Err(error),
-                            Ok(outcome) => match outcome {
-                                DisplayOutcome::Displayed { cursor_report }
-                                    if cursor_report
-                                        && auto_cursor_report
-                                        && !console_output.is_async() =>
-                                {
-                                    if connection.write_pending() {
-                                        pending_cursor_reports += 1;
-                                    } else if matches!(
-                                        write_cursor_report(
-                                            connection,
-                                            &mut reconnect,
-                                            &mut stream,
-                                            terminal_enabled,
-                                        )?,
-                                        OwnedWriteOutcome::SessionEnded
-                                    ) {
-                                        return finish_remote_completion(
-                                            console_output,
-                                            pending_output,
-                                            pending_forward,
-                                            terminal_enabled,
-                                            binary_stdio,
-                                            terminal_modes,
-                                            forwarder,
-                                            None,
-                                            remote_exit,
-                                        );
-                                    }
-                                }
-                                DisplayOutcome::Displayed { .. } => {}
-                                DisplayOutcome::Pending(packet) => pending_output = Some(packet),
-                            },
+                            return finish_remote_completion(
+                                console_output,
+                                pending_output,
+                                pending_forward,
+                                terminal_enabled,
+                                binary_stdio,
+                                terminal_modes,
+                                forwarder,
+                                None,
+                                remote_exit,
+                                title_tracker,
+                            );
                         }
-                        if stale {
-                            console_output.interrupt().map_err(|error| {
-                                terminal_io("dropping output queued before an interrupt", error)
-                            })?;
-                        }
+                    }
+                    if stale {
+                        console_output.interrupt().map_err(|error| {
+                            terminal_io("dropping output queued before an interrupt", error)
+                        })?;
+                    }
+                }
+                Ok(Some(InboundPacket::TerminalPending { packet, stale })) => {
+                    pending_output = Some(packet);
+                    if stale {
+                        console_output.interrupt().map_err(|error| {
+                            terminal_io("dropping output queued before an interrupt", error)
+                        })?;
                     }
                 }
                 Ok(None) => break,
@@ -877,11 +995,6 @@ where
         flush_forwarding(forwarder, &mut pending_forward)?;
         inbound_ready =
             read_batch == read_limit || broke_for_credit || connection.has_buffered_read();
-        if (producers_polled && forwarder.service_fast_poll(&mut fast_poll))
-            || forwarder.has_fast_outbound()
-        {
-            outbound_ready = true;
-        }
         if connection.write_pending() {
             match connection.advance_write() {
                 Ok(true) => local_turn = true,
@@ -900,6 +1013,65 @@ where
             && !keepalive.probe_due(Instant::now())
         {
             local_turn = false;
+        }
+        if producers_polled {
+            let mut direct_session_ended: Option<et_core::packet::Packet> = None;
+            let fast_has_more = forwarder.service_fast_poll_with(
+                &mut fast_poll,
+                |header, payload| -> Result<bool, ClientError> {
+                    if reconnect_needed
+                        || connection.write_pending()
+                        || local_turn
+                        || delivery_blocked
+                        || direct_session_ended.is_some()
+                        || (bytes_since_ack >= et_core::keepalive::ACK_INTERVAL_BYTES
+                            && !remote_exit.session_ended())
+                        || delivery_gate.blocked(connection, interval)
+                    {
+                        return Ok(false);
+                    }
+                    #[cfg(test)]
+                    tests::note_forward_payload_len(payload.len());
+                    match write_owned(
+                        connection,
+                        header,
+                        payload,
+                        &mut reconnect,
+                        &mut stream,
+                        terminal_enabled,
+                    )? {
+                        OwnedWriteOutcome::Written => {
+                            bytes_since_ack = bytes_since_ack.saturating_add(payload.len());
+                            Ok(true)
+                        }
+                        OwnedWriteOutcome::Recovered => Ok(true),
+                        OwnedWriteOutcome::SessionEnded => {
+                            direct_session_ended =
+                                Some(et_core::packet::Packet::new(header, payload.to_vec()));
+                            Ok(true)
+                        }
+                    }
+                },
+            )?;
+            if let Some(packet) = direct_session_ended {
+                return finish_remote_completion(
+                    console_output,
+                    pending_output,
+                    pending_forward,
+                    terminal_enabled,
+                    binary_stdio,
+                    terminal_modes,
+                    forwarder,
+                    Some(packet),
+                    remote_exit,
+                    title_tracker,
+                );
+            }
+            if fast_has_more || forwarder.has_fast_outbound() {
+                outbound_ready = true;
+            }
+        } else if forwarder.has_fast_outbound() {
+            outbound_ready = true;
         }
         if !reconnect_needed
             && !connection.write_pending()
@@ -953,6 +1125,7 @@ where
                             forwarder,
                             Some(packet),
                             remote_exit,
+                            title_tracker,
                         );
                     }
                 }
@@ -965,7 +1138,9 @@ where
         // Upstream `TerminalClient::run`: a probe still unanswered when the
         // keep-alive deadline passes again means the link is dead. Held
         // output stops transport reads, so it never yields a verdict.
+        // Short-circuit `ioctl_fionread` until the clock actually expires.
         if !reconnect_needed
+            && keepalive.dead(now, pending_output.is_none())
             && keepalive_verdict(
                 &keepalive,
                 now,
@@ -992,29 +1167,32 @@ where
                     forwarder,
                     None,
                     remote_exit,
+                    title_tracker,
                 );
             }
             continue;
         }
         let ack_due = bytes_since_ack >= et_core::keepalive::ACK_INTERVAL_BYTES
             && !remote_exit.session_ended();
-        if !connection.write_pending() && !ack_due && (kept_input || input.contains(PollFlags::IN))
+        if !connection.write_pending()
+            && !ack_due
+            && (kept_input || (input.contains(PollFlags::IN) && !input.contains(PollFlags::NVAL)))
         {
-            let mut bytes = [0u8; 65_472];
             let read_len = if binary_stdio {
-                bytes.len()
+                stdin_buf.len()
             } else {
                 INPUT_CHUNK
             };
             // Input kept while reconnecting predates anything still unread
             // on stdin, so it goes first, through the same path.
             let count = if kept_input {
-                reconnect_input.take_into(&mut bytes[..read_len])
+                reconnect_input.take_into(&mut stdin_buf[..read_len])
             } else {
                 match if unbuffered_fd && binary_stdio {
-                    rustix::io::read(stdin.as_fd(), &mut bytes[..read_len]).map_err(io::Error::from)
+                    rustix::io::read(stdin.as_fd(), &mut stdin_buf[..read_len])
+                        .map_err(io::Error::from)
                 } else {
-                    stdin.read(&mut bytes[..read_len])
+                    stdin.read(&mut stdin_buf[..read_len])
                 } {
                     Ok(count) => count,
                     Err(error)
@@ -1047,7 +1225,7 @@ where
                     .map_err(|error| terminal_io("stopping terminal output", error))?;
                 return Ok(remote_exit.finish_code());
             }
-            if !binary_stdio && interrupt_input.feed(&bytes[..count]) {
+            if !binary_stdio && interrupt_input.feed(&stdin_buf[..count]) {
                 console_output
                     .interrupt()
                     .map_err(|error| terminal_io("interrupting console output", error))?;
@@ -1055,7 +1233,7 @@ where
                     rustix::io::ioctl_fionread(&stream).map_or(0, |unread| unread as usize),
                 );
             }
-            let payload = encoded_buffer(&bytes[..count]);
+            let payload = encoded_buffer(&stdin_buf[..count]);
             match write_owned(
                 connection,
                 TerminalPacketType::TerminalBuffer as u8,
@@ -1079,6 +1257,7 @@ where
                         forwarder,
                         None,
                         remote_exit,
+                        title_tracker,
                     );
                 }
             }
@@ -1143,6 +1322,7 @@ where
                     forwarder,
                     None,
                     remote_exit,
+                    title_tracker,
                 );
             }
             if probe {
@@ -1209,6 +1389,43 @@ fn enqueue_forwarding(
         pending.push_back(packet);
     }
     Ok(())
+}
+
+/// poll() is never auto-restarted by SA_RESTART, so any signal delivered to
+/// this thread (e.g. SIGWINCH from a window resize, SIGCONT after job control)
+/// interrupts it with EINTR. On Darwin a 100ms cap also lets the nonblocking
+/// read detect closed sockets when the expected readiness bit is omitted;
+/// elsewhere an idle session sleeps until its next deadline.
+#[cfg(unix)]
+fn poll_until_ready(
+    descriptors: &mut [PollFd<'_>],
+    deadline: Instant,
+    pending_forward: bool,
+) -> Result<(), ClientError> {
+    loop {
+        // Cap at 10ms while a forwarding packet is held so the retry runs even
+        // when nothing else becomes ready.
+        let poll_cap = if pending_forward {
+            Some(Duration::from_millis(10))
+        } else if cfg!(target_os = "macos") {
+            Some(Duration::from_millis(100))
+        } else {
+            None
+        };
+        let poll_deadline = poll_cap.map_or(deadline, |cap| deadline.min(Instant::now() + cap));
+        let timeout = Timespec::try_from(poll_deadline.saturating_duration_since(Instant::now()))
+            .map_err(|_| terminal_text("keepalive deadline exceeds poll range"))?;
+        match poll(descriptors, Some(&timeout)) {
+            Ok(_) => return Ok(()),
+            Err(error) if error == rustix::io::Errno::INTR => {}
+            Err(error) => {
+                return Err(terminal_io(
+                    "polling terminal streams",
+                    io::Error::from(error),
+                ));
+            }
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -1315,6 +1532,50 @@ fn finish_console_drain(
     }
 }
 
+/// Zero-copy routing of an inbound server packet slice. Returns `Ok(Some(cursor_report))`
+/// when displayed or `Ok(None)` when the bounded console queue is full.
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+fn route_server_slice(
+    header: u8,
+    payload: &[u8],
+    terminal_enabled: bool,
+    binary_stdio: bool,
+    terminal_modes: &mut TerminalModeState,
+    output: &crate::client_output::ConsoleOutput,
+    remote_exit: &crate::client_terminal::RemoteExit,
+    mut title_tracker: Option<&mut crate::session_store::TitleTracker>,
+) -> Result<Option<bool>, ClientError> {
+    if header == TerminalPacketType::TerminalExitStatus as u8 {
+        crate::client_terminal::note_exit_status_payload(remote_exit, header, payload);
+        return Ok(Some(false));
+    }
+    if terminal_enabled || header == TerminalPacketType::KeepAlive as u8 {
+        let outcome =
+            crate::client_terminal::display_slice_with(header, payload, |bytes, is_stderr| {
+                if binary_stdio || is_stderr {
+                    return crate::client_terminal::write_binary_stdio(is_stderr, bytes);
+                }
+                let admitted = output
+                    .try_write(bytes, terminal_modes)
+                    .map_err(|error| terminal_io("writing terminal output", error))?;
+                if admitted {
+                    if let Some(tracker) = title_tracker.as_deref_mut() {
+                        tracker.observe(bytes);
+                    }
+                }
+                Ok(admitted)
+            })?;
+        return Ok(outcome.map(|cursor_report| !binary_stdio && cursor_report));
+    }
+    if header == TerminalPacketType::TerminalBuffer as u8 {
+        return Ok(Some(false));
+    }
+    Err(ClientError::MalformedServerPacket(
+        "server sent an unsupported no-terminal packet".to_owned(),
+    ))
+}
+
 /// Returns `true` when a cursor position report must be sent back.
 #[cfg(unix)]
 fn route_server_packet(
@@ -1324,39 +1585,21 @@ fn route_server_packet(
     terminal_modes: &mut TerminalModeState,
     output: &crate::client_output::ConsoleOutput,
     remote_exit: &crate::client_terminal::RemoteExit,
+    title_tracker: Option<&mut crate::session_store::TitleTracker>,
 ) -> Result<DisplayOutcome, ClientError> {
-    if packet.header() == TerminalPacketType::TerminalExitStatus as u8 {
-        crate::client_terminal::note_exit_status(remote_exit, &packet);
-        return Ok(DisplayOutcome::Displayed {
-            cursor_report: false,
-        });
+    match route_server_slice(
+        packet.header(),
+        packet.payload(),
+        terminal_enabled,
+        binary_stdio,
+        terminal_modes,
+        output,
+        remote_exit,
+        title_tracker,
+    )? {
+        Some(cursor_report) => Ok(DisplayOutcome::Displayed { cursor_report }),
+        None => Ok(DisplayOutcome::Pending(packet)),
     }
-    if terminal_enabled || packet.header() == TerminalPacketType::KeepAlive as u8 {
-        let outcome = crate::client_terminal::display_packet_with(packet, |bytes, is_stderr| {
-            if binary_stdio || is_stderr {
-                return crate::client_terminal::write_binary_stdio(is_stderr, bytes);
-            }
-            output
-                .try_write(bytes, terminal_modes)
-                .map_err(|error| terminal_io("writing terminal output", error))
-        })?;
-        if binary_stdio {
-            if let DisplayOutcome::Displayed { .. } = outcome {
-                return Ok(DisplayOutcome::Displayed {
-                    cursor_report: false,
-                });
-            }
-        }
-        return Ok(outcome);
-    }
-    if packet.header() == TerminalPacketType::TerminalBuffer as u8 {
-        return Ok(DisplayOutcome::Displayed {
-            cursor_report: false,
-        });
-    }
-    Err(ClientError::MalformedServerPacket(
-        "server sent an unsupported no-terminal packet".to_owned(),
-    ))
 }
 
 #[cfg(unix)]
@@ -1371,6 +1614,7 @@ fn finish_remote_completion(
     forwarder: &mut Forwarder,
     current_outbound: Option<et_core::packet::Packet>,
     remote_exit: &crate::client_terminal::RemoteExit,
+    mut title_tracker: Option<&mut crate::session_store::TitleTracker>,
 ) -> Result<i32, ClientError> {
     let mut retained = RetainedCompletion::new(pending_output, pending_forward.pop_front());
     let mut output_progress = output
@@ -1394,6 +1638,7 @@ fn finish_remote_completion(
                 terminal_modes,
                 &output,
                 remote_exit,
+                title_tracker.as_deref_mut(),
             )? {
                 DisplayOutcome::Displayed { .. } => Ok(None),
                 DisplayOutcome::Pending(packet) => Ok(Some(packet)),
@@ -1438,10 +1683,13 @@ fn finish_remote_completion(
                 );
             }
         }
-        if let Some(packet) = forwarder
+        while let Some(packet) = forwarder
             .try_outbound()
             .map_err(|error| terminal_text(error.to_string()))?
         {
+            if et_net::forward::is_benign_teardown_packet(&packet) {
+                continue;
+            }
             let abandoned = forwarder
                 .shutdown_hard()
                 .map_err(|error| terminal_text(error.to_string()))?;
@@ -1449,14 +1697,13 @@ fn finish_remote_completion(
         }
 
         let (output_ready, output_status) = {
-            let mut descriptors = vec![PollFd::new(
-                forwarder
-                    .wake()
-                    .map_err(|error| terminal_text(error.to_string()))?,
-                PollFlags::IN | PollFlags::HUP,
-            )];
+            let mut descriptors = Vec::with_capacity(3);
+            if let Some(fw) = forwarder.wake_if_threaded() {
+                descriptors.push(PollFd::new(fw, PollFlags::IN | PollFlags::HUP));
+            }
+            let console_start = descriptors.len();
             output
-                .poll_descriptors(&mut descriptors)
+                .poll_descriptors_with(|fd| descriptors.push(fd))
                 .map_err(|error| terminal_io("checking console output", error))?;
             let timeout = Timespec::try_from(Duration::from_millis(100))
                 .map_err(|_| terminal_text("completion wait exceeds poll range"))?;
@@ -1476,7 +1723,7 @@ fn finish_remote_completion(
                     .map(PollFd::revents)
                     .unwrap_or(PollFlags::empty())
             };
-            (revents(1), revents(2))
+            (revents(console_start), revents(console_start + 1))
         };
         if !output_ready.is_empty() {
             output
@@ -1583,6 +1830,7 @@ where
         send_terminal_size,
         if header == TerminalPacketType::PortForwardData as u8
             || header == TerminalPacketType::TerminalBuffer as u8
+            || header == TerminalPacketType::KeepAlive as u8
         {
             Connection::start_write_packet_owned_unprobed
         } else {

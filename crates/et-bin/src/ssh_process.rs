@@ -1,6 +1,7 @@
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -58,11 +59,30 @@ impl SystemSsh {
     }
 }
 
+const CONTROL_MODE_NONE: u8 = 0;
+const CONTROL_MODE_AUTO_PERSIST: u8 = 1;
+const CONTROL_MODE_REUSE: u8 = 2;
+const CONTROL_MODE_USER_REUSE: u8 = 3;
+const REMOTE_SHELL_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// User-configured SSH `ControlPath` status discovered from `ssh -G`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserControlPath<'a> {
+    /// `ssh -G` confirmed no user ControlPath is configured (or `none`).
+    None,
+    /// `ssh -G` reported a configured user ControlPath (literal or tokenized).
+    Configured(&'a str),
+    /// `ssh -G` did not emit control directives or CLI options shadowed `ControlPath`.
+    Unknown,
+}
+
 /// SSH runner scoped to one ET bootstrap. It first preserves any working
 /// user-configured master, then converges on ET's destination-wide master.
 pub struct SshSession<'a> {
     runner: &'a dyn SshRunner,
     control_path: Option<PathBuf>,
+    mode: AtomicU8,
+    shell_cache_path: Option<PathBuf>,
 }
 
 pub struct SshMasterTarget<'a> {
@@ -71,6 +91,7 @@ pub struct SshMasterTarget<'a> {
     pub resolved_host: &'a str,
     pub resolved_port: u16,
     pub jumphost: Option<&'a str>,
+    pub user_control_path: UserControlPath<'a>,
 }
 
 impl<'a> SshSession<'a> {
@@ -86,93 +107,88 @@ impl<'a> SshSession<'a> {
             |user| format!("{user}@{}", target.host_alias),
         );
         let jumphost = target.jumphost;
-        if check_master(
-            runner,
-            &destination,
-            jumphost,
-            ssh_options,
-            ssh_config,
-            None,
-            deadline,
-        ) {
-            return Self {
-                runner,
-                control_path: None,
-            };
-        }
-
-        let Some(directory) = ensure_control_directory() else {
-            et_cli::logging::warn("could not create private SSH control directory; continuing without ET multiplexing");
-            return Self {
-                runner,
-                control_path: None,
-            };
-        };
-        let path = directory.join(destination_hash(
+        let dest_hash = destination_hash(
             target.user.unwrap_or(""),
             target.resolved_host,
             target.resolved_port,
             jumphost,
-        ));
-        // Never hand ssh a path that already exists as something other than a
-        // socket, or as a symlink: fall back rather than "repairing" it, since
-        // removing another party's file is itself an attack primitive.
-        if !usable_control_socket(&path) {
-            et_cli::logging::warn(
-                "SSH control socket path is not a private socket; continuing without ET multiplexing",
-            );
+        );
+        let directory = ensure_control_directory();
+        let shell_cache_path = directory
+            .as_ref()
+            .map(|dir| dir.join(format!("{dest_hash}.shell")));
+
+        if should_check_user_control_master(target.user_control_path)
+            && check_master(
+                runner,
+                &destination,
+                jumphost,
+                ssh_options,
+                ssh_config,
+                None,
+                deadline,
+            )
+        {
             return Self {
                 runner,
                 control_path: None,
-            };
-        }
-        if check_master(
-            runner,
-            &destination,
-            jumphost,
-            ssh_options,
-            ssh_config,
-            Some(&path),
-            deadline,
-        ) {
-            return Self {
-                runner,
-                control_path: Some(path),
+                mode: AtomicU8::new(CONTROL_MODE_USER_REUSE),
+                shell_cache_path,
             };
         }
 
-        let lock_path = path.with_extension("lock");
-        match StartupLock::acquire(lock_path.clone()) {
-            Some(_lock) => {
-                if !check_master(
+        #[cfg(not(unix))]
+        {
+            let _ = (&destination, ssh_options, ssh_config, deadline);
+            return Self {
+                runner,
+                control_path: None,
+                mode: AtomicU8::new(CONTROL_MODE_NONE),
+                shell_cache_path,
+            };
+        }
+
+        #[cfg(unix)]
+        {
+            let Some(directory) = directory else {
+                et_cli::logging::warn("could not create private SSH control directory; continuing without ET multiplexing");
+                return Self {
                     runner,
-                    &destination,
-                    jumphost,
-                    ssh_options,
-                    ssh_config,
-                    Some(&path),
-                    deadline,
-                ) && !start_master(
-                    runner,
-                    &destination,
-                    jumphost,
-                    ssh_options,
-                    ssh_config,
-                    &path,
-                    deadline,
-                ) {
+                    control_path: None,
+                    mode: AtomicU8::new(CONTROL_MODE_NONE),
+                    shell_cache_path: None,
+                };
+            };
+            let path = directory.join(dest_hash);
+            // Never hand ssh a path that already exists as something other than a
+            // socket, or as a symlink: fall back rather than "repairing" it, since
+            // removing another party's file is itself an attack primitive.
+            match inspect_control_socket(&path) {
+                ControlSocketState::Refused => {
                     et_cli::logging::warn(
-                        "private SSH control master failed to start; continuing without ET multiplexing",
+                        "SSH control socket path is not a private socket; continuing without ET multiplexing",
                     );
-                    return Self {
+                    Self {
                         runner,
                         control_path: None,
-                    };
+                        mode: AtomicU8::new(CONTROL_MODE_NONE),
+                        shell_cache_path,
+                    }
                 }
-            }
-            None => {
-                let wait_started = std::time::Instant::now();
-                while lock_path.exists() && wait_started.elapsed() < Duration::from_secs(5) {
+                ControlSocketState::Absent => {
+                    // Cold connect: skip pre-check and `-MNf` subprocesses and let
+                    // the first remote command establish the ControlPersist master
+                    // via `-oControlMaster=auto -oControlPersist=15`.
+                    Self {
+                        runner,
+                        control_path: Some(path),
+                        mode: AtomicU8::new(CONTROL_MODE_AUTO_PERSIST),
+                        shell_cache_path,
+                    }
+                }
+                ControlSocketState::Socket => {
+                    // Warm socket on disk: verify liveness once. If stale, fall
+                    // back unmultiplexed rather than unlinking the socket file.
                     if check_master(
                         runner,
                         &destination,
@@ -182,35 +198,52 @@ impl<'a> SshSession<'a> {
                         Some(&path),
                         deadline,
                     ) {
-                        return Self {
+                        Self {
                             runner,
                             control_path: Some(path),
-                        };
+                            mode: AtomicU8::new(CONTROL_MODE_REUSE),
+                            shell_cache_path,
+                        }
+                    } else {
+                        et_cli::logging::warn(
+                            "private SSH control socket is not responding; continuing without ET multiplexing",
+                        );
+                        Self {
+                            runner,
+                            control_path: None,
+                            mode: AtomicU8::new(CONTROL_MODE_NONE),
+                            shell_cache_path,
+                        }
                     }
-                    let Some(remaining) = deadline.remaining() else {
-                        break;
-                    };
-                    let race_remaining =
-                        Duration::from_secs(5).saturating_sub(wait_started.elapsed());
-                    thread::sleep(remaining.min(race_remaining).min(Duration::from_millis(25)));
                 }
             }
         }
+    }
 
-        let control_path = check_master(
-            runner,
-            &destination,
-            jumphost,
-            ssh_options,
-            ssh_config,
-            Some(&path),
-            deadline,
-        )
-        .then_some(path);
-        Self {
-            runner,
-            control_path,
+    pub fn cached_remote_shell(&self) -> Option<RemoteShell> {
+        read_shell_cache(self.shell_cache_path.as_deref()?)
+    }
+
+    pub fn cache_remote_shell(&self, shell: RemoteShell) {
+        if let Some(path) = self.shell_cache_path.as_deref() {
+            write_shell_cache(path, shell);
         }
+    }
+
+    pub fn clear_cached_remote_shell(&self) {
+        if let Some(path) = self.shell_cache_path.as_deref() {
+            clear_shell_cache(path);
+        }
+    }
+
+    /// True when this session has an established SSH ControlMaster (either ET's
+    /// private socket or a user-configured master), proving transport/auth
+    /// already succeeded.
+    pub fn has_active_master(&self) -> bool {
+        matches!(
+            self.mode.load(Ordering::Acquire),
+            CONTROL_MODE_REUSE | CONTROL_MODE_USER_REUSE
+        )
     }
 }
 
@@ -220,19 +253,88 @@ impl SshRunner for SshSession<'_> {
         invocation: &SshInvocation,
         deadline: Deadline,
     ) -> Result<SshOutput, ClientError> {
+        let mode = self.mode.load(Ordering::Acquire);
         let Some(path) = self.control_path.as_ref() else {
             return self.runner.run(invocation, deadline);
         };
-        let mut invocation = invocation.clone();
-        invocation.args.splice(
-            0..0,
-            [
-                "-oControlMaster=no".to_owned(),
-                format!("-oControlPath={}", path.display()),
-            ],
-        );
-        invocation.control_path = Some(path.clone());
-        self.runner.run(&invocation, deadline)
+        match mode {
+            CONTROL_MODE_REUSE => {
+                let mut invocation = invocation.clone();
+                invocation.args.splice(
+                    0..0,
+                    [
+                        "-oControlMaster=no".to_owned(),
+                        format!("-oControlPath={}", path.display()),
+                    ],
+                );
+                invocation.control_path = Some(path.clone());
+                self.runner.run(&invocation, deadline)
+            }
+            CONTROL_MODE_AUTO_PERSIST => {
+                let lock_path = path.with_extension("lock");
+                let _lock = match StartupLock::acquire(lock_path.clone()) {
+                    Some(lock) => Some(lock),
+                    None => {
+                        let wait_started = std::time::Instant::now();
+                        while lock_path.exists()
+                            && !control_socket_exists(path)
+                            && wait_started.elapsed() < Duration::from_secs(5)
+                        {
+                            let Some(remaining) = deadline.remaining() else {
+                                break;
+                            };
+                            let race_remaining =
+                                Duration::from_secs(5).saturating_sub(wait_started.elapsed());
+                            thread::sleep(
+                                remaining.min(race_remaining).min(Duration::from_millis(25)),
+                            );
+                        }
+                        None
+                    }
+                };
+                if !usable_control_socket(path) {
+                    self.mode.store(CONTROL_MODE_NONE, Ordering::Release);
+                    return self.runner.run(invocation, deadline);
+                }
+                let mut invocation = invocation.clone();
+                invocation.args.splice(
+                    0..0,
+                    [
+                        "-oControlMaster=auto".to_owned(),
+                        "-oControlPersist=15".to_owned(),
+                        format!("-oControlPath={}", path.display()),
+                    ],
+                );
+                invocation.control_path = Some(path.clone());
+                let result = self.runner.run(&invocation, deadline);
+                if control_socket_exists(path) {
+                    self.mode.store(CONTROL_MODE_REUSE, Ordering::Release);
+                } else {
+                    self.mode.store(CONTROL_MODE_NONE, Ordering::Release);
+                }
+                result
+            }
+            _ => self.runner.run(invocation, deadline),
+        }
+    }
+}
+
+fn should_check_user_control_master(user_control_path: UserControlPath<'_>) -> bool {
+    match user_control_path {
+        UserControlPath::None => false,
+        UserControlPath::Unknown => true,
+        UserControlPath::Configured(path) => {
+            if path.is_empty() || path.eq_ignore_ascii_case("none") {
+                return false;
+            }
+            if path.contains('%') || path.starts_with('~') {
+                return true;
+            }
+            !matches!(
+                std::fs::symlink_metadata(path),
+                Err(error) if error.kind() == io::ErrorKind::NotFound
+            )
+        }
     }
 }
 
@@ -267,41 +369,6 @@ fn check_master(
             operation: "checking for an SSH control master",
             completion: InvocationCompletion::Exit,
             control_path: control_path.map(Path::to_owned),
-        },
-        deadline,
-    )
-    .is_ok()
-}
-
-fn start_master(
-    runner: &dyn SshRunner,
-    destination: &str,
-    jumphost: Option<&str>,
-    ssh_options: &[String],
-    ssh_config: Option<&str>,
-    path: &Path,
-    deadline: Deadline,
-) -> bool {
-    let mut args = vec!["-MNf".to_owned()];
-    append_ssh_config_flag(&mut args, ssh_config);
-    if let Some(jumphost) = jumphost {
-        args.extend(["-J".to_owned(), jumphost.to_owned()]);
-    }
-    args.extend([
-        "-oControlMaster=yes".to_owned(),
-        format!("-oControlPath={}", path.display()),
-        "-oControlPersist=15".to_owned(),
-    ]);
-    append_master_options(&mut args, ssh_options);
-    args.push(destination.to_owned());
-    run_checked(
-        runner,
-        &SshInvocation {
-            program: "ssh".to_owned(),
-            args,
-            operation: "starting the private SSH control master",
-            completion: InvocationCompletion::Exit,
-            control_path: None,
         },
         deadline,
     )
@@ -408,6 +475,35 @@ fn private_directory(path: &Path) -> bool {
     })
 }
 
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ControlSocketState {
+    Absent,
+    Socket,
+    Refused,
+}
+
+#[cfg(unix)]
+fn inspect_control_socket(path: &Path) -> ControlSocketState {
+    use std::os::unix::fs::FileTypeExt;
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_socket() => ControlSocketState::Socket,
+        Ok(_) => ControlSocketState::Refused,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => ControlSocketState::Absent,
+        Err(_) => ControlSocketState::Refused,
+    }
+}
+
+#[cfg(unix)]
+fn control_socket_exists(path: &Path) -> bool {
+    inspect_control_socket(path) == ControlSocketState::Socket
+}
+
+#[cfg(not(unix))]
+fn control_socket_exists(_path: &Path) -> bool {
+    false
+}
+
 /// Whether the multiplexing socket path is safe to hand to ssh.
 ///
 /// An absent path is fine: ssh's own master creates it. Anything that already
@@ -419,16 +515,80 @@ fn private_directory(path: &Path) -> bool {
 /// `~/.ssh/cm-%r@%h:%p` ControlPaths already assume.
 #[cfg(unix)]
 fn usable_control_socket(path: &Path) -> bool {
-    use std::os::unix::fs::FileTypeExt;
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) => metadata.file_type().is_socket(),
-        Err(error) => error.kind() == io::ErrorKind::NotFound,
-    }
+    inspect_control_socket(path) != ControlSocketState::Refused
 }
 
 #[cfg(not(unix))]
 fn usable_control_socket(_path: &Path) -> bool {
     true
+}
+
+fn read_shell_cache(path: &Path) -> Option<RemoteShell> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    if !metadata.file_type().is_file() || metadata.len() > 16 {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.uid() != rustix::process::getuid().as_raw() {
+            return None;
+        }
+    }
+    let modified = metadata.modified().ok()?;
+    if modified.elapsed().ok()? > REMOTE_SHELL_CACHE_TTL {
+        return None;
+    }
+    match std::fs::read_to_string(path).ok()?.trim() {
+        "cmd" => Some(RemoteShell::Cmd),
+        "posix" => Some(RemoteShell::Posix),
+        _ => None,
+    }
+}
+
+fn write_shell_cache(path: &Path, shell: RemoteShell) {
+    let value = match shell {
+        RemoteShell::Posix => "posix\n",
+        RemoteShell::Cmd => "cmd\n",
+    };
+    let tmp = path.with_extension(format!("shell.{}.tmp", std::process::id()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let Ok(mut file) = options.open(&tmp) else {
+        return;
+    };
+    use std::io::Write;
+    if file.write_all(value.as_bytes()).is_ok() {
+        drop(file);
+        if std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    } else {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+fn clear_shell_cache(path: &Path) {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if !metadata.file_type().is_file() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.uid() != rustix::process::getuid().as_raw() {
+            return;
+        }
+    }
+    let _ = std::fs::remove_file(path);
 }
 
 #[cfg(not(unix))]
@@ -509,12 +669,14 @@ impl SshRunner for SystemSsh {
         };
         match receiver.recv_timeout(remaining) {
             Ok(Capture::Complete(stdout)) => {
+                // EOF proves zero processes still hold the stdout pipe write end,
+                // so no `/proc` pipe-holder scan is needed even if exit waits fail.
                 if let Err(error) = join_reader(reader) {
-                    terminate_and_reap(&mut child, child_pid, pipe)?;
+                    terminate_and_reap(&mut child, child_pid, None)?;
                     return Err(error);
                 }
                 let status =
-                    wait_for_exit(&mut child, child_pid, pipe, deadline, invocation.operation)?;
+                    wait_for_exit(&mut child, child_pid, None, deadline, invocation.operation)?;
                 Ok(SshOutput {
                     status: Some(status),
                     stdout,
@@ -522,7 +684,7 @@ impl SshRunner for SystemSsh {
             }
             Ok(Capture::Marker { stdout, eof }) => {
                 if eof {
-                    if let Ok(Some(status)) = child.wait_timeout(Duration::from_millis(20)) {
+                    if let Ok(Some(status)) = child.wait_timeout(Duration::from_millis(50)) {
                         let _ = join_reader(reader);
                         return Ok(SshOutput {
                             status: Some(status),
@@ -530,18 +692,19 @@ impl SshRunner for SystemSsh {
                         });
                     }
                 }
+                let cleanup_pipe = (!eof).then_some(pipe).flatten();
                 // Preserve a direct child's status when it exited before a
                 // pipe-holding descendant emitted the completion marker.
                 let status = match child.try_wait() {
                     Ok(status) => status,
                     Err(error) => {
-                        stop_child(&mut child, child_pid, pipe, reader)?;
+                        stop_child(&mut child, child_pid, cleanup_pipe, reader)?;
                         return Err(ClientError::SshWait(error));
                     }
                 };
                 // The remote terminal is registered and detached; stop waiting
                 // on a channel a detached child may keep open.
-                stop_child(&mut child, child_pid, pipe, reader)?;
+                stop_child(&mut child, child_pid, cleanup_pipe, reader)?;
                 Ok(SshOutput { status, stdout })
             }
             Ok(Capture::TooLarge) => {
@@ -956,8 +1119,10 @@ fn raw_pid(pid: ProcessId) -> u32 {
 /// Processes (other than us) holding an open descriptor on `pipe`.
 #[cfg(target_os = "linux")]
 fn pipe_holders(pipe: PipeIdentity) -> Vec<ProcessId> {
+    use std::os::unix::fs::MetadataExt;
     let mut holders = Vec::new();
     let me = std::process::id();
+    let my_uid = rustix::process::getuid().as_raw();
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return holders;
     };
@@ -972,14 +1137,20 @@ fn pipe_holders(pipe: PipeIdentity) -> Vec<ProcessId> {
         if pid == me {
             continue;
         }
-        let Ok(descriptors) = std::fs::read_dir(entry.path().join("fd")) else {
+        let proc_dir = entry.path();
+        let Ok(proc_meta) = std::fs::metadata(&proc_dir) else {
+            continue;
+        };
+        if proc_meta.uid() != my_uid {
+            continue;
+        }
+        let Ok(descriptors) = std::fs::read_dir(proc_dir.join("fd")) else {
             continue;
         };
         for descriptor in descriptors.flatten() {
             let Ok(stat) = std::fs::metadata(descriptor.path()) else {
                 continue;
             };
-            use std::os::unix::fs::MetadataExt;
             if stat.dev() == pipe.device && stat.ino() == pipe.inode {
                 holders.push(process_id(pid));
                 break;

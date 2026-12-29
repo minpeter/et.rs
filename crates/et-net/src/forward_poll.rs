@@ -106,6 +106,7 @@ pub(crate) struct QueuedBuffer {
     pub(crate) data: Vec<u8>,
     pub(crate) start: usize,
     pub(crate) len: usize,
+    pub(crate) credit_len: usize,
 }
 
 pub(crate) struct SocketIo {
@@ -141,11 +142,27 @@ pub(crate) struct SocketIo {
     last_read_full: bool,
 }
 
+#[cfg(test)]
 pub(crate) enum ReadOutcome {
     Data(Vec<u8>),
     /// No data ready right now (or the window just closed).
     Idle,
     Eof,
+}
+
+enum ReadSliceOutcome<'a> {
+    /// Zero-copy encoded `PortForwardData` protobuf sitting inside `scratch`.
+    Slice(&'a [u8]),
+    /// Heap-allocated fallback (only used when ssh-agent bind replies stripped bytes).
+    Owned(Vec<u8>),
+    /// No data ready right now (or the window just closed).
+    Idle,
+    Eof,
+}
+
+pub(crate) enum ServiceError<E> {
+    Forward(ForwardError),
+    Sink(E),
 }
 
 /// What the worker must do with a socket after servicing it.
@@ -214,11 +231,19 @@ impl SocketIo {
         !self.out.is_empty()
     }
 
+    pub(super) fn has_x11_setup(&self) -> bool {
+        self.x11_setup.is_some()
+    }
+
+    pub(super) fn out_is_empty(&self) -> bool {
+        self.out.is_empty()
+    }
+
     /// Queue network data for the local socket. The buffer comes back when
     /// the per-socket queue is full; the worker then holds it and retries
     /// before popping new commands, mirroring the backpressure the bounded
     /// writer channel provided.
-    fn queue_write(&mut self, buffer: Vec<u8>) -> Result<(), Vec<u8>> {
+    pub(super) fn queue_write(&mut self, buffer: Vec<u8>) -> Result<(), Vec<u8>> {
         if self.out.len() >= OUT_QUEUE_PACKETS {
             return Err(buffer);
         }
@@ -227,6 +252,25 @@ impl SocketIo {
             data: buffer,
             start: 0,
             len,
+            credit_len: len,
+        });
+        Ok(())
+    }
+
+    pub(super) fn queue_write_remainder(
+        &mut self,
+        remainder: Vec<u8>,
+        credit_len: usize,
+    ) -> Result<(), Vec<u8>> {
+        if self.out.len() >= OUT_QUEUE_PACKETS {
+            return Err(remainder);
+        }
+        let len = remainder.len();
+        self.out.push_back(QueuedBuffer {
+            data: remainder,
+            start: 0,
+            len,
+            credit_len,
         });
         Ok(())
     }
@@ -238,15 +282,29 @@ impl SocketIo {
         if len > MAX_DATA_PACKET || self.out.len() >= OUT_QUEUE_PACKETS {
             return Err(data);
         }
-        self.out.push_back(QueuedBuffer { data, start, len });
+        self.out.push_back(QueuedBuffer {
+            data,
+            start,
+            len,
+            credit_len: len,
+        });
         Ok(())
     }
 
     /// Writes after `shutdownWrite` are dropped, as upstream does. A pending
     /// half-close counts: once the peer stops reading our writes, late data
     /// has nowhere meaningful to go.
-    fn write_closed(&self) -> bool {
+    pub(super) fn write_closed(&self) -> bool {
         self.write_closed || self.close_when_drained || self.shutdown_write_when_drained
+    }
+
+    pub(super) fn credit_delivered(&mut self, bytes: usize) {
+        if self.windowed() {
+            self.credit_bytes = self
+                .credit_bytes
+                .saturating_add(i64::try_from(bytes).unwrap_or(i64::MAX));
+            self.credit_packets = self.credit_packets.saturating_add(1);
+        }
     }
 
     fn apply_delivery(&mut self, delivered: FlowWindow) {
@@ -311,30 +369,41 @@ impl SocketIo {
         }
     }
 
-    /// Read one chunk and encode it directly into a `PortForwardData` payload
-    /// without an intermediate `Vec<u8>` copy.
-    fn read_encoded_chunk(&mut self, scratch: &mut [u8]) -> io::Result<ReadOutcome> {
+    /// Read one chunk into `&mut scratch[READ_PREFIX_HEADROOM..]` and encode
+    /// the `PortForwardData` protobuf header directly ahead of it without
+    /// allocating or copying the payload bytes.
+    fn read_encoded_slice<'a>(
+        &mut self,
+        scratch: &'a mut [u8],
+    ) -> io::Result<ReadSliceOutcome<'a>> {
+        let headroom = super::READ_PREFIX_HEADROOM;
+        let data_room = scratch.len().saturating_sub(headroom);
         let limit = if self.windowed() {
             let remaining = self.window_bytes.saturating_sub(self.in_flight_bytes);
-            usize::try_from(remaining.min(scratch.len() as i64)).unwrap_or(0)
+            usize::try_from(remaining.min(data_room as i64)).unwrap_or(0)
         } else {
-            scratch.len()
+            data_room
         };
         if limit == 0 {
-            return Ok(ReadOutcome::Idle);
+            return Ok(ReadSliceOutcome::Idle);
         }
         loop {
-            match self.stream.read_shared(&mut scratch[..limit]) {
-                Ok(0) => return Ok(ReadOutcome::Eof),
+            match self
+                .stream
+                .read_shared(&mut scratch[headroom..headroom + limit])
+            {
+                Ok(0) => return Ok(ReadSliceOutcome::Eof),
                 Ok(count) => {
-                    self.last_read_full = count == scratch.len();
+                    self.last_read_full = count == data_room;
                     if let Some(replies) = self.bind_replies.as_mut() {
-                        let forwarded = replies.consume(&scratch[..count]).map_err(|()| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "invalid ssh agent reply to session binding",
-                            )
-                        })?;
+                        let forwarded = replies
+                            .consume(&scratch[headroom..headroom + count])
+                            .map_err(|()| {
+                                io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "invalid ssh agent reply to session binding",
+                                )
+                            })?;
                         if forwarded.is_empty() {
                             continue;
                         }
@@ -344,19 +413,22 @@ impl SocketIo {
                             self.socket_id,
                             &forwarded,
                         );
-                        return Ok(ReadOutcome::Data(payload));
+                        return Ok(ReadSliceOutcome::Owned(payload));
                     }
                     self.note_sent(count);
-                    let payload = super::state::encode_data_packet(
+                    let head: &mut [u8; super::READ_PREFIX_HEADROOM] =
+                        (&mut scratch[..headroom]).try_into().unwrap();
+                    let start = super::state::encode_data_packet_prefix(
+                        head,
                         self.role == Role::Source,
                         self.socket_id,
-                        &scratch[..count],
+                        count,
                     );
-                    return Ok(ReadOutcome::Data(payload));
+                    return Ok(ReadSliceOutcome::Slice(&scratch[start..headroom + count]));
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    return Ok(ReadOutcome::Idle);
+                    return Ok(ReadSliceOutcome::Idle);
                 }
                 Err(error) => return Err(error),
             }
@@ -366,7 +438,7 @@ impl SocketIo {
     /// Flush queued network data toward the local socket, crediting the peer
     /// for every buffer fully delivered (delivery, not receipt, returns
     /// credit — see `Command::Drained`).
-    fn flush_out(&mut self) -> io::Result<()> {
+    pub(super) fn flush_out(&mut self) -> io::Result<()> {
         while !self.out.is_empty() {
             let result = if self.out.len() == 1 {
                 let front = self.out.front().unwrap();
@@ -396,15 +468,10 @@ impl SocketIo {
                         let rem = front.len - self.out_offset;
                         if written >= rem {
                             written -= rem;
-                            let done_len = front.len;
+                            let done_len = front.credit_len;
                             self.out.pop_front();
                             self.out_offset = 0;
-                            if self.windowed() {
-                                self.credit_bytes = self
-                                    .credit_bytes
-                                    .saturating_add(i64::try_from(done_len).unwrap_or(i64::MAX));
-                                self.credit_packets = self.credit_packets.saturating_add(1);
-                            }
+                            self.credit_delivered(done_len);
                         } else {
                             self.out_offset += written;
                             break;
@@ -419,7 +486,7 @@ impl SocketIo {
         Ok(())
     }
 
-    fn credit_due(&self) -> bool {
+    pub(super) fn credit_due(&self) -> bool {
         self.credit_bytes > 0
             && self.credit_packets > 0
             && (self.credit_bytes >= credit_batch(self.window_bytes, CREDIT_RETURN_THRESHOLD)
@@ -428,7 +495,7 @@ impl SocketIo {
                 || (self.out.is_empty() && self.credit_bytes >= DRAINED_CREDIT_BYTES))
     }
 
-    fn take_credit(&mut self) -> Option<(i64, i64)> {
+    pub(super) fn take_credit(&mut self) -> Option<(i64, i64)> {
         if self.credit_bytes <= 0 || self.credit_packets <= 0 {
             return None;
         }
@@ -495,6 +562,10 @@ impl Worker {
         }
         // Dropping the socket closes the local descriptor in full.
         self.map_mut(role).remove(&socket_id);
+        if !self.held.is_empty() {
+            self.held
+                .retain(|(held_role, id, _)| !(*held_role == role && *id == socket_id));
+        }
     }
 
     pub(crate) fn apply_window(&mut self, role: Role, socket_id: i32, delivered: FlowWindow) {
@@ -695,29 +766,40 @@ impl Worker {
     }
 
     /// Move held network data into socket queues that have room again.
-    fn flush_held(&mut self) {
+    pub(super) fn flush_held(&mut self) {
+        if self.held.is_empty() {
+            return;
+        }
+        // Drop held buffers for any socket that closed or stopped accepting
+        // writes, even if an earlier congested socket sits at the front.
+        let sources = &self.sources;
+        let destinations = &self.destinations;
+        self.held.retain(|(role, socket_id, _)| {
+            let map = match role {
+                Role::Source => sources,
+                Role::Destination => destinations,
+            };
+            map.get(socket_id)
+                .is_some_and(|socket| !socket.write_closed())
+        });
         while let Some((role, socket_id)) = self.held.front().map(|(role, id, _)| (*role, *id)) {
             let map = match role {
                 Role::Source => &mut self.sources,
                 Role::Destination => &mut self.destinations,
             };
-            match map.get_mut(&socket_id) {
-                Some(socket) if !socket.write_closed() => {
-                    let (_, _, buffer) = self.held.pop_front().unwrap();
-                    if let Err(buffer) = socket.queue_write(buffer) {
-                        self.held.push_front((role, socket_id, buffer));
-                        return;
-                    }
-                }
-                // Socket closed while its data was held: drop it, keep going.
-                _ => {
-                    self.held.pop_front();
-                }
+            let Some(socket) = map.get_mut(&socket_id) else {
+                self.held.pop_front();
+                continue;
+            };
+            let (_, _, buffer) = self.held.pop_front().unwrap();
+            if let Err(buffer) = socket.queue_write(buffer) {
+                self.held.push_front((role, socket_id, buffer));
+                return;
             }
         }
     }
 
-    fn send_credit(
+    pub(super) fn send_credit(
         &mut self,
         role: Role,
         socket_id: i32,
@@ -861,11 +943,14 @@ impl Worker {
     }
 
     /// Service one ready socket: flush queued writes, then read and emit.
-    fn service_socket(
+    /// When `on_data` accepts a zero-copy slice directly (returning
+    /// `Ok(true)`), no per-packet `Vec<u8>` is allocated.
+    fn service_socket_with<E>(
         &mut self,
         socket: &mut SocketIo,
         event: &ReadySocket,
-    ) -> Result<SocketVerdict, ForwardError> {
+        on_data: &mut impl FnMut(u8, &[u8]) -> Result<bool, E>,
+    ) -> Result<SocketVerdict, ServiceError<E>> {
         if event.writable || (event.error && socket.write_interest()) {
             if let Err(error) = socket.flush_out() {
                 self.send_data(
@@ -874,7 +959,8 @@ impl Worker {
                     Vec::new(),
                     true,
                     Some(error.to_string()),
-                )?;
+                )
+                .map_err(ServiceError::Forward)?;
                 return Ok(SocketVerdict::Drop);
             }
         }
@@ -895,7 +981,8 @@ impl Worker {
                 Vec::new(),
                 true,
                 Some("forwarded socket error".to_owned()),
-            )?;
+            )
+            .map_err(ServiceError::Forward)?;
             return Ok(SocketVerdict::Drop);
         }
         if event.readable {
@@ -911,28 +998,68 @@ impl Worker {
                     Some((bytes, len)) if bytes > 0 => len,
                     Some(_) => crate::forward_io::FORWARD_READ_LEN,
                 };
+                let headroom = super::READ_PREFIX_HEADROOM;
+                let can_direct = self.engine
+                    && self.engine_priority.is_empty()
+                    && self.engine_outbound.is_empty();
                 let outcome = {
-                    let scratch = &mut self.read_scratch[..read_len];
-                    socket.read_encoded_chunk(scratch)
+                    let scratch = &mut self.read_scratch[..headroom + read_len];
+                    socket.read_encoded_slice(scratch)
                 };
                 match outcome {
-                    Ok(ReadOutcome::Data(payload)) => {
-                        let is_small = payload.len() <= 4096;
+                    Ok(ReadSliceOutcome::Slice(payload)) => {
+                        let payload_len = payload.len();
+                        let is_small = payload_len <= 4096;
                         split = Some(match split {
                             None if socket.last_read_full => {
                                 pipelined_split(rustix::io::ioctl_fionread(&*socket.stream).ok())
                             }
                             None => (0, crate::forward_io::FORWARD_READ_LEN),
-                            Some((bytes, len)) => (bytes.saturating_sub(payload.len()), len),
+                            Some((bytes, len)) => (bytes.saturating_sub(payload_len), len),
                         });
-                        self.emit_raw(TerminalPacketType::PortForwardData as u8, payload)?;
+                        let sent_direct = if can_direct {
+                            on_data(TerminalPacketType::PortForwardData as u8, payload)
+                                .map_err(ServiceError::Sink)?
+                        } else {
+                            false
+                        };
+                        if !sent_direct {
+                            let owned = payload.to_vec();
+                            self.emit_raw(TerminalPacketType::PortForwardData as u8, owned)
+                                .map_err(ServiceError::Forward)?;
+                        }
                         reads += 1;
                         if is_small {
                             break;
                         }
                     }
-                    Ok(ReadOutcome::Idle) => break,
-                    Ok(ReadOutcome::Eof) => return Ok(SocketVerdict::Eof),
+                    Ok(ReadSliceOutcome::Owned(payload)) => {
+                        let payload_len = payload.len();
+                        let is_small = payload_len <= 4096;
+                        split = Some(match split {
+                            None if socket.last_read_full => {
+                                pipelined_split(rustix::io::ioctl_fionread(&*socket.stream).ok())
+                            }
+                            None => (0, crate::forward_io::FORWARD_READ_LEN),
+                            Some((bytes, len)) => (bytes.saturating_sub(payload_len), len),
+                        });
+                        let sent_direct = if can_direct {
+                            on_data(TerminalPacketType::PortForwardData as u8, &payload)
+                                .map_err(ServiceError::Sink)?
+                        } else {
+                            false
+                        };
+                        if !sent_direct {
+                            self.emit_raw(TerminalPacketType::PortForwardData as u8, payload)
+                                .map_err(ServiceError::Forward)?;
+                        }
+                        reads += 1;
+                        if is_small {
+                            break;
+                        }
+                    }
+                    Ok(ReadSliceOutcome::Idle) => break,
+                    Ok(ReadSliceOutcome::Eof) => return Ok(SocketVerdict::Eof),
                     Err(error) => {
                         self.send_data(
                             socket.role,
@@ -940,7 +1067,8 @@ impl Worker {
                             Vec::new(),
                             true,
                             Some(error.to_string()),
-                        )?;
+                        )
+                        .map_err(ServiceError::Forward)?;
                         return Ok(SocketVerdict::Drop);
                     }
                 }
@@ -955,20 +1083,39 @@ impl Worker {
     /// Service one readiness event, taking the socket out of its map so the
     /// emit paths can borrow `self` freely.
     fn service_event(&mut self, event: &ReadySocket) -> Result<(), ForwardError> {
+        match self.service_event_with(event, &mut |_, _| {
+            Ok::<bool, std::convert::Infallible>(false)
+        }) {
+            Ok(()) => Ok(()),
+            Err(ServiceError::Forward(error)) => Err(error),
+            Err(ServiceError::Sink(never)) => match never {},
+        }
+    }
+
+    fn service_event_with<E>(
+        &mut self,
+        event: &ReadySocket,
+        on_data: &mut impl FnMut(u8, &[u8]) -> Result<bool, E>,
+    ) -> Result<(), ServiceError<E>> {
         let Some(mut socket) = self.map_mut(event.role).remove(&event.socket_id) else {
             return Ok(());
         };
-        match self.service_socket(&mut socket, event)? {
-            SocketVerdict::Keep => {
+        match self.service_socket_with(&mut socket, event, on_data) {
+            Ok(SocketVerdict::Keep) => {
                 self.map_mut(event.role).insert(event.socket_id, socket);
             }
-            SocketVerdict::Drop => {
+            Ok(SocketVerdict::Drop) => {
                 self.map_mut(event.role).insert(event.socket_id, socket);
                 self.remove(event.role, event.socket_id);
             }
-            SocketVerdict::Eof => {
+            Ok(SocketVerdict::Eof) => {
                 self.map_mut(event.role).insert(event.socket_id, socket);
-                self.read_closed(event.role, event.socket_id)?;
+                self.read_closed(event.role, event.socket_id)
+                    .map_err(ServiceError::Forward)?;
+            }
+            Err(error) => {
+                self.map_mut(event.role).insert(event.socket_id, socket);
+                return Err(error);
             }
         }
         Ok(())
@@ -1009,11 +1156,13 @@ impl Worker {
         }
         if self.outbound_spill.is_empty() {
             self.spill_pending.store(false, Ordering::SeqCst);
-        } else if !self
-            .wake_signalled
-            .swap(true, std::sync::atomic::Ordering::AcqRel)
-        {
-            let _ = (&*self.outbound_wake).write(&[1]);
+        } else if let Some(wake) = &self.outbound_wake {
+            if !self
+                .wake_signalled
+                .swap(true, std::sync::atomic::Ordering::AcqRel)
+            {
+                let _ = (&**wake).write(&[1]);
+            }
         }
         Ok(())
     }
@@ -1114,6 +1263,7 @@ impl Worker {
             self.defer_outbound_wake = true;
             self.flush_outbound_spill()?;
             self.expire_parked();
+            self.reap_finished_threads();
             self.flush_unsent_requests()?;
             self.flush_held();
             self.flush_due_credits()?;
@@ -1715,6 +1865,7 @@ impl Engine {
         let prepared = self.guard(|engine| {
             engine.drain_commands(false)?;
             engine.worker.expire_parked();
+            engine.worker.reap_finished_threads();
             engine.worker.flush_unsent_requests()?;
             engine.worker.flush_held();
             engine.worker.flush_due_credits()
@@ -1748,18 +1899,24 @@ impl Engine {
         self.worker.next_park_deadline()
     }
 
-    /// Service what the session's poll reported for `entries`.
-    pub(crate) fn service(
+    /// Service what the session's poll reported for `entries`, offering freshly
+    /// read `PortForwardData` slices directly to `on_data` when the engine
+    /// queues are empty so the session can encrypt straight from `read_scratch`.
+    pub(crate) fn service_with<E>(
         &mut self,
         entries: &[EngineFd],
         revents: &[PollFlags],
-    ) -> Result<(), ForwardError> {
-        self.guard(|engine| {
+        mut on_data: impl FnMut(u8, &[u8]) -> Result<bool, E>,
+    ) -> Result<(), ServiceError<E>> {
+        if self.failed {
+            return Err(ServiceError::Forward(ForwardError::Unavailable));
+        }
+        let step = (|| -> Result<(), ServiceError<E>> {
             let woken = entries
                 .iter()
                 .zip(revents)
                 .any(|(entry, revents)| matches!(entry, EngineFd::Wake(_)) && !revents.is_empty());
-            engine.drain_commands(woken)?;
+            self.drain_commands(woken).map_err(ServiceError::Forward)?;
             for (entry, revents) in entries.iter().zip(revents) {
                 if revents.is_empty() {
                     continue;
@@ -1768,11 +1925,13 @@ impl Engine {
                     EngineFd::Wake(_) => {}
                     EngineFd::Listener(listener) => {
                         let mut accepted = Vec::new();
-                        if !engine.worker.outbound_backlog_full() {
+                        if !self.worker.outbound_backlog_full() {
                             accept_streams(listener, ACCEPTS_PER_CYCLE, &mut accepted);
                         }
                         for stream in accepted {
-                            engine.worker.admit_accepted(stream)?;
+                            self.worker
+                                .admit_accepted(stream)
+                                .map_err(ServiceError::Forward)?;
                         }
                     }
                     EngineFd::Socket {
@@ -1783,20 +1942,49 @@ impl Engine {
                     } => {
                         // A socket closed and replaced since the poll set
                         // was built must not receive the stale readiness.
-                        let current = engine
+                        let current = self
                             .worker
                             .map_ref(*role)
                             .get(socket_id)
                             .is_some_and(|socket| Arc::ptr_eq(&socket.stream, stream));
                         if current {
-                            engine
-                                .worker
-                                .service_event(&ReadySocket::new(*role, *socket_id, *revents))?;
+                            self.worker.service_event_with(
+                                &ReadySocket::new(*role, *socket_id, *revents),
+                                &mut on_data,
+                            )?;
                         }
                     }
                 }
             }
-            engine.worker.flush_due_credits()
+            self.worker
+                .flush_due_credits()
+                .map_err(ServiceError::Forward)
+        })();
+        if matches!(step, Err(ServiceError::Forward(_))) {
+            self.failed = true;
+            self.worker.finish(true);
+        }
+        step
+    }
+
+    /// Zero-copy fast path for inbound `PortForwardData` slices decrypted
+    /// in-place in the session's transport reader.
+    pub(crate) fn try_receive_slice(
+        &mut self,
+        header: u8,
+        payload: &[u8],
+    ) -> Result<bool, ForwardError> {
+        self.guard(|engine| {
+            engine.drain_commands(false)?;
+            if engine.worker.outbound_backlog_full() {
+                return Ok(false);
+            }
+            engine.worker.flush_held();
+            let handled = engine.worker.handle_packet_slice(header, payload)?;
+            if handled {
+                engine.worker.flush_due_credits()?;
+            }
+            Ok(handled)
         })
     }
 
@@ -1905,7 +2093,12 @@ impl Engine {
     /// Stop everything. Returns whether packets the session never drained
     /// were abandoned.
     pub(crate) fn finish(&mut self, hard: bool) -> bool {
-        let abandoned = self.queued();
+        let abandoned = self
+            .worker
+            .engine_priority
+            .iter()
+            .chain(self.worker.engine_outbound.iter())
+            .any(crate::forward::is_abandoned_outbound);
         self.worker.engine_priority.clear();
         self.worker.engine_outbound.clear();
         self.worker.engine_outbound_bytes = 0;

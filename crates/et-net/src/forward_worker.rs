@@ -30,6 +30,11 @@ use et_core::proto::SocketEndpoint;
 
 const MAX_ACTIVE_SOCKETS: usize = 256;
 pub(crate) const MAX_DATA_PACKET: usize = 64 * 1024;
+/// Maximum byte length of a `PortForwardData` protobuf header prefix
+/// (`sourcetodestination` + `socketid` varint + `buffer` length varint),
+/// reserved immediately ahead of socket reads in `Worker::read_scratch`.
+#[cfg(unix)]
+pub(crate) const READ_PREFIX_HEADROOM: usize = 24;
 /// Accepted forwards parked until a destination response. A withholding peer
 /// must not exhaust the process by leaving this set unbounded.
 pub(crate) const MAX_UNASSIGNED_FDS: usize = 128;
@@ -705,6 +710,42 @@ pub(crate) struct WorkerChannels {
     pub(crate) spill_pending: Arc<AtomicBool>,
 }
 
+/// Build a session-driven [`poll::Engine`] inline on the caller's thread
+/// without spawning an `et-forwarding` OS thread or handover wake pipe.
+#[cfg(unix)]
+pub(crate) fn build_inline_engine(
+    sources: Vec<BoundSource>,
+    channels: WorkerChannels,
+    session_user: Option<(u32, u32)>,
+) -> Result<poll::Engine, ForwardError> {
+    let WorkerChannels {
+        peer_connected,
+        receiver: commands,
+        sender: command_sender,
+        outbound,
+        priority,
+        cancel,
+        abandoned,
+        stdio_open,
+        next_client_fd,
+        listeners,
+        handover,
+        wake_signalled,
+        spill_pending,
+    } = channels;
+    let _ = handover;
+    let mut worker = Worker::new(command_sender, outbound, priority, None, cancel, abandoned)?;
+    worker.peer_connected = peer_connected;
+    worker.listeners = listeners;
+    worker.next_client_fd = next_client_fd;
+    worker.wake_signalled = wake_signalled;
+    worker.spill_pending = spill_pending;
+    worker.session_user = session_user;
+    worker.stdio_open = stdio_open;
+    worker.start_sources(sources)?;
+    Ok(poll::Engine::new(worker, commands))
+}
+
 /// Run the forwarding worker until shutdown. On Unix the worker may instead
 /// hand its whole state to the session loop (see [`poll::Engine`]); the
 /// thread then ends without tearing anything down.
@@ -852,7 +893,7 @@ struct Worker {
     #[cfg(unix)]
     pub(super) handover_pending: bool,
     #[cfg(unix)]
-    outbound_wake: Arc<UnixStream>,
+    outbound_wake: Option<Arc<UnixStream>>,
     /// Outbound packets the poll loop could not hand to the session because
     /// the channel was full. Drained before new socket reads so ordering holds.
     #[cfg(unix)]
@@ -886,7 +927,7 @@ struct Worker {
     #[cfg(unix)]
     held: std::collections::VecDeque<(Role, i32, Vec<u8>)>,
     #[cfg(unix)]
-    read_scratch: Box<[u8; crate::forward_io::READ_CHUNK]>,
+    read_scratch: Box<[u8; READ_PREFIX_HEADROOM + crate::forward_io::READ_CHUNK]>,
     /// Window the peer advertised for a socket still being connected, held
     /// until the socket becomes active and credit can be attached to it.
     pending_windows: HashMap<i32, Option<FlowWindow>>,
@@ -950,10 +991,12 @@ impl Worker {
         abandoned: Arc<AtomicBool>,
     ) -> Result<Self, ForwardError> {
         #[cfg(unix)]
-        let outbound_wake = {
-            let wake = outbound_wake.ok_or(ForwardError::Unavailable)?;
-            wake.set_nonblocking(true).map_err(ForwardError::Io)?;
-            Arc::new(wake)
+        let outbound_wake = match outbound_wake {
+            Some(wake) => {
+                wake.set_nonblocking(true).map_err(ForwardError::Io)?;
+                Some(Arc::new(wake))
+            }
+            None => None,
         };
         Ok(Self {
             commands,
@@ -1004,7 +1047,7 @@ impl Worker {
             #[cfg(unix)]
             held: std::collections::VecDeque::new(),
             #[cfg(unix)]
-            read_scratch: Box::new([0u8; crate::forward_io::READ_CHUNK]),
+            read_scratch: Box::new([0u8; READ_PREFIX_HEADROOM + crate::forward_io::READ_CHUNK]),
             pending_windows: HashMap::new(),
             threads: Vec::new(),
             next_socket_id: 1,
@@ -1019,6 +1062,31 @@ impl Worker {
             x11_forward: None,
             pending_x11_setups: HashMap::new(),
         })
+    }
+
+    /// Join and remove helper threads that have already exited so long-lived
+    /// forwarding sessions do not accumulate finished `JoinHandle`s.
+    pub(super) fn reap_finished_threads(&mut self) {
+        let mut index = 0;
+        while index < self.threads.len() {
+            if self.threads[index].is_finished() {
+                let handle = self.threads.swap_remove(index);
+                let _ = handle.join();
+            } else {
+                index += 1;
+            }
+        }
+    }
+
+    pub(super) fn push_thread(&mut self, handle: JoinHandle<()>) {
+        self.reap_finished_threads();
+        self.threads.push(handle);
+    }
+
+    #[cfg(windows)]
+    pub(super) fn extend_threads(&mut self, handles: impl IntoIterator<Item = JoinHandle<()>>) {
+        self.reap_finished_threads();
+        self.threads.extend(handles);
     }
 
     /// Unix: start the `-W` stdio bridge, then run the poll loop. Returns
@@ -1049,16 +1117,20 @@ impl Worker {
     fn start_sources(&mut self, sources: Vec<BoundSource>) -> Result<(), ForwardError> {
         for source in sources {
             if source.stdio {
-                self.threads.push(
-                    crate::forward_io::spawn_stdio(
-                        source.destination,
-                        self.commands.clone(),
-                        self.cancel.clone(),
-                        self.next_client_fd.clone(),
-                        (self.stdio_open.clone(), self.outbound_wake.try_clone().ok()),
-                    )
-                    .map_err(ForwardError::Io)?,
-                );
+                let handle = crate::forward_io::spawn_stdio(
+                    source.destination,
+                    self.commands.clone(),
+                    self.cancel.clone(),
+                    self.next_client_fd.clone(),
+                    (
+                        self.stdio_open.clone(),
+                        self.outbound_wake
+                            .as_ref()
+                            .and_then(|wake| wake.try_clone().ok()),
+                    ),
+                )
+                .map_err(ForwardError::Io)?;
+                self.push_thread(handle);
             } else {
                 self.listeners.push(poll::ListenerEntry::new(source));
             }
@@ -1104,7 +1176,7 @@ impl Worker {
                     next_client_fd.clone(),
                 )
             };
-            self.threads.push(thread);
+            self.push_thread(thread);
         }
         let result = self.run_loop(commands);
         self.routes.write().unwrap().clear();
@@ -1130,6 +1202,7 @@ impl Worker {
     fn run_loop(&mut self, commands: CommandReceiver) -> Result<(), ForwardError> {
         loop {
             self.expire_parked();
+            self.reap_finished_threads();
             self.flush_unsent_requests()?;
             let command = match commands.recv_until(self.next_park_deadline()) {
                 RecvStatus::Command(command) => command,
@@ -1191,7 +1264,10 @@ impl Worker {
                 bytes,
             } => self.return_credit(role, socket_id, bytes),
             #[cfg(windows)]
-            Command::Closed { role, socket_id } => self.read_closed(role, socket_id),
+            Command::Closed { role, socket_id } => {
+                self.reap_finished_threads();
+                self.read_closed(role, socket_id)
+            }
             #[cfg(windows)]
             Command::IoFailed {
                 role,
@@ -1622,14 +1698,17 @@ mod tests {
                 .handle_packet(destination_request(fd, &missing_socket))
                 .unwrap();
         }
-        assert_eq!(worker.threads.len(), MAX_ACTIVE_SOCKETS);
+        assert_eq!(worker.connecting.len(), MAX_ACTIVE_SOCKETS);
         assert_eq!(worker.total_sockets(), MAX_ACTIVE_SOCKETS);
+        assert!(worker.threads.len() <= MAX_ACTIVE_SOCKETS);
 
         let rejected_fd = MAX_ACTIVE_SOCKETS as i32 + 1;
         worker
             .handle_packet(destination_request(rejected_fd, &missing_socket))
             .unwrap();
-        assert_eq!(worker.threads.len(), MAX_ACTIVE_SOCKETS);
+        assert_eq!(worker.connecting.len(), MAX_ACTIVE_SOCKETS);
+        assert_eq!(worker.total_sockets(), MAX_ACTIVE_SOCKETS);
+        assert!(worker.threads.len() <= MAX_ACTIVE_SOCKETS);
         let rejected = response(outbound.recv_timeout(EVENT_TIMEOUT).unwrap().unwrap());
         assert_eq!(rejected.clientfd, Some(rejected_fd));
         assert!(rejected.error.unwrap().contains("socket limit"));
@@ -1650,14 +1729,214 @@ mod tests {
         assert_eq!(worker.total_sockets(), MAX_ACTIVE_SOCKETS - 1);
         let _ = outbound.recv_timeout(EVENT_TIMEOUT).unwrap().unwrap();
 
+        let threads_before_replacement = worker.threads.len();
         worker
             .handle_packet(destination_request(rejected_fd + 1, &missing_socket))
             .unwrap();
-        assert_eq!(worker.threads.len(), MAX_ACTIVE_SOCKETS + 1);
+        assert_eq!(worker.connecting.len(), MAX_ACTIVE_SOCKETS);
+        assert_eq!(worker.total_sockets(), MAX_ACTIVE_SOCKETS);
+        assert!(worker.threads.len() <= threads_before_replacement + 1);
 
-        for thread in worker.threads.drain(..) {
-            thread.join().unwrap();
+        // Drain every remaining connector completion and verify finished
+        // handles are reaped down to zero.
+        for _ in 0..MAX_ACTIVE_SOCKETS {
+            let Command::Connected {
+                client_fd,
+                socket_id,
+                result,
+            } = commands.recv_timeout(EVENT_TIMEOUT).unwrap()
+            else {
+                panic!("connector emitted an unexpected command");
+            };
+            worker
+                .connected(client_fd, socket_id, result, None)
+                .unwrap();
+            let _ = outbound.recv_timeout(EVENT_TIMEOUT).unwrap().unwrap();
         }
+        assert_eq!(worker.total_sockets(), 0);
+        assert!(worker.pending_windows.is_empty());
+
+        let deadline = std::time::Instant::now() + EVENT_TIMEOUT;
+        while !worker.threads.is_empty() && std::time::Instant::now() < deadline {
+            worker.reap_finished_threads();
+            if !worker.threads.is_empty() {
+                std::thread::yield_now();
+            }
+        }
+        assert!(
+            worker.threads.is_empty(),
+            "finished connector threads were not reaped: {}",
+            worker.threads.len()
+        );
+    }
+
+    #[test]
+    fn sequential_connector_churn_keeps_helper_threads_bounded() {
+        const CONNECTIONS: i32 = 300;
+
+        let (directory, _cleanup) = test_directory("connector-churn-test");
+        let path = directory.join("destination.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let (mut worker, commands, outbound, _cancel) = worker();
+
+        let mut peak_threads = 0usize;
+        for fd in 1..=CONNECTIONS {
+            worker
+                .handle_packet(destination_request(fd, &path))
+                .unwrap();
+            peak_threads = peak_threads.max(worker.threads.len());
+            let (peer, _) = listener.accept().unwrap();
+            let Command::Connected {
+                client_fd,
+                socket_id,
+                result,
+            } = commands.recv_timeout(EVENT_TIMEOUT).unwrap()
+            else {
+                panic!("connector emitted an unexpected command");
+            };
+            assert!(
+                result.is_ok(),
+                "connector failed on iteration {fd}: {:?}",
+                result.as_ref().err()
+            );
+            worker
+                .handle_command(Command::Connected {
+                    client_fd,
+                    socket_id,
+                    result,
+                })
+                .unwrap();
+            peak_threads = peak_threads.max(worker.threads.len());
+            let reply = response(outbound.recv_timeout(EVENT_TIMEOUT).unwrap().unwrap());
+            assert_eq!(reply.clientfd, Some(fd));
+            assert_eq!(reply.socketid, Some(socket_id));
+            assert!(reply.error.is_none());
+
+            drop(peer);
+            worker.remove(super::Role::Destination, socket_id);
+        }
+
+        assert!(
+            peak_threads <= 16,
+            "helper thread list grew unboundedly during {CONNECTIONS} sequential connections: peak={peak_threads}"
+        );
+        assert!(
+            worker.threads.len() <= 4,
+            "too many unreaped helper threads remained after churn: {}",
+            worker.threads.len()
+        );
+        assert_eq!(worker.total_sockets(), 0);
+        assert!(worker.pending_windows.is_empty());
+
+        let deadline = std::time::Instant::now() + EVENT_TIMEOUT;
+        while !worker.threads.is_empty() && std::time::Instant::now() < deadline {
+            worker.reap_finished_threads();
+            if !worker.threads.is_empty() {
+                std::thread::yield_now();
+            }
+        }
+        assert!(
+            worker.threads.is_empty(),
+            "final connector thread was not reaped: {}",
+            worker.threads.len()
+        );
+    }
+
+    #[test]
+    fn accepted_completion_reaps_finished_helper_threads() {
+        let (mut worker, _commands, outbound, _cancel) = worker();
+        let finished = std::thread::spawn(|| {});
+        let deadline = std::time::Instant::now() + EVENT_TIMEOUT;
+        while !finished.is_finished() && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(finished.is_finished());
+        worker.threads.push(finished);
+        assert_eq!(worker.threads.len(), 1);
+
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        worker
+            .handle_command(Command::Accepted {
+                client_fd: 1,
+                destination: SocketEndpoint {
+                    name: Some("127.0.0.1".to_owned()),
+                    port: Some(80),
+                },
+                stream: ForwardStream::Unix(stream),
+                early: Vec::new(),
+                socks_version: Some(5),
+                half_close_on_eof: false,
+                stdio: false,
+            })
+            .unwrap();
+        assert!(worker.threads.is_empty());
+        let _ = outbound.recv_timeout(EVENT_TIMEOUT).unwrap().unwrap();
+    }
+
+    #[test]
+    fn closed_socket_drops_held_packets_behind_stalled_socket() {
+        let (mut worker, _outbound, _stalled_peer, _cancel) = queued_destination();
+        assert_eq!(worker.held.len(), 1);
+
+        // Add a second destination whose write queue also fills, placing its
+        // held packet behind stalled socket 7.
+        let (stream_removed, _peer_removed) = UnixStream::pair().unwrap();
+        worker
+            .connected(2, 8, Ok(ForwardStream::Unix(stream_removed)), None)
+            .unwrap();
+        for byte in 1..=QUEUED + 1 {
+            worker
+                .handle_packet(forward_data(
+                    true,
+                    8,
+                    PortForwardData {
+                        buffer: Some(vec![byte]),
+                        ..Default::default()
+                    },
+                ))
+                .unwrap();
+        }
+        assert_eq!(worker.held.len(), 2);
+
+        // Removing socket 8 immediately releases its held buffer even while
+        // socket 7 remains congested at the front of `held`.
+        worker.remove(Role::Destination, 8);
+        assert_eq!(worker.held.len(), 1);
+        assert_eq!(
+            worker.held.front().map(|(role, id, _)| (*role, *id)),
+            Some((Role::Destination, 7))
+        );
+
+        // Add a third destination whose peer closes while queued writes are
+        // still draining; `flush_held` must drop its held buffer behind
+        // stalled socket 7 rather than retaining it until socket 7 clears.
+        let (stream_closing, _peer_closing) = UnixStream::pair().unwrap();
+        worker
+            .connected(3, 9, Ok(ForwardStream::Unix(stream_closing)), None)
+            .unwrap();
+        for byte in 1..=QUEUED + 1 {
+            worker
+                .handle_packet(forward_data(
+                    true,
+                    9,
+                    PortForwardData {
+                        buffer: Some(vec![byte]),
+                        ..Default::default()
+                    },
+                ))
+                .unwrap();
+        }
+        assert_eq!(worker.held.len(), 2);
+        worker
+            .handle_packet(forward_data(true, 9, closed()))
+            .unwrap();
+        assert!(worker.destinations.contains_key(&9));
+        worker.flush_held();
+        assert_eq!(worker.held.len(), 1);
+        assert_eq!(
+            worker.held.front().map(|(role, id, _)| (*role, *id)),
+            Some((Role::Destination, 7))
+        );
     }
 
     #[test]

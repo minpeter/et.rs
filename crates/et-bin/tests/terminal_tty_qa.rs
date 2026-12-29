@@ -61,6 +61,7 @@ fn heredoc_stdin_with_tty_stdout_survives_until_delayed_remote_output() {
                 std::env::var("PATH").unwrap()
             ),
         );
+        shell.env("HOME", &stack.home);
         shell.env("TERM", "xterm-256color");
         let mut child = pair.slave.spawn_command(shell).unwrap();
         drop(pair.slave);
@@ -141,6 +142,7 @@ fn run_termios_resize_session() -> String {
             std::env::var("PATH").unwrap()
         ),
     );
+    shell.env("HOME", &stack.home);
     shell.env("TERM", "xterm-256color");
     let mut child = pair.slave.spawn_command(shell).unwrap();
     drop(pair.slave);
@@ -232,6 +234,7 @@ fn real_tty_forwards_input_control_bytes_and_live_resize() {
             std::env::var("PATH").unwrap()
         ),
     );
+    client.env("HOME", &stack.home);
     client.env("TERM", "xterm-256color");
     let mut child = pair.slave.spawn_command(client).unwrap();
     drop(pair.slave);
@@ -308,6 +311,7 @@ fn real_tty_graceful_exit_keeps_the_main_screen_and_reports_close() {
             std::env::var("PATH").unwrap()
         ),
     );
+    client.env("HOME", &stack.home);
     client.env("TERM", "xterm-256color");
     let mut child = pair.slave.spawn_command(client).unwrap();
     drop(pair.slave);
@@ -352,6 +356,7 @@ fn receive_until(
 
 struct Stack {
     directory: std::path::PathBuf,
+    home: std::path::PathBuf,
     router: std::path::PathBuf,
     terminal: std::path::PathBuf,
     port: u16,
@@ -407,6 +412,7 @@ impl Stack {
         symlink(env!("CARGO_BIN_EXE_et"), &terminal).unwrap();
         Self {
             directory,
+            home,
             router,
             terminal,
             port,

@@ -24,9 +24,8 @@ pub fn write_proto_limited<W: Write, M: Message>(
     message: &M,
     max_len: i64,
 ) -> io::Result<()> {
-    let mut buffer = Vec::new();
-    message.encode(&mut buffer).map_err(io::Error::other)?;
-    let length = i64::try_from(buffer.len())
+    let encoded_len = message.encoded_len();
+    let length = i64::try_from(encoded_len)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "message too large"))?;
     if !(0..=max_len).contains(&length) {
         return Err(io::Error::new(
@@ -34,7 +33,9 @@ pub fn write_proto_limited<W: Write, M: Message>(
             "message length exceeds configured limit",
         ));
     }
-    writer.write_all(&length.to_le_bytes())?;
+    let mut buffer = Vec::with_capacity(8 + encoded_len);
+    buffer.extend_from_slice(&length.to_le_bytes());
+    message.encode(&mut buffer).map_err(io::Error::other)?;
     writer.write_all(&buffer)?;
     writer.flush()
 }
@@ -68,9 +69,8 @@ pub fn write_proto_limited_deadline<M: Message>(
     max_len: i64,
     deadline: Instant,
 ) -> io::Result<()> {
-    let mut buffer = Vec::new();
-    message.encode(&mut buffer).map_err(io::Error::other)?;
-    let length = i64::try_from(buffer.len())
+    let encoded_len = message.encoded_len();
+    let length = i64::try_from(encoded_len)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "message too large"))?;
     if !(0..=max_len).contains(&length) {
         return Err(io::Error::new(
@@ -78,7 +78,9 @@ pub fn write_proto_limited_deadline<M: Message>(
             "message length exceeds configured limit",
         ));
     }
-    write_all_deadline(stream, &length.to_le_bytes(), deadline)?;
+    let mut buffer = Vec::with_capacity(8 + encoded_len);
+    buffer.extend_from_slice(&length.to_le_bytes());
+    message.encode(&mut buffer).map_err(io::Error::other)?;
     write_all_deadline(stream, &buffer, deadline)
 }
 
@@ -149,6 +151,7 @@ pub fn read_exact_with_deadlines(
     absolute: Option<Instant>,
 ) -> io::Result<()> {
     let mut idle_deadline = idle.and_then(|idle| Instant::now().checked_add(idle));
+    let mut last_timeout: Option<Duration> = None;
     while !buffer.is_empty() {
         let now = Instant::now();
         if idle_deadline.is_some_and(|idle| now >= idle)
@@ -163,7 +166,7 @@ pub fn read_exact_with_deadlines(
             (None, None) => None,
         };
         if let Some(next) = next {
-            set_deadline_timeout(stream, next)?;
+            set_read_deadline_timeout(stream, now, next, &mut last_timeout)?;
         }
         match read_blocking(stream, buffer) {
             Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
@@ -194,8 +197,10 @@ fn write_all_deadline(
     mut buffer: &[u8],
     deadline: Instant,
 ) -> io::Result<()> {
+    let mut last_timeout: Option<Duration> = None;
     while !buffer.is_empty() {
-        set_deadline_timeout(stream, deadline)?;
+        let now = Instant::now();
+        set_write_deadline_timeout(stream, now, deadline, &mut last_timeout)?;
         match write_blocking(stream, buffer) {
             Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
             Ok(count) => buffer = &buffer[count..],
@@ -206,13 +211,49 @@ fn write_all_deadline(
     Ok(())
 }
 
-fn set_deadline_timeout(stream: &TcpStream, deadline: Instant) -> io::Result<()> {
+const TIMEOUT_UPDATE_THRESHOLD: Duration = Duration::from_millis(50);
+const TIMEOUT_ALWAYS_REFRESH_BELOW: Duration = Duration::from_millis(100);
+
+fn should_update_timeout(last: Option<Duration>, remaining: Duration) -> bool {
+    match last {
+        None => true,
+        Some(_) if remaining <= TIMEOUT_ALWAYS_REFRESH_BELOW => true,
+        Some(prev) => prev.abs_diff(remaining) >= TIMEOUT_UPDATE_THRESHOLD,
+    }
+}
+
+fn set_read_deadline_timeout(
+    stream: &TcpStream,
+    now: Instant,
+    deadline: Instant,
+    last: &mut Option<Duration>,
+) -> io::Result<()> {
     let remaining = deadline
-        .checked_duration_since(Instant::now())
+        .checked_duration_since(now)
         .filter(|duration| !duration.is_zero())
         .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "frame deadline elapsed"))?;
-    stream.set_read_timeout(Some(remaining))?;
-    stream.set_write_timeout(Some(remaining))
+    if should_update_timeout(*last, remaining) {
+        stream.set_read_timeout(Some(remaining))?;
+        *last = Some(remaining);
+    }
+    Ok(())
+}
+
+fn set_write_deadline_timeout(
+    stream: &TcpStream,
+    now: Instant,
+    deadline: Instant,
+    last: &mut Option<Duration>,
+) -> io::Result<()> {
+    let remaining = deadline
+        .checked_duration_since(now)
+        .filter(|duration| !duration.is_zero())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "frame deadline elapsed"))?;
+    if should_update_timeout(*last, remaining) {
+        stream.set_write_timeout(Some(remaining))?;
+        *last = Some(remaining);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

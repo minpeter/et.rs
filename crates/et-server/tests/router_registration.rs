@@ -614,3 +614,88 @@ fn idle_pending_registration_expires_and_router_remains_live() {
     );
     router.shutdown().unwrap();
 }
+
+#[test]
+fn dead_peer_credential_mismatch_is_rejected_without_clobbering() {
+    // EternalTerminal #942 + upstream UserTerminalRouter: a dead-peer
+    // registration still present in the registry may be superseded only by a
+    // terminal presenting the matching uid and passkey.
+    const OTHER_KEY: &str = "0123456789abcdefghijklmnopqrstuv";
+
+    let dir = TestDir::new();
+    let path1 = dir.path().join("router-1.sock");
+    let path2 = dir.path().join("router-2.sock");
+    let registry = Registry::new();
+    let (uid, gid) = peer_identity();
+
+    // Register T1 on router1, then shut router1 down so T1 stays stored in the
+    // shared registry when its peer closes (deterministically exercising the
+    // dead-peer Occupied branch without racing router1's watcher HUP scan).
+    let selected1 = select_router_path_for(1000, Some(&path1), None, None).unwrap();
+    let mut router1 = Router::start(selected1, registry.clone()).unwrap();
+    let t1 = connect_packet(
+        &path1,
+        &Packet::new(
+            TerminalPacketType::TerminalUserInfo as u8,
+            info(Some(ID), Some(KEY), Some(uid), Some(gid)).encode_to_vec(),
+        ),
+    );
+    assert_eq!(
+        router1.recv_event_timeout(Duration::from_secs(2)).unwrap(),
+        RouterEvent::Registered { id: ID.to_owned() }
+    );
+    router1.shutdown().unwrap();
+
+    // Close T1's peer; T1 is now dead while still occupying the registry slot.
+    drop(t1);
+
+    let selected2 = select_router_path_for(1000, Some(&path2), None, None).unwrap();
+    let mut router2 = Router::start(selected2, registry.clone()).unwrap();
+
+    // A replacement with a mismatched passkey must be rejected and must not
+    // clobber the existing registration.
+    let mut wrong = connect_packet(
+        &path2,
+        &Packet::new(
+            TerminalPacketType::TerminalUserInfo as u8,
+            info_with_capability(Some(ID), Some(OTHER_KEY), Some(uid), Some(gid), true)
+                .encode_to_vec(),
+        ),
+    );
+    wrong
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    expect_rejected(&router2, RouterReject::Duplicate);
+    let status = read_local_packet(&mut wrong).unwrap();
+    assert!(parse_registration_status(&status).is_err());
+    assert_eq!(registry.get(ID).unwrap().unwrap().key, *KEY.as_bytes());
+    assert_eq!(registry.len().unwrap(), 1);
+
+    // A replacement with matching uid + passkey supersedes the dead slot and
+    // emits Disconnected before Registered.
+    let mut replacement = connect_packet(
+        &path2,
+        &Packet::new(
+            TerminalPacketType::TerminalUserInfo as u8,
+            info_with_capability(Some(ID), Some(KEY), Some(uid), Some(gid), true).encode_to_vec(),
+        ),
+    );
+    replacement
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let status = read_local_packet(&mut replacement).unwrap();
+    assert_eq!(
+        parse_registration_status(&status).unwrap(),
+        RouterFraming::Packets
+    );
+    assert_eq!(
+        router2.recv_event_timeout(Duration::from_secs(2)).unwrap(),
+        RouterEvent::Disconnected { id: ID.to_owned() }
+    );
+    assert_eq!(
+        router2.recv_event_timeout(Duration::from_secs(2)).unwrap(),
+        RouterEvent::Registered { id: ID.to_owned() }
+    );
+    assert_eq!(registry.get(ID).unwrap().unwrap().key, *KEY.as_bytes());
+    router2.shutdown().unwrap();
+}

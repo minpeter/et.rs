@@ -628,6 +628,36 @@ etctl gc [--idle [DUR]] [--force]
             });
         }
 
+        if cmd == "writeln" {
+            return Ok(match parse_sub::<WritelnArgs>(cmd, args) {
+                Ok(Some(a)) => {
+                    let signals =
+                        SignalWatcher::install(true, true, a.secret && io::stdin().is_terminal());
+                    let mut bytes = if a.secret {
+                        match read_hidden_line("input (hidden): ", &signals) {
+                            Ok(line) => line,
+                            Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                                return Ok(signals.exit_code());
+                            }
+                            Err(err) => {
+                                eprintln!("etctl writeln: failed reading hidden input: {err}");
+                                return Ok(1);
+                            }
+                        }
+                    } else {
+                        a.text.unwrap_or_default().into_bytes()
+                    };
+                    if signals.triggered() {
+                        return Ok(signals.exit_code());
+                    }
+                    bytes.push(b'\n');
+                    cmd_write(&a.name, &bytes, a.secret)
+                }
+                Ok(None) => 0,
+                Err(code) => code,
+            });
+        }
+
         // Leave SIGHUP untouched for non-terminal verbs so `nohup etctl read --follow`
         // keeps ignoring SIGHUP; TTY termios modifiers (`writeln --secret` on a TTY
         // and `attach`/`observe`) trap SIGHUP locally to restore terminal settings.
@@ -697,33 +727,6 @@ etctl gc [--idle [DUR]] [--force]
                         return Ok(signals.exit_code());
                     }
                     cmd_write(&a.name, &bytes, false)
-                }
-                Ok(None) => 0,
-                Err(code) => code,
-            },
-            "writeln" => match parse_sub::<WritelnArgs>(cmd, args) {
-                Ok(Some(a)) => {
-                    let mut bytes = if a.secret {
-                        let secret_signals =
-                            SignalWatcher::install(true, true, io::stdin().is_terminal());
-                        match read_hidden_line("input (hidden): ", &secret_signals) {
-                            Ok(line) => line,
-                            Err(err) if err.kind() == io::ErrorKind::Interrupted => {
-                                return Ok(secret_signals.exit_code());
-                            }
-                            Err(err) => {
-                                eprintln!("etctl writeln: failed reading hidden input: {err}");
-                                return Ok(1);
-                            }
-                        }
-                    } else {
-                        a.text.unwrap_or_default().into_bytes()
-                    };
-                    if signals.triggered() {
-                        return Ok(signals.exit_code());
-                    }
-                    bytes.push(b'\n');
-                    cmd_write(&a.name, &bytes, a.secret)
                 }
                 Ok(None) => 0,
                 Err(code) => code,
@@ -1833,9 +1836,8 @@ etctl gc [--idle [DUR]] [--force]
 
         let mut guard = EchoGuard { orig: None };
         if is_tty {
-            let mut stderr = io::stderr().lock();
-            let _ = stderr.write_all(prompt.as_bytes());
-            let _ = stderr.flush();
+            // Disable ECHO before displaying the prompt so early keystrokes
+            // cannot echo while the terminal mode is still transitioning.
             if let Ok(orig) = tcgetattr(&stdin) {
                 let mut no_echo = orig.clone();
                 no_echo.local_modes.remove(LocalModes::ECHO);
@@ -1843,6 +1845,9 @@ etctl gc [--idle [DUR]] [--force]
                     guard.orig = Some(orig);
                 }
             }
+            let mut stderr = io::stderr().lock();
+            let _ = stderr.write_all(prompt.as_bytes());
+            let _ = stderr.flush();
         }
 
         let fallback_input = if is_tty {

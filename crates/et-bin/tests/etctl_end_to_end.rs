@@ -1351,30 +1351,65 @@ fn etctl_council_round1_regressions() {
     {
         let mock = MockControlServer::start(&root, "ptysec", b"hi\r\n".to_vec(), |_, _| {});
 
-        let read_stty = |pair: &portable_pty::PtyPair| -> String {
-            let mut stty_cmd = CommandBuilder::new("stty");
-            stty_cmd.arg("-a");
-            let mut stty_child = pair.slave.spawn_command(stty_cmd).unwrap();
+        // Continuously drain the PTY master until EOF so macOS XNU's
+        // `exit1() -> ttywait()` cannot block an exiting session leader on
+        // unread bytes (`^C`, `\n`, banners) in the TTY output queue.
+        let spawn_pty_drainer = |pair: &portable_pty::PtyPair| {
             let mut reader = pair.master.try_clone_reader().unwrap();
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
+            let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+            let handle = std::thread::spawn(move || {
                 let mut buf = [0u8; 4096];
-                let mut out = Vec::new();
                 while let Ok(n) = reader.read(&mut buf) {
                     if n == 0 {
                         break;
                     }
-                    out.extend_from_slice(&buf[..n]);
-                    if out.windows(4).any(|w| w == b"echo")
-                        && out.windows(6).any(|w| w == b"icanon")
-                    {
+                    if tx.send(buf[..n].to_vec()).is_err() {
                         break;
                     }
                 }
-                let _ = tx.send(String::from_utf8_lossy(&out).into_owned());
             });
+            (rx, handle)
+        };
+
+        let wait_marker = |rx: &std::sync::mpsc::Receiver<Vec<u8>>,
+                           marker: &[u8],
+                           timeout: Duration|
+         -> Result<Vec<u8>, Vec<u8>> {
+            let deadline = Instant::now() + timeout;
+            let mut acc = Vec::new();
+            while !acc.windows(marker.len()).any(|w| w == marker) {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    return Err(acc);
+                };
+                match rx.recv_timeout(rem) {
+                    Ok(chunk) => acc.extend_from_slice(&chunk),
+                    Err(_) => return Err(acc),
+                }
+            }
+            Ok(acc)
+        };
+
+        let collect_stty = |pair: portable_pty::PtyPair,
+                            rx: std::sync::mpsc::Receiver<Vec<u8>>,
+                            drainer: std::thread::JoinHandle<()>|
+         -> String {
+            while rx.try_recv().is_ok() {}
+            let mut stty_cmd = CommandBuilder::new("stty");
+            stty_cmd.arg("-a");
+            let mut stty_child = pair.slave.spawn_command(stty_cmd).unwrap();
+            drop(pair.slave);
             let _ = stty_child.wait();
-            rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default()
+            let mut out = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+                match rx.recv_timeout(rem) {
+                    Ok(chunk) => out.extend_from_slice(&chunk),
+                    Err(_) => break,
+                }
+            }
+            drop(pair.master);
+            let _ = drainer.join();
+            String::from_utf8_lossy(&out).into_owned()
         };
 
         // 7a. `writeln --secret` + Ctrl-C -> exits 130, restores ECHO, sends nothing.
@@ -1384,23 +1419,8 @@ fn etctl_council_round1_regressions() {
             cmd.args(["writeln", "ptysec", "--secret"]);
             cmd.env("HOME", &root);
             let mut child = pair.slave.spawn_command(cmd).unwrap();
-            let mut reader = pair.master.try_clone_reader().unwrap();
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let mut buf = [0u8; 256];
-                let mut acc = Vec::new();
-                while let Ok(n) = reader.read(&mut buf) {
-                    if n == 0 {
-                        break;
-                    }
-                    acc.extend_from_slice(&buf[..n]);
-                    if acc.windows(15).any(|w| w == b"input (hidden):") {
-                        let _ = tx.send(());
-                        break;
-                    }
-                }
-            });
-            rx.recv_timeout(Duration::from_secs(3))
+            let (out_rx, drainer) = spawn_pty_drainer(&pair);
+            wait_marker(&out_rx, b"input (hidden):", Duration::from_secs(3))
                 .expect("secret prompt did not appear");
             let mut writer = pair.master.take_writer().unwrap();
             writer.write_all(b"hunt\x03").unwrap();
@@ -1423,7 +1443,12 @@ fn etctl_council_round1_regressions() {
                 "cancelled secret prompt transmitted bytes: {:?}",
                 mock.writes()
             );
-            let stty = read_stty(&pair);
+            drop(writer);
+            let stty = collect_stty(pair, out_rx, drainer);
+            assert!(
+                stty.split_whitespace().any(|t| t == "echo"),
+                "ECHO was not restored after Ctrl-C: {stty}"
+            );
             assert!(
                 !stty.split_whitespace().any(|t| t == "-echo"),
                 "ECHO stayed disabled after Ctrl-C: {stty}"
@@ -1456,11 +1481,13 @@ fn etctl_council_round1_regressions() {
             cmd.args(["write", "ptysec"]);
             cmd.env("HOME", &root);
             let mut child = pair.slave.spawn_command(cmd).unwrap();
+            let (out_rx, drainer) = spawn_pty_drainer(&pair);
+            drop(pair.slave);
             let mut writer = pair.master.take_writer().unwrap();
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(250));
             writer.write_all(b"rm -rf x\n").unwrap();
             writer.flush().unwrap();
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(150));
             writer.write_all(b"\x03").unwrap();
             writer.flush().unwrap();
 
@@ -1478,6 +1505,10 @@ fn etctl_council_round1_regressions() {
                 "cancelled stdin write transmitted bytes: {:?}",
                 mock.writes()
             );
+            drop(writer);
+            drop(out_rx);
+            drop(pair.master);
+            let _ = drainer.join();
         }
 
         // 7c. `attach` + SIGTERM -> exits 143 and restores canonical mode (`icanon`).
@@ -1487,23 +1518,8 @@ fn etctl_council_round1_regressions() {
             cmd.args(["attach", "ptysec", "--no-resize"]);
             cmd.env("HOME", &root);
             let mut child = pair.slave.spawn_command(cmd).unwrap();
-            let mut reader = pair.master.try_clone_reader().unwrap();
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let mut buf = [0u8; 512];
-                let mut acc = Vec::new();
-                while let Ok(n) = reader.read(&mut buf) {
-                    if n == 0 {
-                        break;
-                    }
-                    acc.extend_from_slice(&buf[..n]);
-                    if acc.windows(12).any(|w| w == b"etctl attach") {
-                        let _ = tx.send(());
-                        break;
-                    }
-                }
-            });
-            rx.recv_timeout(Duration::from_secs(3))
+            let (out_rx, drainer) = spawn_pty_drainer(&pair);
+            wait_marker(&out_rx, b"etctl attach", Duration::from_secs(3))
                 .expect("attach banner did not appear");
             let pid = child.process_id().expect("child pid") as i32;
             kill(Pid::from_raw(pid), Signal::SIGTERM).unwrap();
@@ -1517,7 +1533,11 @@ fn etctl_council_round1_regressions() {
                 std::thread::sleep(Duration::from_millis(20));
             };
             assert_eq!(status.exit_code(), 143);
-            let stty = read_stty(&pair);
+            let stty = collect_stty(pair, out_rx, drainer);
+            assert!(
+                stty.split_whitespace().any(|t| t == "icanon"),
+                "PTY did not restore canonical mode after SIGTERM: {stty}"
+            );
             assert!(
                 !stty.split_whitespace().any(|t| t == "-icanon"),
                 "PTY left in raw mode after SIGTERM: {stty}"

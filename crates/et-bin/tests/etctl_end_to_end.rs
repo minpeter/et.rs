@@ -13,6 +13,10 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use nix::sys::signal::{kill, Signal};
+use nix::unistd::Pid;
+use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use wait_timeout::ChildExt;
 
 const LIMIT: Duration = Duration::from_secs(20);
@@ -500,7 +504,7 @@ fn etctl_live_open_drive_run_secret_resize_and_gc() {
         stack.etctl().args([
             "run",
             "work",
-            "echo forced_mark",
+            "printf forced_mark",
             "--framing=mark",
             "--timeout",
             "10",
@@ -508,7 +512,7 @@ fn etctl_live_open_drive_run_secret_resize_and_gc() {
         None,
     );
     assert_eq!(r_mark.status.code(), Some(0), "{r_mark:?}");
-    assert!(String::from_utf8_lossy(&r_mark.stdout).contains("forced_mark"));
+    assert_eq!(r_mark.stdout, b"forced_mark");
 
     let r_blank = run_cmd(stack.etctl().args(["run", "work", "   \n\t "]), None);
     assert_eq!(r_blank.status.code(), Some(0));
@@ -744,6 +748,8 @@ struct MockControlState {
     writes: Vec<Vec<u8>>,
     on_write: Option<OnWrite>,
     killed: bool,
+    host: String,
+    connected: bool,
 }
 
 struct MockControlServer {
@@ -775,6 +781,8 @@ impl MockControlServer {
             writes: Vec::new(),
             on_write: Some(Box::new(on_write)),
             killed: false,
+            host: "mock.test".to_owned(),
+            connected: true,
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let st = state.clone();
@@ -821,8 +829,10 @@ impl MockControlServer {
                             }
                             4 => {
                                 let head = guard.scrollback.len();
+                                let connected = u8::from(guard.connected);
                                 let info = format!(
-                                    "alive=1\nconnected=1\nhost=mock.test\npid=1\nrows=24\ncols=132\nheadCursor={head}\ncreated={created}\nlastActivity={created}\n"
+                                    "alive=1\nconnected={connected}\nhost={}\npid=1\nrows=24\ncols=132\nheadCursor={head}\ncreated={created}\nlastActivity={created}\n",
+                                    guard.host
                                 );
                                 (67u8, info.into_bytes())
                             }
@@ -830,6 +840,21 @@ impl MockControlServer {
                                 guard.killed = true;
                                 st_stop.store(true, Ordering::Relaxed);
                                 (64u8, Vec::new())
+                            }
+                            6 => {
+                                let cursor = i64::from_be_bytes(payload[..8].try_into().unwrap());
+                                let has_rec = !guard.scrollback.is_empty();
+                                let head = i64::from(has_rec);
+                                let mut out = head.to_be_bytes().to_vec();
+                                out.push(0);
+                                if has_rec && cursor <= 0 {
+                                    out.push(b'<');
+                                    out.extend_from_slice(
+                                        &(guard.scrollback.len() as u32).to_be_bytes(),
+                                    );
+                                    out.extend_from_slice(&guard.scrollback);
+                                }
+                                (68u8, out)
                             }
                             _ => (65u8, b"unsupported".to_vec()),
                         };
@@ -1120,5 +1145,435 @@ fn et1_wrappers_preserve_flags_and_arguments() {
             "echo two words",
         ]
     );
+
+    // Sibling fallback when PATH omits et's directory (e.g. macOS GUI Remote-SSH);
+    // empty PATH ensures a host `/usr/bin/et` cannot mask the sibling stub.
+    let sibling_dir = tmp.join("portable");
+    fs::create_dir(&sibling_dir).unwrap();
+    fs::copy(repo_root.join("scripts/et1"), sibling_dir.join("et1")).unwrap();
+    fs::set_permissions(sibling_dir.join("et1"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::copy(&stub, sibling_dir.join("et")).unwrap();
+    let fallback = run_cmd(
+        Command::new(sibling_dir.join("et1"))
+            .args(["-T", "host", "two words"])
+            .env("PATH", ""),
+        None,
+    );
+    assert!(fallback.status.success(), "{fallback:?}");
+    let fb_lines: Vec<&str> = std::str::from_utf8(&fallback.stdout)
+        .unwrap()
+        .lines()
+        .collect();
+    assert_eq!(
+        fb_lines,
+        vec![
+            "--close-on-hangup",
+            "--disconnect-timeout=10080",
+            "-T",
+            "host",
+            "two words",
+        ]
+    );
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn etctl_council_round1_regressions() {
+    let root = unique_dir("et-etctl-r1");
+    let etctl = create_etctl_symlink(&root);
+
+    // 1. CWD shadowing, gc locking/liveness (_live.sock, 0755 sock, orphan .framing),
+    //    and symlinked ~/.et/control rejection.
+    {
+        let mock = MockControlServer::start(&root, "work", b"READY\n".to_vec(), |_, _| {});
+        mock.state.lock().unwrap().host = "alpha".to_owned();
+
+        let ctl_dir = root.join(".et/control");
+        let cwd = root.join("cwd");
+        fs::create_dir(&cwd).unwrap();
+        // Dead `./work` socket in CWD must NOT shadow `~/.et/control/work.sock`.
+        let cwd_sock = cwd.join("work");
+        drop(UnixListener::bind(&cwd_sock).unwrap());
+
+        // Live sockets with invalid name (`_live.sock`) or wide mode (`0755`) must survive `gc`.
+        let live_invalid = UnixListener::bind(ctl_dir.join("_live.sock")).unwrap();
+        let live_wide_path = ctl_dir.join("wide.sock");
+        let _live_wide = UnixListener::bind(&live_wide_path).unwrap();
+        fs::set_permissions(&live_wide_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Confirmed dead socket + orphan `.framing` sidecar must be cleaned up.
+        let dead_sock = ctl_dir.join("dead.sock");
+        drop(UnixListener::bind(&dead_sock).unwrap());
+        let orphan_framing = ctl_dir.join("orphan.framing");
+        fs::write(&orphan_framing, "1 1 0\n").unwrap();
+
+        let gc_out = run_cmd(
+            Command::new(&etctl)
+                .arg("gc")
+                .current_dir(&cwd)
+                .env("HOME", &root),
+            None,
+        );
+        assert!(gc_out.status.success(), "{gc_out:?}");
+        assert!(ctl_dir.join("work.sock").exists(), "live work.sock deleted");
+        assert!(
+            ctl_dir.join("_live.sock").exists(),
+            "live _live.sock deleted"
+        );
+        assert!(live_wide_path.exists(), "live 0755 socket deleted");
+        assert!(!dead_sock.exists(), "stale dead.sock not cleaned");
+        assert!(!orphan_framing.exists(), "orphan .framing not cleaned");
+        drop(live_invalid);
+
+        // 2. `open` rejects destination mismatch for bare hostnames and IPv6 literals.
+        for mismatched in ["beta", "[2001:db8::2]"] {
+            let open_bad = run_cmd(
+                Command::new(&etctl)
+                    .args(["open", "work", mismatched])
+                    .env("HOME", &root),
+                None,
+            );
+            assert_eq!(
+                open_bad.status.code(),
+                Some(2),
+                "{mismatched}: {open_bad:?}"
+            );
+        }
+        let open_same = run_cmd(
+            Command::new(&etctl)
+                .args(["open", "work", "alpha"])
+                .env("HOME", &root),
+            None,
+        );
+        assert_eq!(open_same.status.code(), Some(0), "{open_same:?}");
+
+        // 3. Large/non-finite timeouts return CLI error exit 2 (no panic); `--timeout 0`
+        //    still performs one scan; unreachable `run` prints error once.
+        for bad in ["1e20", "1e300", "inf", "nan", "-1"] {
+            let out = run_cmd(
+                Command::new(&etctl)
+                    .args(["expect", "work", "READY", "--timeout", bad])
+                    .env("HOME", &root),
+                None,
+            );
+            assert_eq!(out.status.code(), Some(2), "--timeout {bad}: {out:?}");
+        }
+        let exp0 = run_cmd(
+            Command::new(&etctl)
+                .args([
+                    "expect",
+                    "work",
+                    "READY",
+                    "--from-start",
+                    "--exact",
+                    "--timeout",
+                    "0",
+                ])
+                .env("HOME", &root),
+            None,
+        );
+        assert_eq!(exp0.status.code(), Some(0), "{exp0:?}");
+
+        let run_missing = run_cmd(
+            Command::new(&etctl)
+                .args(["run", "nonexistent", "echo hi"])
+                .env("HOME", &root),
+            None,
+        );
+        assert_eq!(run_missing.status.code(), Some(2), "{run_missing:?}");
+        let missing_err = String::from_utf8_lossy(&run_missing.stderr);
+        assert_eq!(
+            missing_err.matches("cannot reach session").count(),
+            1,
+            "expected single error line, got: {missing_err}"
+        );
+
+        // 4. `write` chunks payloads larger than 256 KiB instead of failing with Broken pipe.
+        let big = vec![b'A'; 300 * 1024];
+        let big_out = run_cmd(
+            Command::new(&etctl)
+                .args(["write", "work"])
+                .env("HOME", &root),
+            Some(&big),
+        );
+        assert_eq!(big_out.status.code(), Some(0), "{big_out:?}");
+        let total_received: usize = mock.writes().iter().map(Vec::len).sum();
+        assert_eq!(total_received, big.len());
+
+        // 5. `read --follow` and `sniff --follow` exit promptly when the pipe reader closes.
+        for args in [
+            vec!["read", "work", "--follow"],
+            vec!["sniff", "work", "--follow"],
+        ] {
+            let mut child = Command::new(&etctl)
+                .args(&args)
+                .env("HOME", &root)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut stdout = child.stdout.take().unwrap();
+            let mut one = [0u8; 4];
+            let _ = stdout.read(&mut one);
+            drop(stdout);
+            let exited = child.wait_timeout(Duration::from_secs(3)).unwrap();
+            if exited.is_none() {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("etctl {args:?} hung after stdout pipe closed");
+            }
+        }
+    }
+
+    // 6. Symlinked `~/.et/control` must be rejected by `gc` without deleting target sockets.
+    {
+        let sym_home = unique_dir("et-etctl-symhome");
+        let outside = unique_dir("et-etctl-outside");
+        let outside_sock = outside.join("victim.sock");
+        drop(UnixListener::bind(&outside_sock).unwrap());
+        fs::create_dir(sym_home.join(".et")).unwrap();
+        fs::set_permissions(sym_home.join(".et"), fs::Permissions::from_mode(0o700)).unwrap();
+        symlink(&outside, sym_home.join(".et/control")).unwrap();
+
+        let out = run_cmd(Command::new(&etctl).arg("gc").env("HOME", &sym_home), None);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(
+            outside_sock.exists(),
+            "gc followed symlinked control dir and deleted outside socket"
+        );
+        let _ = fs::remove_dir_all(&sym_home);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    // 7. Real PTY signal safety: Ctrl-C cancels `writeln --secret` & `write` without
+    //    transmitting input and restores ECHO; SIGTERM on `attach` restores ICANON.
+    {
+        let mock = MockControlServer::start(&root, "ptysec", b"hi\r\n".to_vec(), |_, _| {});
+
+        let read_stty = |pair: &portable_pty::PtyPair| -> String {
+            let mut stty_cmd = CommandBuilder::new("stty");
+            stty_cmd.arg("-a");
+            let mut stty_child = pair.slave.spawn_command(stty_cmd).unwrap();
+            let mut reader = pair.master.try_clone_reader().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                let mut out = Vec::new();
+                while let Ok(n) = reader.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    out.extend_from_slice(&buf[..n]);
+                    if out.windows(4).any(|w| w == b"echo")
+                        && out.windows(6).any(|w| w == b"icanon")
+                    {
+                        break;
+                    }
+                }
+                let _ = tx.send(String::from_utf8_lossy(&out).into_owned());
+            });
+            let _ = stty_child.wait();
+            rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default()
+        };
+
+        // 7a. `writeln --secret` + Ctrl-C -> exits 130, restores ECHO, sends nothing.
+        {
+            let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+            let mut cmd = CommandBuilder::new(&etctl);
+            cmd.args(["writeln", "ptysec", "--secret"]);
+            cmd.env("HOME", &root);
+            let mut child = pair.slave.spawn_command(cmd).unwrap();
+            let mut reader = pair.master.try_clone_reader().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 256];
+                let mut acc = Vec::new();
+                while let Ok(n) = reader.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    acc.extend_from_slice(&buf[..n]);
+                    if acc.windows(15).any(|w| w == b"input (hidden):") {
+                        let _ = tx.send(());
+                        break;
+                    }
+                }
+            });
+            rx.recv_timeout(Duration::from_secs(3))
+                .expect("secret prompt did not appear");
+            let mut writer = pair.master.take_writer().unwrap();
+            writer.write_all(b"hunt\x03").unwrap();
+            writer.flush().unwrap();
+
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let status = loop {
+                if let Some(st) = child.try_wait().unwrap() {
+                    break st;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "hidden writeln did not cancel on Ctrl-C"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            assert_eq!(status.exit_code(), 130);
+            assert!(
+                mock.writes().is_empty(),
+                "cancelled secret prompt transmitted bytes: {:?}",
+                mock.writes()
+            );
+            let stty = read_stty(&pair);
+            assert!(
+                !stty.split_whitespace().any(|t| t == "-echo"),
+                "ECHO stayed disabled after Ctrl-C: {stty}"
+            );
+
+            // Closed stdin (`<&-`) must fail with a read error instead of sending `\n`.
+            let closed_out = run_cmd(
+                Command::new("sh")
+                    .args([
+                        "-c",
+                        "\"$1\" writeln ptysec --secret <&-",
+                        "_",
+                        etctl.to_str().unwrap(),
+                    ])
+                    .env("HOME", &root),
+                None,
+            );
+            assert_eq!(closed_out.status.code(), Some(1), "{closed_out:?}");
+            assert!(
+                String::from_utf8_lossy(&closed_out.stderr).contains("failed reading hidden input"),
+                "{closed_out:?}"
+            );
+            assert!(mock.writes().is_empty(), "closed stdin transmitted bytes");
+        }
+
+        // 7b. `write` from stdin + Ctrl-C -> exits 130, sends nothing.
+        {
+            let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+            let mut cmd = CommandBuilder::new(&etctl);
+            cmd.args(["write", "ptysec"]);
+            cmd.env("HOME", &root);
+            let mut child = pair.slave.spawn_command(cmd).unwrap();
+            let mut writer = pair.master.take_writer().unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            writer.write_all(b"rm -rf x\n").unwrap();
+            writer.flush().unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            writer.write_all(b"\x03").unwrap();
+            writer.flush().unwrap();
+
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let status = loop {
+                if let Some(st) = child.try_wait().unwrap() {
+                    break st;
+                }
+                assert!(Instant::now() < deadline, "stdin write ignored Ctrl-C");
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            assert_eq!(status.exit_code(), 130);
+            assert!(
+                mock.writes().is_empty(),
+                "cancelled stdin write transmitted bytes: {:?}",
+                mock.writes()
+            );
+        }
+
+        // 7c. `attach` + SIGTERM -> exits 143 and restores canonical mode (`icanon`).
+        {
+            let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+            let mut cmd = CommandBuilder::new(&etctl);
+            cmd.args(["attach", "ptysec", "--no-resize"]);
+            cmd.env("HOME", &root);
+            let mut child = pair.slave.spawn_command(cmd).unwrap();
+            let mut reader = pair.master.try_clone_reader().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 512];
+                let mut acc = Vec::new();
+                while let Ok(n) = reader.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    acc.extend_from_slice(&buf[..n]);
+                    if acc.windows(12).any(|w| w == b"etctl attach") {
+                        let _ = tx.send(());
+                        break;
+                    }
+                }
+            });
+            rx.recv_timeout(Duration::from_secs(3))
+                .expect("attach banner did not appear");
+            let pid = child.process_id().expect("child pid") as i32;
+            kill(Pid::from_raw(pid), Signal::SIGTERM).unwrap();
+
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let status = loop {
+                if let Some(st) = child.try_wait().unwrap() {
+                    break st;
+                }
+                assert!(Instant::now() < deadline, "attach ignored SIGTERM");
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            assert_eq!(status.exit_code(), 143);
+            let stty = read_stty(&pair);
+            assert!(
+                !stty.split_whitespace().any(|t| t == "-icanon"),
+                "PTY left in raw mode after SIGTERM: {stty}"
+            );
+        }
+    }
+
+    // 8. Disconnected ET link (`connected=0`) must not false-fire continuation exit 125.
+    {
+        let mock = MockControlServer::start(
+            &root,
+            "stalled_link",
+            b"ETCTL_EC=\r\n\x1b[?2004h$ ".to_vec(),
+            |_, _| {},
+        );
+        mock.state.lock().unwrap().connected = false;
+        let state_ref = mock.state.clone();
+        let reconnector = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let tag = loop {
+                if let Some(w) = state_ref.lock().unwrap().writes.last() {
+                    let s = String::from_utf8_lossy(w);
+                    if let Some(pos) = s.find("ETCTL_") {
+                        let rest = &s[pos..];
+                        let end = rest
+                            .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                            .unwrap_or(rest.len());
+                        break rest[..end].to_owned();
+                    }
+                }
+                if Instant::now() >= deadline {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            // Stay disconnected past the 2.0s continuation fallback grace, then reconnect.
+            std::thread::sleep(Duration::from_millis(2500));
+            let mut g = state_ref.lock().unwrap();
+            g.connected = true;
+            g.scrollback
+                .extend_from_slice(format!("\r\n{tag}\r\nok\r\n{tag}:0\r\n").as_bytes());
+        });
+        let out = run_cmd(
+            Command::new(&etctl)
+                .args(["run", "stalled_link", "echo ok", "--timeout", "10"])
+                .env("HOME", &root),
+            None,
+        );
+        reconnector.join().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "disconnected link should not false-fire exit 125: {out:?}"
+        );
+        assert_eq!(out.stdout, b"ok\r\n");
+    }
+
+    let _ = fs::remove_dir_all(&root);
 }

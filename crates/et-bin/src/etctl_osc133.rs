@@ -127,7 +127,22 @@ fn eol_dance_start(bytes: &[u8], begin: usize, end: usize) -> usize {
     if p == begin || matches!(bytes[p - 1], 0x1b | b'\r' | b'\n' | b' ') {
         return end;
     }
-    p -= 1;
+    if bytes[p - 1] < 0x80 {
+        p -= 1;
+    } else {
+        // Consume one complete multi-byte UTF-8 glyph (e.g. fish's default `⏎`),
+        // bounded to at most 4 bytes so scanning stays strictly O(1).
+        let mut q = p - 1;
+        let min_q = p.saturating_sub(4).max(begin);
+        while q > min_q && (bytes[q] & 0b1100_0000) == 0b1000_0000 {
+            q -= 1;
+        }
+        if std::str::from_utf8(&bytes[q..p]).is_ok_and(|s| s.chars().count() == 1) {
+            p = q;
+        } else {
+            return end;
+        }
+    }
     loop {
         let next = sgr_start(bytes, begin, p);
         if next < p {
@@ -363,6 +378,23 @@ mod tests {
         let (body, code) =
             extract_osc133(&concat(&[C_BEL, b"hi\r\n", &eol_dance("@"), &d_bel(0)])).unwrap();
         assert_eq!(body, b"hi\r\n");
+        assert_eq!(code, 0);
+
+        // Fish's default `fish_prompt_eol_mark` is the 3-byte UTF-8 glyph `⏎`.
+        let (body, code) = extract_osc133(&concat(&[
+            C_BEL,
+            b"hello",
+            &eol_dance("\u{23ce}"),
+            &d_bel(0),
+        ]))
+        .unwrap();
+        assert_eq!(body, b"hello");
+        assert_eq!(code, 0);
+
+        // Invalid trailing non-UTF-8 bytes must not be split or eaten.
+        let invalid_dance = b"hello\x1b[7m\xff\x1b[0m    \r \r";
+        let (body, code) = extract_osc133(&concat(&[C_BEL, invalid_dance, &d_bel(0)])).unwrap();
+        assert_eq!(body, invalid_dance);
         assert_eq!(code, 0);
 
         let (body, code) = extract_osc133(&concat(&[C_CR_BEL, b"hello\r\n", &d_bel(0)])).unwrap();

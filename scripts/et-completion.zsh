@@ -77,7 +77,7 @@ _etctl() {
                 gc)
                     _arguments \
                         '(-h --help)'{-h,--help}'[Print help]' \
-                        '--idle=[Also end live sessions idle longer than duration]:duration' \
+                        '--idle=[Also end live sessions idle longer than duration]::duration:' \
                         '--force[Stop idle sessions immediately without graceful EOF]'
                     ;;
                 open)
@@ -95,7 +95,7 @@ _etctl() {
                 kill)
                     _arguments \
                         '(-h --help)'{-h,--help}'[Print help]' \
-                        '--wait=[Block until the session has ended]:seconds' \
+                        '--wait=-[Block until the session has ended]::seconds:' \
                         '1:session:_et_control_sessions'
                     ;;
                 read)

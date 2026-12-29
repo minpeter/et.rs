@@ -12,6 +12,9 @@ case "$target" in
   *windows*)
     cp "$binary" "$name/et.exe"
     cp scripts/et1.cmd "$name/et1.cmd"
+    mkdir "$name/completions"
+    cp scripts/et-completion.bash "$name/completions/"
+    cp scripts/et-completion.zsh "$name/completions/"
     archive="$name.zip"
     7z a "$archive" "./$name/*" >&2
     ;;

@@ -312,6 +312,9 @@ extra probe and caches it in `~/.et/control/<name>.framing`:
   OSC 133 `C`/`D` boundary and exit-code extraction, plus continuation-prompt guard and recovery).
 - **Eval here-doc + OSC 133** when OSC 133 is present without bracketed paste.
 - **Bracketed paste or eval here-doc + echo markers** as the fallback (`--framing=auto|osc133|mark`).
+  Note: on non-OSC-133 bash with a `PS0` hook (such as systemd's `80-systemd-osc-context.sh`),
+  bash emits `PS0` per pasted line in bracketed-mark mode; pass `--framing=mark` (or unset `PS0`)
+  when exact byte capture is required.
 
 Run `etctl --help`, `etctl <verb> --help`, or `etctl --version` for full usage. `etctl` and `--ctl`
 are Unix-only.
@@ -319,9 +322,10 @@ are Unix-only.
 ### VS Code and Cursor (Remote-SSH)
 
 Release archives, Homebrew, and AUR package `et1` on Unix (and `et1.cmd` in Windows release zips)
-next to `et`. It runs `et --close-on-hangup --disconnect-timeout=10080 "$@"` (keeping the remote
-session through a one-week disconnect and closing it when the editor hangs up). Point Remote-SSH
-at `et1` (find the path with `command -v et1` on Unix, or `et1.cmd` on Windows):
+next to `et`. It runs `et --close-on-hangup --disconnect-timeout=10080 "$@"` (falling back to the
+sibling `et` binary if `PATH` omits its directory, keeping the remote session through a one-week
+disconnect and closing it when the editor hangs up). Point Remote-SSH at `et1` (find the path with
+`command -v et1` on Unix, or `et1.cmd` on Windows):
 
 ```json
 {

@@ -27,7 +27,14 @@ SH
 chmod 0755 stub-bin/et
 et1_args="$(PATH="$work_dir/stub-bin:$PATH" "extracted/$name/et1" -T host "two words")"
 [[ "$et1_args" == $'--close-on-hangup\n--disconnect-timeout=10080\n-T\nhost\ntwo words' ]]
+# Also verify sibling fallback when GUI/minimal PATH omits et's install dir (hermetic empty PATH).
+mkdir minimal-et1
+cp "extracted/$name/et1" minimal-et1/et1
+cp stub-bin/et minimal-et1/et
+et1_fallback="$(PATH="" "$work_dir/minimal-et1/et1" -T host "two words")"
+[[ "$et1_fallback" == $'--close-on-hangup\n--disconnect-timeout=10080\n-T\nhost\ntwo words' ]]
 grep -Fq 'et --close-on-hangup --disconnect-timeout=10080 %*' scripts/et1.cmd
+grep -Fq '"%~dp0et.exe" --close-on-hangup --disconnect-timeout=10080 %*' scripts/et1.cmd
 bash -n "extracted/$name/completions/et-completion.bash"
 if command -v zsh >/dev/null 2>&1; then
   zsh -n "extracted/$name/completions/et-completion.zsh"
@@ -36,6 +43,17 @@ fi
 # Verify non-Linux (macOS) Unix release archive layout too.
 mac_archive="$(bash scripts/package-release.sh "$version" aarch64-apple-darwin "$binary")"
 sha256sum --check "$mac_archive.sha256"
+
+# Verify Windows release archive bundles et.exe, et1.cmd, and completions/ when 7z is present.
+if command -v 7z >/dev/null 2>&1; then
+  win_archive="$(bash scripts/package-release.sh "$version" x86_64-pc-windows-msvc "$binary")"
+  sha256sum --check "$win_archive.sha256"
+  win_list="$(7z l -slt "$win_archive")"
+  grep -Fq 'et.exe' <<<"$win_list"
+  grep -Fq 'et1.cmd' <<<"$win_list"
+  grep -Fq 'completions/et-completion.bash' <<<"$win_list"
+  grep -Fq 'completions/et-completion.zsh' <<<"$win_list"
+fi
 
 # Generate Homebrew formula and AUR PKGBUILD with offline checksum responses.
 curl() { printf '%064d  fixture.tar.gz\n' 0; }

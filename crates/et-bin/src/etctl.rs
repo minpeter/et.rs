@@ -76,7 +76,9 @@ mod unix {
     use std::collections::BTreeSet;
     use std::ffi::OsString;
     use std::fs;
-    use std::io::{self, IsTerminal, Read, Write};
+    use std::io::{self, IsTerminal, Write};
+    use std::os::fd::{AsFd, BorrowedFd};
+    use std::os::unix::net::UnixStream;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -92,11 +94,12 @@ mod unix {
     use crate::etctl_text::{escape_bytes, host_part, humanize_duration, key_to_bytes, strip_ansi};
     use crate::etctl_wire::{
         decode_read_resp, decode_transcript_resp, duration_from_secs, encode_cursor, one_shot,
-        session_alive, session_field, session_head_cursor, session_info, sleep_interruptible,
-        wait_session_gone, ScrollbackRead, CTL_INFO, CTL_KILL, CTL_READ, CTL_RESIZE, CTL_SNIFF,
-        CTL_WRITE, CTL_WRITE_SECRET,
+        parse_non_negative_secs, session_alive, session_field, session_head_cursor, session_info,
+        sleep_interruptible, stdout_broken, wait_session_gone, write_stdout_all, ScrollbackRead,
+        CTL_INFO, CTL_KILL, CTL_READ, CTL_RESIZE, CTL_SNIFF, CTL_WRITE, CTL_WRITE_SECRET,
     };
     use crate::local_control;
+    use crate::local_ipc;
 
     const OPEN_HELP: &str = "\
 Start a control session in the background (idempotent).
@@ -204,6 +207,7 @@ etctl gc [--idle [DUR]] [--force]
             require_equals = true,
             default_missing_value = "10",
             value_name = "S",
+            value_parser = parse_non_negative_secs,
             help = "Block until the session has actually ended (default 10s, --wait=S)"
         )]
         wait: Option<f64>,
@@ -228,7 +232,12 @@ etctl gc [--idle [DUR]] [--force]
         strip: bool,
         #[arg(long, help = "Tail new output until interrupted (Ctrl-C)")]
         follow: bool,
-        #[arg(long, value_name = "S", help = "Wait up to S seconds for new output")]
+        #[arg(
+            long,
+            value_name = "S",
+            value_parser = parse_non_negative_secs,
+            help = "Wait up to S seconds for new output"
+        )]
         timeout: Option<f64>,
     }
 
@@ -266,6 +275,7 @@ etctl gc [--idle [DUR]] [--force]
             long,
             default_value_t = 0.5,
             value_name = "S",
+            value_parser = parse_non_negative_secs,
             help = "Required quiet period in seconds"
         )]
         idle: f64,
@@ -273,6 +283,7 @@ etctl gc [--idle [DUR]] [--force]
             long,
             default_value_t = 30.0,
             value_name = "S",
+            value_parser = parse_non_negative_secs,
             help = "Seconds before giving up"
         )]
         timeout: f64,
@@ -338,6 +349,7 @@ etctl gc [--idle [DUR]] [--force]
             long,
             default_value_t = 60.0,
             value_name = "S",
+            value_parser = parse_non_negative_secs,
             help = "Seconds before giving up"
         )]
         timeout: f64,
@@ -365,6 +377,7 @@ etctl gc [--idle [DUR]] [--force]
             long,
             default_value_t = 30.0,
             value_name = "S",
+            value_parser = parse_non_negative_secs,
             help = "Seconds before giving up"
         )]
         timeout: f64,
@@ -408,10 +421,109 @@ etctl gc [--idle [DUR]] [--force]
         }
     }
 
-    fn install_interrupt_flag() -> (Arc<AtomicBool>, SigGuard) {
-        let flag = Arc::new(AtomicBool::new(false));
-        let id = signal_hook::flag::register(signal_hook::consts::SIGINT, flag.clone()).ok();
-        (flag, SigGuard(id))
+    /// Async-signal-safe self-pipe + flag watcher so `poll()` wakes immediately
+    /// on `SIGINT`/`SIGTERM`/`SIGHUP` even with `SA_RESTART`, guaranteeing that
+    /// terminal guards (`ECHO`, raw mode) always restore and cancelled stdin
+    /// input is never transmitted.
+    struct SignalWatcher {
+        ids: Vec<signal_hook::SigId>,
+        interrupted: Arc<AtomicBool>,
+        sigint: Arc<AtomicBool>,
+        sigterm: Arc<AtomicBool>,
+        sighup: Arc<AtomicBool>,
+        wake_read: Option<UnixStream>,
+    }
+
+    impl Drop for SignalWatcher {
+        fn drop(&mut self) {
+            for id in self.ids.drain(..) {
+                signal_hook::low_level::unregister(id);
+            }
+        }
+    }
+
+    impl SignalWatcher {
+        fn install(watch_sigint: bool, watch_term: bool, watch_hup: bool) -> Self {
+            let interrupted = Arc::new(AtomicBool::new(false));
+            let sigint = Arc::new(AtomicBool::new(false));
+            let sigterm = Arc::new(AtomicBool::new(false));
+            let sighup = Arc::new(AtomicBool::new(false));
+            let mut ids = Vec::new();
+            // Keep internal wake descriptors at fd >= 3 so closed stdio
+            // descriptors (`<&-`, `>&-`) are never hijacked as stdin/stdout.
+            let pair = UnixStream::pair().ok().and_then(|(r, w)| {
+                let r = rustix::io::fcntl_dupfd_cloexec(&r, 3).ok()?;
+                let w = rustix::io::fcntl_dupfd_cloexec(&w, 3).ok()?;
+                Some((UnixStream::from(r), UnixStream::from(w)))
+            });
+            let (wake_read, wake_write) = match pair {
+                Some((r, w)) => {
+                    let _ = r.set_nonblocking(true);
+                    (Some(r), Some(w))
+                }
+                None => (None, None),
+            };
+
+            let mut register = |sig: i32, specific: &Arc<AtomicBool>| {
+                if let Ok(id) = signal_hook::flag::register(sig, interrupted.clone()) {
+                    ids.push(id);
+                }
+                if let Ok(id) = signal_hook::flag::register(sig, specific.clone()) {
+                    ids.push(id);
+                }
+                if let Some(ref w) = wake_write {
+                    if let Ok(clone_fd) = rustix::io::fcntl_dupfd_cloexec(w, 3) {
+                        let clone = UnixStream::from(clone_fd);
+                        if let Ok(id) = signal_hook::low_level::pipe::register(sig, clone) {
+                            ids.push(id);
+                        }
+                    }
+                }
+            };
+
+            if watch_sigint {
+                register(signal_hook::consts::SIGINT, &sigint);
+            }
+            if watch_term {
+                register(signal_hook::consts::SIGTERM, &sigterm);
+            }
+            if watch_hup {
+                register(signal_hook::consts::SIGHUP, &sighup);
+            }
+
+            Self {
+                ids,
+                interrupted,
+                sigint,
+                sigterm,
+                sighup,
+                wake_read,
+            }
+        }
+
+        fn flag(&self) -> &AtomicBool {
+            &self.interrupted
+        }
+
+        fn triggered(&self) -> bool {
+            self.interrupted.load(Ordering::Relaxed)
+        }
+
+        fn wake_stream(&self) -> Option<&UnixStream> {
+            self.wake_read.as_ref()
+        }
+
+        fn exit_code(&self) -> i32 {
+            if self.sigint.load(Ordering::Relaxed) {
+                130
+            } else if self.sigterm.load(Ordering::Relaxed) {
+                143
+            } else if self.sighup.load(Ordering::Relaxed) {
+                129
+            } else {
+                130
+            }
+        }
     }
 
     fn parse_sub<T: Parser>(verb: &str, args: &[OsString]) -> Result<Option<T>, i32> {
@@ -478,14 +590,18 @@ etctl gc [--idle [DUR]] [--force]
             return Ok(cmd_open(args));
         }
 
-        // Raw attach/observe handle Ctrl-C as a byte in raw mode; every other
-        // verb installs a clean SIGINT flag returning exit code 130.
+        // Raw attach/observe handle Ctrl-C as a byte in raw mode and install
+        // their own SIGTERM/SIGHUP (plus non-raw SIGINT) watcher for clean
+        // terminal restoration.
         if matches!(cmd, "attach" | "observe") {
             return Ok(match cmd {
                 "attach" => match parse_sub::<AttachArgs>(cmd, args) {
                     Ok(Some(a)) => {
                         let cursor = if a.tail {
-                            session_head_cursor(&a.name)
+                            let Some(head) = session_head_cursor(&a.name) else {
+                                return Ok(1);
+                            };
+                            head
                         } else {
                             a.cursor.unwrap_or(-1)
                         };
@@ -497,7 +613,10 @@ etctl gc [--idle [DUR]] [--force]
                 _ => match parse_sub::<ObserveArgs>(cmd, args) {
                     Ok(Some(a)) => {
                         let cursor = if a.tail {
-                            session_head_cursor(&a.name)
+                            let Some(head) = session_head_cursor(&a.name) else {
+                                return Ok(1);
+                            };
+                            head
                         } else {
                             a.cursor.unwrap_or(-1)
                         };
@@ -509,9 +628,13 @@ etctl gc [--idle [DUR]] [--force]
             });
         }
 
-        let (interrupted, _sig_guard) = install_interrupt_flag();
+        // Leave SIGHUP untouched for non-terminal verbs so `nohup etctl read --follow`
+        // keeps ignoring SIGHUP; TTY termios modifiers (`writeln --secret` on a TTY
+        // and `attach`/`observe`) trap SIGHUP locally to restore terminal settings.
+        let signals = SignalWatcher::install(true, true, false);
+        let interrupted = signals.flag();
         let code = match cmd {
-            "gc" => cmd_gc(args, &interrupted),
+            "gc" => cmd_gc(args, interrupted),
             "sessions" => match parse_sub::<SessionsArgs>(cmd, args) {
                 Ok(Some(_)) => cmd_sessions(),
                 Ok(None) => 0,
@@ -523,7 +646,7 @@ etctl gc [--idle [DUR]] [--force]
                 Err(code) => code,
             },
             "kill" => match parse_sub::<KillArgs>(cmd, args) {
-                Ok(Some(a)) => cmd_kill(&a.name, a.wait.unwrap_or(0.0), &interrupted),
+                Ok(Some(a)) => cmd_kill(&a.name, a.wait.unwrap_or(0.0), interrupted),
                 Ok(None) => 0,
                 Err(code) => code,
             },
@@ -534,7 +657,7 @@ etctl gc [--idle [DUR]] [--force]
                     a.strip,
                     a.follow,
                     a.timeout.unwrap_or(0.0),
-                    &interrupted,
+                    interrupted,
                 ),
                 Ok(None) => 0,
                 Err(code) => code,
@@ -545,13 +668,13 @@ etctl gc [--idle [DUR]] [--force]
                     a.follow,
                     a.cursor.unwrap_or(-1),
                     a.tail,
-                    &interrupted,
+                    interrupted,
                 ),
                 Ok(None) => 0,
                 Err(code) => code,
             },
             "wait" => match parse_sub::<WaitArgs>(cmd, args) {
-                Ok(Some(a)) => cmd_wait(&a.name, a.idle, a.timeout, &interrupted),
+                Ok(Some(a)) => cmd_wait(&a.name, a.idle, a.timeout, interrupted),
                 Ok(None) => 0,
                 Err(code) => code,
             },
@@ -559,8 +682,20 @@ etctl gc [--idle [DUR]] [--force]
                 Ok(Some(a)) => {
                     let bytes = match a.text {
                         Some(text) => text.into_bytes(),
-                        None => read_all_stdin(),
+                        None => match read_all_stdin(&signals) {
+                            Ok(data) => data,
+                            Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                                return Ok(signals.exit_code());
+                            }
+                            Err(err) => {
+                                eprintln!("etctl write: failed reading stdin: {err}");
+                                return Ok(1);
+                            }
+                        },
                     };
+                    if signals.triggered() {
+                        return Ok(signals.exit_code());
+                    }
                     cmd_write(&a.name, &bytes, false)
                 }
                 Ok(None) => 0,
@@ -568,18 +703,25 @@ etctl gc [--idle [DUR]] [--force]
             },
             "writeln" => match parse_sub::<WritelnArgs>(cmd, args) {
                 Ok(Some(a)) => {
-                    let text = if a.secret {
-                        match read_hidden_line("input (hidden): ") {
+                    let mut bytes = if a.secret {
+                        let secret_signals =
+                            SignalWatcher::install(true, true, io::stdin().is_terminal());
+                        match read_hidden_line("input (hidden): ", &secret_signals) {
                             Ok(line) => line,
+                            Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                                return Ok(secret_signals.exit_code());
+                            }
                             Err(err) => {
                                 eprintln!("etctl writeln: failed reading hidden input: {err}");
                                 return Ok(1);
                             }
                         }
                     } else {
-                        a.text.unwrap_or_default()
+                        a.text.unwrap_or_default().into_bytes()
                     };
-                    let mut bytes = text.into_bytes();
+                    if signals.triggered() {
+                        return Ok(signals.exit_code());
+                    }
                     bytes.push(b'\n');
                     cmd_write(&a.name, &bytes, a.secret)
                 }
@@ -614,7 +756,7 @@ etctl gc [--idle [DUR]] [--force]
                             return Ok(2);
                         }
                     };
-                    cmd_run(&a.name, &a.cmd, a.timeout, ovr, &interrupted)
+                    cmd_run(&a.name, &a.cmd, a.timeout, ovr, interrupted)
                 }
                 Ok(None) => 0,
                 Err(code) => code,
@@ -627,7 +769,7 @@ etctl gc [--idle [DUR]] [--force]
                     a.from_start,
                     a.exact,
                     a.cursor.unwrap_or(-1),
-                    &interrupted,
+                    interrupted,
                 ),
                 Ok(None) => 0,
                 Err(code) => code,
@@ -643,16 +785,27 @@ etctl gc [--idle [DUR]] [--force]
                 2
             }
         };
+        if signals.triggered() && code == 130 {
+            return Ok(signals.exit_code());
+        }
         Ok(code)
     }
 
     fn cmd_write(name: &str, bytes: &[u8], secret: bool) -> i32 {
         let op = if secret { CTL_WRITE_SECRET } else { CTL_WRITE };
-        if one_shot(name, op, bytes, false).is_some() {
-            0
-        } else {
-            1
+        if bytes.is_empty() {
+            return if one_shot(name, op, b"", false).is_some() {
+                0
+            } else {
+                1
+            };
         }
+        for chunk in bytes.chunks(local_ipc::MAX_FRAME) {
+            if one_shot(name, op, chunk, false).is_none() {
+                return 1;
+            }
+        }
+        0
     }
 
     fn cmd_resize(name: &str, rows: i32, cols: i32) -> i32 {
@@ -812,11 +965,13 @@ etctl gc [--idle [DUR]] [--force]
         let Ok(sessions_dir) = crate::session_store::sessions_dir() else {
             return;
         };
-        let Ok(control_dir) = local_control::control_dir_path() else {
+        if local_ipc::verify_existing_private_dir(&sessions_dir).is_err() {
             return;
-        };
-        if sessions_dir == control_dir {
-            return;
+        }
+        if let Ok(control_dir) = local_control::control_dir_path() {
+            if sessions_dir == control_dir {
+                return;
+            }
         }
         let Ok(entries) = fs::read_dir(&sessions_dir) else {
             return;
@@ -894,7 +1049,16 @@ etctl gc [--idle [DUR]] [--force]
             i += 1;
         }
 
-        if idle {
+        let control_dir = match local_control::existing_control_dir() {
+            Ok(dir) => Some(dir),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(err) => {
+                eprintln!("etctl gc: unsafe control directory ({err})");
+                return 1;
+            }
+        };
+
+        if idle && control_dir.is_some() {
             let now = local_control::now();
             for name in local_control::list_session_names() {
                 if interrupted.load(Ordering::Relaxed) {
@@ -903,7 +1067,9 @@ etctl gc [--idle [DUR]] [--force]
                 if !session_alive(&name) {
                     continue;
                 }
-                let last = session_field(&name, "lastActivity");
+                let Some(last) = session_field(&name, "lastActivity") else {
+                    continue;
+                };
                 if last <= 0 {
                     continue;
                 }
@@ -913,31 +1079,83 @@ etctl gc [--idle [DUR]] [--force]
                 }
                 if force {
                     println!("stopping idle session: {name}");
-                    cmd_kill(&name, 0.0, interrupted);
+                    cmd_kill(&name, 3.0, interrupted);
                 } else {
                     println!("ending idle session: {name}");
                     cmd_write(&name, b"\x04", false);
                     if !wait_session_gone(&name, 3.0, interrupted) {
-                        cmd_kill(&name, 0.0, interrupted);
+                        if interrupted.load(Ordering::Relaxed) {
+                            return 130;
+                        }
+                        cmd_kill(&name, 3.0, interrupted);
                     }
+                }
+                if interrupted.load(Ordering::Relaxed) {
+                    return 130;
                 }
             }
         }
 
-        if let Ok(dir) = local_control::control_dir_path() {
-            for name in local_control::list_session_names() {
-                if session_alive(&name) {
+        if let Some(dir) = control_dir {
+            let _lock = match local_ipc::lock_directory(&dir) {
+                Ok(lock) => lock,
+                Err(err) => {
+                    eprintln!("etctl gc: could not lock {}: {err}", dir.display());
+                    return 1;
+                }
+            };
+            let mut file_names: Vec<String> = fs::read_dir(&dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
+                .collect();
+            file_names.sort();
+
+            for file_name in &file_names {
+                let Some(stem) = file_name.strip_suffix(".sock") else {
+                    continue;
+                };
+                if stem.is_empty() {
                     continue;
                 }
-                let path = dir.join(format!("{name}.sock"));
+                let path = dir.join(file_name);
+                // Only unlink sockets confirmed stale (`ConnectionRefused`)
+                // under the directory lock; never unlink live listeners,
+                // symlinks, or sockets with transient/permission errors.
+                if !matches!(local_ipc::probe_socket_stale(&path), Ok(true)) {
+                    continue;
+                }
                 match fs::remove_file(&path) {
-                    Ok(()) => println!("removed dead socket: {name}"),
+                    Ok(()) => println!("removed dead socket: {stem}"),
                     Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                     Err(err) => {
                         eprintln!("etctl gc: could not remove {}: {err}", path.display());
                     }
                 }
-                remove_framing_cache(&name);
+                let framing = dir.join(format!("{stem}.framing"));
+                if fs::symlink_metadata(&framing).is_ok_and(|meta| meta.is_file()) {
+                    let _ = fs::remove_file(&framing);
+                }
+            }
+
+            // Sweep orphan `.framing` sidecars whose socket has already exited.
+            for file_name in &file_names {
+                let Some(stem) = file_name.strip_suffix(".framing") else {
+                    continue;
+                };
+                if !local_control::valid_name(stem) {
+                    continue;
+                }
+                let sock = dir.join(format!("{stem}.sock"));
+                if fs::symlink_metadata(&sock).is_ok() {
+                    continue;
+                }
+                let framing = dir.join(file_name);
+                if fs::symlink_metadata(&framing).is_ok_and(|meta| meta.is_file()) {
+                    let _ = fs::remove_file(&framing);
+                }
             }
         }
 
@@ -945,7 +1163,8 @@ etctl gc [--idle [DUR]] [--force]
         0
     }
 
-    fn emit_read(read: &ScrollbackRead, strip: bool) {
+    /// Emit scrollback output to stdout; returns `false` if stdout hit `BrokenPipe`.
+    fn emit_read(read: &ScrollbackRead, strip: bool) -> bool {
         if read.truncated {
             eprintln!("etctl: warning: cursor fell behind; output gap skipped");
         }
@@ -955,10 +1174,13 @@ etctl gc [--idle [DUR]] [--force]
             read.data.clone()
         };
         if !out.is_empty() {
-            let mut stdout = io::stdout().lock();
-            let _ = stdout.write_all(&out);
-            let _ = stdout.flush();
+            if let Err(err) = write_stdout_all(&out) {
+                if err.kind() == io::ErrorKind::BrokenPipe {
+                    return false;
+                }
+            }
         }
+        true
     }
 
     fn cmd_read(
@@ -975,6 +1197,9 @@ etctl gc [--idle [DUR]] [--force]
                 if interrupted.load(Ordering::Relaxed) {
                     return 130;
                 }
+                if stdout_broken() {
+                    return 0;
+                }
                 let Some((_, payload)) =
                     one_shot(name, CTL_READ, &encode_cursor(cursor), ever_connected)
                 else {
@@ -988,7 +1213,9 @@ etctl gc [--idle [DUR]] [--force]
                 let Some(read) = decode_read_resp(&payload) else {
                     return 1;
                 };
-                emit_read(&read, strip);
+                if !emit_read(&read, strip) || stdout_broken() {
+                    return 0;
+                }
                 cursor = read.next_cursor;
                 sleep_interruptible(Duration::from_millis(150), interrupted);
             }
@@ -1011,7 +1238,9 @@ etctl gc [--idle [DUR]] [--force]
                 };
                 cursor = read.next_cursor;
                 if !read.data.is_empty() {
-                    emit_read(&read, strip);
+                    if !emit_read(&read, strip) {
+                        return 0;
+                    }
                     got = true;
                     last_data = Instant::now();
                 } else if got && last_data.elapsed() > Duration::from_millis(300) {
@@ -1029,7 +1258,9 @@ etctl gc [--idle [DUR]] [--force]
         let Some(read) = decode_read_resp(&payload) else {
             return 1;
         };
-        emit_read(&read, strip);
+        if !emit_read(&read, strip) {
+            return 0;
+        }
         eprintln!("next-cursor: {}", read.next_cursor);
         0
     }
@@ -1056,6 +1287,9 @@ etctl gc [--idle [DUR]] [--force]
             if interrupted.load(Ordering::Relaxed) {
                 return 130;
             }
+            if follow && stdout_broken() {
+                return 0;
+            }
             let Some((_, payload)) = one_shot(name, CTL_SNIFF, &encode_cursor(cursor), false)
             else {
                 return 1;
@@ -1066,16 +1300,29 @@ etctl gc [--idle [DUR]] [--force]
             if tr.truncated && !any {
                 eprintln!("etctl: warning: sniff cursor fell behind; gap skipped");
             }
-            let mut stdout = io::stdout().lock();
-            for rec in &tr.records {
-                any = true;
-                let mark = if rec.dir == b'>' { "»" } else { "«" };
-                let _ = writeln!(stdout, "{mark} {}", escape_bytes(&rec.bytes));
+            {
+                let mut stdout = io::stdout().lock();
+                for rec in &tr.records {
+                    any = true;
+                    let mark = if rec.dir == b'>' { "»" } else { "«" };
+                    if let Err(err) = writeln!(stdout, "{mark} {}", escape_bytes(&rec.bytes)) {
+                        if err.kind() == io::ErrorKind::BrokenPipe {
+                            return 0;
+                        }
+                    }
+                }
+                if let Err(err) = stdout.flush() {
+                    if err.kind() == io::ErrorKind::BrokenPipe {
+                        return 0;
+                    }
+                }
             }
-            let _ = stdout.flush();
             cursor = tr.next_cursor;
             if !follow {
                 break;
+            }
+            if stdout_broken() {
+                return 0;
             }
             sleep_interruptible(Duration::from_millis(150), interrupted);
         }
@@ -1084,7 +1331,10 @@ etctl gc [--idle [DUR]] [--force]
     }
 
     fn cmd_wait(name: &str, idle_sec: f64, timeout_sec: f64, interrupted: &AtomicBool) -> i32 {
-        let mut cursor = session_head_cursor(name).max(0);
+        let Some(head) = session_head_cursor(name) else {
+            return 2;
+        };
+        let mut cursor = head.max(0);
         let start = Instant::now();
         let timeout = duration_from_secs(timeout_sec);
         let idle = duration_from_secs(idle_sec);
@@ -1139,14 +1389,16 @@ etctl gc [--idle [DUR]] [--force]
         } else if from_start {
             0
         } else {
-            session_head_cursor(name)
-        }
-        .max(0);
+            let Some(head) = session_head_cursor(name) else {
+                return 2;
+            };
+            head.max(0)
+        };
 
         let mut raw = Vec::new();
         let deadline = Instant::now() + duration_from_secs(timeout_sec);
         let needle = pattern.as_bytes();
-        while Instant::now() < deadline {
+        loop {
             if interrupted.load(Ordering::Relaxed) {
                 return 130;
             }
@@ -1167,14 +1419,16 @@ etctl gc [--idle [DUR]] [--force]
                 acc.windows(needle.len()).any(|w| w == needle)
             };
             if matched {
-                let mut stdout = io::stdout().lock();
-                let _ = stdout.write_all(&acc);
-                if acc.last() != Some(&b'\n') {
-                    let _ = stdout.write_all(b"\n");
+                let mut out = acc;
+                if out.last() != Some(&b'\n') {
+                    out.push(b'\n');
                 }
-                let _ = stdout.flush();
+                let _ = write_stdout_all(&out);
                 eprintln!("next-cursor: {cursor}");
                 return 0;
+            }
+            if Instant::now() >= deadline {
+                break;
             }
             sleep_interruptible(Duration::from_millis(100), interrupted);
         }
@@ -1214,6 +1468,15 @@ etctl gc [--idle [DUR]] [--force]
             }
         }
 
+        // EternalTerminal #947: on macOS `etctl attach </dev/tty`, poll() on
+        // stdin returns POLLNVAL immediately; fall back to readable tty stdout
+        // (or stderr when stdout is redirected, e.g. `| tee`).
+        let fallback_input = fallback_tty_input(&stdin);
+        let input_fd: BorrowedFd<'_> = match fallback_input.as_ref() {
+            Some(file) => file.as_fd(),
+            None => stdin.as_fd(),
+        };
+
         let winch_pending = Arc::new(AtomicBool::new(false));
         let _winch_guard = if raw && resize {
             winch_pending.store(true, Ordering::Release);
@@ -1225,14 +1488,9 @@ etctl gc [--idle [DUR]] [--force]
             SigGuard(None)
         };
 
-        let interrupted = Arc::new(AtomicBool::new(false));
-        let _int_guard = if !raw {
-            SigGuard(
-                signal_hook::flag::register(signal_hook::consts::SIGINT, interrupted.clone()).ok(),
-            )
-        } else {
-            SigGuard(None)
-        };
+        // Trap SIGTERM (and SIGHUP when in raw mode so `RawGuard::drop` restores
+        // the terminal, plus SIGINT when stdin is not raw).
+        let signals = SignalWatcher::install(!raw, true, raw);
 
         let mode = if read_only { "observe" } else { "attach" };
         let hint = if read_only {
@@ -1247,7 +1505,8 @@ etctl gc [--idle [DUR]] [--force]
         let timeout = Timespec::try_from(Duration::from_millis(100)).unwrap();
 
         let mut detached = false;
-        while !detached && !interrupted.load(Ordering::Relaxed) {
+        let mut input_open = true;
+        while !detached && !signals.triggered() {
             if winch_pending.swap(false, Ordering::AcqRel) {
                 if let Ok(ws) = tcgetwinsize(&stdin) {
                     if ws.ws_row > 0 {
@@ -1272,39 +1531,69 @@ etctl gc [--idle [DUR]] [--force]
             };
             cursor = read.next_cursor;
             if !read.data.is_empty() {
-                let mut stdout = io::stdout().lock();
-                let _ = stdout.write_all(&read.data);
-                let _ = stdout.flush();
+                if let Err(err) = write_stdout_all(&read.data) {
+                    if err.kind() == io::ErrorKind::BrokenPipe {
+                        break;
+                    }
+                }
+            }
+            if stdout_broken() {
+                break;
             }
 
-            let mut fds = [PollFd::new(&stdin, PollFlags::IN)];
-            if matches!(poll(&mut fds, Some(&timeout)), Ok(n) if n > 0)
-                && fds[0].revents().intersects(PollFlags::IN | PollFlags::HUP)
-            {
-                let mut buf = [0u8; 4096];
-                match rustix::io::read(&stdin, &mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        let mut k = 0usize;
-                        while k < n && buf[k] != DETACH && !(read_only && buf[k] == INTR) {
-                            k += 1;
+            if input_open {
+                let mut fds = Vec::with_capacity(2);
+                fds.push(PollFd::new(&input_fd, PollFlags::IN));
+                if let Some(wake) = signals.wake_stream() {
+                    fds.push(PollFd::new(wake, PollFlags::IN));
+                }
+                if matches!(poll(&mut fds, Some(&timeout)), Ok(n) if n > 0) {
+                    if signals.triggered() {
+                        break;
+                    }
+                    let revents = fds[0].revents();
+                    if revents.intersects(PollFlags::NVAL | PollFlags::ERR) {
+                        // Avoid a 100% CPU spin on an unpollable/closed stdin;
+                        // if we were in raw mode with no pollable input fd,
+                        // restore canonical mode immediately so Ctrl-C works.
+                        if raw {
+                            drop(raw_guard);
+                            return 1;
                         }
-                        if k > 0 && !read_only {
-                            let _ = cmd_write(name, &buf[..k], false);
-                        }
-                        if k < n {
-                            detached = true;
-                            eprint!("\r\n[detached]\r\n");
+                        input_open = false;
+                        sleep_interruptible(Duration::from_millis(100), signals.flag());
+                    } else if revents.intersects(PollFlags::IN | PollFlags::HUP) {
+                        let mut buf = [0u8; 4096];
+                        match rustix::io::read(input_fd, &mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                let mut k = 0usize;
+                                while k < n && buf[k] != DETACH && !(read_only && buf[k] == INTR) {
+                                    k += 1;
+                                }
+                                if k > 0 && !read_only {
+                                    let _ = cmd_write(name, &buf[..k], false);
+                                }
+                                if k < n {
+                                    detached = true;
+                                    eprint!("\r\n[detached]\r\n");
+                                }
+                            }
+                            Err(rustix::io::Errno::INTR | rustix::io::Errno::AGAIN) => {}
+                            Err(_) => break,
                         }
                     }
-                    Err(rustix::io::Errno::INTR | rustix::io::Errno::AGAIN) => {}
-                    Err(_) => break,
                 }
+            } else if let Some(wake) = signals.wake_stream() {
+                let mut fds = [PollFd::new(wake, PollFlags::IN)];
+                let _ = poll(&mut fds, Some(&timeout));
+            } else {
+                sleep_interruptible(Duration::from_millis(100), signals.flag());
             }
         }
         drop(raw_guard);
-        if interrupted.load(Ordering::Relaxed) {
-            130
+        if signals.triggered() {
+            signals.exit_code()
         } else {
             0
         }
@@ -1339,12 +1628,20 @@ etctl gc [--idle [DUR]] [--force]
             if let Some(a) = args[i].to_str() {
                 if a == "--ctl-socket" && i + 1 < args.len() {
                     if let Some(val) = args[i + 1].to_str() {
-                        check_target = val.to_owned();
+                        check_target = if val.contains('/') {
+                            val.to_owned()
+                        } else {
+                            format!("./{val}")
+                        };
                     }
                     i += 2;
                     continue;
                 } else if let Some(val) = a.strip_prefix("--ctl-socket=") {
-                    check_target = val.to_owned();
+                    check_target = if val.contains('/') {
+                        val.to_owned()
+                    } else {
+                        format!("./{val}")
+                    };
                 } else if a == "--ctl" {
                     skip[i] = true;
                 } else if a == "--name" && i + 1 < args.len() {
@@ -1375,8 +1672,7 @@ etctl gc [--idle [DUR]] [--force]
                 .get("host")
                 .cloned()
                 .unwrap_or_default();
-            let looks_like_dest = requested_dest.contains('@') || requested_dest.contains('.');
-            if looks_like_dest
+            if !requested_dest.is_empty()
                 && !existing_host.is_empty()
                 && host_part(&requested_dest) != host_part(&existing_host)
             {
@@ -1413,7 +1709,7 @@ etctl gc [--idle [DUR]] [--force]
         remove_framing_cache(name);
 
         let mut setup_command =
-            format!("set +o histexpand 2>/dev/null; export ETCTL_SESSION='{name}'");
+            format!("command set +o histexpand 2>/dev/null; export ETCTL_SESSION='{name}'");
         if !user_command.is_empty() {
             setup_command.push_str("; ");
             setup_command.push_str(&user_command);
@@ -1443,13 +1739,84 @@ etctl gc [--idle [DUR]] [--force]
         }
     }
 
-    fn read_all_stdin() -> Vec<u8> {
-        let mut data = Vec::new();
-        let _ = io::stdin().read_to_end(&mut data);
-        data
+    fn fallback_tty_input(stdin: &io::Stdin) -> Option<fs::File> {
+        if crate::client_terminal_loop::probe_stdin_poll_fallback(
+            stdin.as_fd(),
+            io::stdout().as_fd(),
+        ) {
+            return rustix::io::dup(io::stdout()).ok().map(fs::File::from);
+        }
+        if crate::client_terminal_loop::probe_stdin_poll_fallback(
+            stdin.as_fd(),
+            io::stderr().as_fd(),
+        ) {
+            return rustix::io::dup(io::stderr()).ok().map(fs::File::from);
+        }
+        None
     }
 
-    fn read_hidden_line(prompt: &str) -> io::Result<String> {
+    fn poll_stdin_ready(
+        input_fd: BorrowedFd<'_>,
+        signals: &SignalWatcher,
+    ) -> io::Result<PollFlags> {
+        loop {
+            if signals.triggered() {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "interrupted"));
+            }
+            let mut fds = Vec::with_capacity(2);
+            fds.push(PollFd::new(&input_fd, PollFlags::IN));
+            if let Some(wake) = signals.wake_stream() {
+                fds.push(PollFd::new(wake, PollFlags::IN));
+            }
+            match poll(&mut fds, None) {
+                Ok(_) => {
+                    if signals.triggered() {
+                        return Err(io::Error::new(io::ErrorKind::Interrupted, "interrupted"));
+                    }
+                    let revents = fds[0].revents();
+                    if revents.intersects(PollFlags::NVAL) {
+                        return Err(io::Error::from_raw_os_error(
+                            rustix::io::Errno::BADF.raw_os_error(),
+                        ));
+                    }
+                    if revents.intersects(PollFlags::ERR) {
+                        return Err(io::Error::other("stdin I/O error"));
+                    }
+                    if revents.intersects(PollFlags::IN | PollFlags::HUP) {
+                        return Ok(revents);
+                    }
+                }
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+
+    fn read_all_stdin(signals: &SignalWatcher) -> io::Result<Vec<u8>> {
+        let stdin = io::stdin();
+        let fallback_input = fallback_tty_input(&stdin);
+        let input_fd: BorrowedFd<'_> = match fallback_input.as_ref() {
+            Some(file) => file.as_fd(),
+            None => stdin.as_fd(),
+        };
+        let mut data = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            poll_stdin_ready(input_fd, signals)?;
+            match rustix::io::read(input_fd, &mut buf) {
+                Ok(0) => break,
+                Ok(n) => data.extend_from_slice(&buf[..n]),
+                Err(rustix::io::Errno::INTR | rustix::io::Errno::AGAIN) => continue,
+                Err(err) => return Err(err.into()),
+            }
+        }
+        if signals.triggered() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "interrupted"));
+        }
+        Ok(data)
+    }
+
+    fn read_hidden_line(prompt: &str, signals: &SignalWatcher) -> io::Result<Vec<u8>> {
         let stdin = io::stdin();
         let is_tty = stdin.is_terminal();
 
@@ -1478,13 +1845,54 @@ etctl gc [--idle [DUR]] [--force]
             }
         }
 
-        let mut line = String::new();
-        stdin.read_line(&mut line)?;
+        let fallback_input = if is_tty {
+            fallback_tty_input(&stdin)
+        } else {
+            None
+        };
+        let input_fd: BorrowedFd<'_> = match fallback_input.as_ref() {
+            Some(file) => file.as_fd(),
+            None => stdin.as_fd(),
+        };
+
+        let mut line = Vec::new();
+        let mut saw_any = false;
+        let mut byte = [0u8; 1];
+        let result: io::Result<()> = loop {
+            if let Err(err) = poll_stdin_ready(input_fd, signals) {
+                break Err(err);
+            }
+            match rustix::io::read(input_fd, &mut byte) {
+                Ok(0) => {
+                    if !saw_any {
+                        break Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "no input received",
+                        ));
+                    }
+                    break Ok(());
+                }
+                Ok(_) => {
+                    saw_any = true;
+                    if byte[0] == b'\n' {
+                        break Ok(());
+                    }
+                    line.push(byte[0]);
+                }
+                Err(rustix::io::Errno::INTR | rustix::io::Errno::AGAIN) => continue,
+                Err(err) => break Err(err.into()),
+            }
+        };
+
         drop(guard);
         if is_tty {
             eprintln!();
         }
-        while line.ends_with(['\n', '\r']) {
+        result?;
+        if signals.triggered() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "interrupted"));
+        }
+        while line.last().is_some_and(|b| matches!(b, b'\n' | b'\r')) {
             line.pop();
         }
         Ok(line)

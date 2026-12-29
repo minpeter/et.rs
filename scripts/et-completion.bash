@@ -114,8 +114,13 @@ _etctl() {
             COMPREPLY=($(compgen -W "auto osc133 mark" -- "$cur"))
             return
             ;;
-        --cursor|--timeout|--idle|--wait)
+        --cursor|--timeout)
             return
+            ;;
+        --idle)
+            if [[ "$cmd" == "wait" ]]; then
+                return
+            fi
             ;;
     esac
 
@@ -154,7 +159,7 @@ _etctl() {
     if [[ "$cur" == -* ]]; then
         case "$cmd" in
             kill)
-                COMPREPLY=($(compgen -W "--wait -h --help" -- "$cur"))
+                COMPREPLY=($(compgen -W "--wait --wait= -h --help" -- "$cur"))
                 ;;
             read)
                 COMPREPLY=($(compgen -W "--cursor --strip --follow --timeout -h --help" -- "$cur"))
@@ -184,7 +189,49 @@ _etctl() {
         return
     fi
 
-    if (( cword == 2 )); then
+    # Count non-flag positional words before `cword` so flags like
+    # `etctl read --strip <TAB>` and `etctl kill --wait=5 <TAB>` still complete
+    # the session name (including when bash splits `--opt=val` on `=`).
+    local pos=0 idx=2 word
+    while (( idx < cword )); do
+        word="${words[idx]}"
+        case "$word" in
+            --*=*)
+                (( idx += 1 ))
+                continue
+                ;;
+            --cursor|--timeout|--framing)
+                if (( idx + 1 < cword )) && [[ "${words[idx + 1]}" == "=" ]]; then
+                    (( idx += 3 ))
+                else
+                    (( idx += 2 ))
+                fi
+                continue
+                ;;
+            --idle)
+                if (( idx + 1 < cword )) && [[ "${words[idx + 1]}" == "=" ]]; then
+                    (( idx += 3 ))
+                elif [[ "$cmd" == "wait" ]]; then
+                    (( idx += 2 ))
+                else
+                    (( idx += 1 ))
+                fi
+                continue
+                ;;
+            -*)
+                if (( idx + 1 < cword )) && [[ "${words[idx + 1]}" == "=" ]]; then
+                    (( idx += 3 ))
+                else
+                    (( idx += 1 ))
+                fi
+                continue
+                ;;
+        esac
+        (( pos += 1 ))
+        (( idx += 1 ))
+    done
+
+    if (( pos == 0 )); then
         COMPREPLY=($(compgen -W "$(_et_control_sessions)" -- "$cur"))
         return
     fi

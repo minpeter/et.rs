@@ -148,6 +148,15 @@ pub fn control_dir_path() -> io::Result<PathBuf> {
     Ok(PathBuf::from(home).join(".et").join("control"))
 }
 
+pub fn existing_control_dir() -> io::Result<PathBuf> {
+    let directory = control_dir_path()?;
+    if let Some(root) = directory.parent() {
+        crate::local_ipc::verify_existing_private_dir(root)?;
+    }
+    crate::local_ipc::verify_existing_private_dir(&directory)?;
+    Ok(directory)
+}
+
 pub fn control_dir() -> io::Result<PathBuf> {
     let directory = control_dir_path()?;
     if let Some(root) = directory.parent() {
@@ -158,7 +167,7 @@ pub fn control_dir() -> io::Result<PathBuf> {
 }
 
 pub fn list_session_names() -> Vec<String> {
-    let Ok(directory) = control_dir_path() else {
+    let Ok(directory) = existing_control_dir() else {
         return Vec::new();
     };
     let Ok(entries) = std::fs::read_dir(&directory) else {
@@ -171,7 +180,7 @@ pub fn list_session_names() -> Vec<String> {
             continue;
         };
         if let Some(stem) = name.strip_suffix(".sock") {
-            if !stem.is_empty() {
+            if valid_name(stem) {
                 names.push(stem.to_owned());
             }
         }
@@ -184,7 +193,11 @@ pub fn read_tombstone(name: &str) -> Option<String> {
     if !valid_name(name) {
         return None;
     }
-    let path = control_dir_path().ok()?.join(format!("{name}.gone"));
+    let path = existing_control_dir().ok()?.join(format!("{name}.gone"));
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
     let contents = std::fs::read_to_string(path).ok()?;
     let line = contents.lines().next()?;
     let (when_raw, reason) = line.split_once(' ')?;

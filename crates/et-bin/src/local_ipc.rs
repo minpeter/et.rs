@@ -16,6 +16,36 @@ pub fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
+pub fn verify_existing_private_dir(path: &Path) -> io::Result<()> {
+    // Permit root-managed aliases such as Darwin's /tmp -> /private/tmp,
+    // but never trust IPC through a user-controlled symlink ancestor.
+    for ancestor in path
+        .ancestors()
+        .skip(1)
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        if let Ok(metadata) = fs::symlink_metadata(ancestor) {
+            if metadata.file_type().is_symlink() && metadata.uid() != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "unsafe IPC directory ancestor",
+                ));
+            }
+        }
+    }
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_dir()
+        || metadata.uid() != rustix::process::geteuid().as_raw()
+        || metadata.mode() & 0o077 != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "local IPC directory must be owned by this user and mode 0700",
+        ));
+    }
+    Ok(())
+}
+
 pub fn private_dir(path: &Path) -> io::Result<()> {
     // Permit root-managed aliases such as Darwin's /tmp -> /private/tmp,
     // but never create IPC through a user-controlled symlink ancestor.
@@ -50,17 +80,7 @@ pub fn private_dir(path: &Path) -> io::Result<()> {
         Err(error) => return Err(error),
         Ok(_) => {}
     }
-    let metadata = fs::symlink_metadata(path)?;
-    if !metadata.is_dir()
-        || metadata.uid() != rustix::process::geteuid().as_raw()
-        || metadata.mode() & 0o077 != 0
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "local IPC directory must be owned by this user and mode 0700",
-        ));
-    }
-    Ok(())
+    verify_existing_private_dir(path)
 }
 
 /// Stable advisory lock shared by bind/stale replacement and listener cleanup.
@@ -103,6 +123,27 @@ fn connect_bounded(path: &Path) -> io::Result<UnixStream> {
     let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
     socket.connect_timeout(&socket2::SockAddr::unix(path)?, TIMEOUT)?;
     Ok(socket.into())
+}
+
+/// Probe whether an existing Unix socket path is confirmed stale (`ECONNREFUSED`).
+///
+/// Returns `Ok(true)` only for a real same-user socket whose connect fails with
+/// `ConnectionRefused`; returns `Ok(false)` when a listener accepts, and `Err`
+/// for non-sockets, foreign-owned entries, or transient/permission errors so
+/// callers never unlink live or unsafe paths.
+pub fn probe_socket_stale(path: &Path) -> io::Result<bool> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_socket() || metadata.uid() != rustix::process::geteuid().as_raw() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "unsafe existing IPC path",
+        ));
+    }
+    match connect_bounded(path) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => Ok(true),
+        Err(error) => Err(error),
+    }
 }
 
 pub fn authorized(socket: &UnixStream) -> io::Result<bool> {

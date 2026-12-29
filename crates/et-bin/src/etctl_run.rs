@@ -6,7 +6,7 @@
 //! #931's slow-start detection / continuation-guard fixes.
 
 use std::fs;
-use std::io::{self, Write};
+use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,7 +18,7 @@ use crate::etctl_osc133;
 use crate::etctl_run_guard::{self, Evidence};
 use crate::etctl_wire::{
     decode_read_resp, duration_from_secs, encode_cursor, one_shot, session_head_cursor,
-    sleep_interruptible, CTL_READ, CTL_WRITE,
+    session_info, sleep_interruptible, write_stdout_all, CTL_READ, CTL_WRITE,
 };
 use crate::local_control;
 
@@ -46,7 +46,7 @@ pub fn framing_cache_path(name: &str) -> Option<PathBuf> {
         return None;
     }
     Some(
-        local_control::control_dir_path()
+        local_control::existing_control_dir()
             .ok()?
             .join(format!("{name}.framing")),
     )
@@ -54,6 +54,10 @@ pub fn framing_cache_path(name: &str) -> Option<PathBuf> {
 
 fn read_framing_cache(name: &str) -> Option<RunProfile> {
     let path = framing_cache_path(name)?;
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
     let contents = fs::read_to_string(path).ok()?;
     let mut parts = contents.split_whitespace();
     let b: i32 = parts.next()?.parse().ok()?;
@@ -70,12 +74,13 @@ fn read_framing_cache(name: &str) -> Option<RunProfile> {
 }
 
 fn write_framing_cache(name: &str, prof: RunProfile) {
-    let Some(path) = framing_cache_path(name) else {
-        return;
-    };
-    if local_control::control_dir().is_err() {
+    if !local_control::valid_name(name) {
         return;
     }
+    let Ok(dir) = local_control::control_dir() else {
+        return;
+    };
+    let path = dir.join(format!("{name}.framing"));
     let _ = fs::remove_file(&path);
     if let Ok(mut file) = fs::OpenOptions::new()
         .create_new(true)
@@ -95,7 +100,9 @@ fn write_framing_cache(name: &str, prof: RunProfile) {
 
 pub fn remove_framing_cache(name: &str) {
     if let Some(path) = framing_cache_path(name) {
-        let _ = fs::remove_file(path);
+        if fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
+            let _ = fs::remove_file(path);
+        }
     }
 }
 
@@ -130,31 +137,29 @@ fn read_scroll<F>(
     timeout_sec: f64,
     interrupted: &AtomicBool,
     mut stop: F,
-) -> Vec<u8>
+) -> Option<Vec<u8>>
 where
     F: FnMut(&[u8], bool) -> bool,
 {
     let mut cursor = start_cursor.max(0);
     let mut acc = Vec::new();
     let deadline = Instant::now() + duration_from_secs(timeout_sec);
-    while Instant::now() < deadline && !interrupted.load(Ordering::Relaxed) {
-        let Some((_, payload)) = one_shot(name, CTL_READ, &encode_cursor(cursor), false) else {
-            break;
-        };
-        let Some(read) = decode_read_resp(&payload) else {
-            break;
-        };
+    loop {
+        if interrupted.load(Ordering::Relaxed) {
+            return Some(acc);
+        }
+        let (_, payload) = one_shot(name, CTL_READ, &encode_cursor(cursor), false)?;
+        let read = decode_read_resp(&payload)?;
         let grew = read.next_cursor != cursor;
         cursor = read.next_cursor;
         acc.extend_from_slice(&read.data);
-        if stop(&acc, grew) {
-            break;
+        if stop(&acc, grew) || Instant::now() >= deadline {
+            return Some(acc);
         }
         if !grew {
             sleep_interruptible(Duration::from_millis(40), interrupted);
         }
     }
-    acc
 }
 
 fn probe_read(
@@ -163,10 +168,10 @@ fn probe_read(
     sentinel: &str,
     timeout_sec: f64,
     interrupted: &AtomicBool,
-) -> Vec<u8> {
-    let start = session_head_cursor(name);
+) -> Option<Vec<u8>> {
+    let start = session_head_cursor(name)?;
     if !write_bytes(name, framed) {
-        return Vec::new();
+        return None;
     }
     let sentinel_bytes = sentinel.as_bytes();
     let mut saw_d = false;
@@ -174,7 +179,12 @@ fn probe_read(
     let mut until = Instant::now();
     read_scroll(name, start, timeout_sec, interrupted, |acc, _| {
         let now = Instant::now();
-        if !saw_d && etctl_osc133::contains_mark(acc, b'D') {
+        // Wait until an OSC 133 `D` mark appears *after* the sentinel so a
+        // stale `D` from a prior command cannot truncate the probe response.
+        if !saw_d
+            && find_subslice(acc, sentinel_bytes)
+                .is_some_and(|pos| etctl_osc133::find_mark(acc, pos, b'D').is_some())
+        {
             saw_d = true;
             until = now + Duration::from_millis(400);
         }
@@ -206,7 +216,11 @@ fn count_non_overlapping(haystack: &[u8], needle: &[u8]) -> usize {
     count
 }
 
-fn read_connect_handshake(name: &str, timeout_sec: f64, interrupted: &AtomicBool) -> Vec<u8> {
+fn read_connect_handshake(
+    name: &str,
+    timeout_sec: f64,
+    interrupted: &AtomicBool,
+) -> Option<Vec<u8>> {
     let marker = Regex::new(r"ETCTL_EC=[0-9]*[\r\n]").expect("valid static regex");
     let mut saw_marker = false;
     let mut beat_end = Instant::now();
@@ -228,13 +242,13 @@ fn detect_framing(
     timeout_sec: f64,
     handshake_wait_sec: f64,
     interrupted: &AtomicBool,
-) -> (RunProfile, bool) {
+) -> Option<(RunProfile, bool)> {
     let answer = Regex::new(r"ETCTL_EC=[0-9]*[\r\n]").expect("valid static regex");
     let answer_digit = Regex::new(r"ETCTL_EC=[0-9]").expect("valid static regex");
 
     // Primary: deduce everything from the connect handshake already in scrollback.
     {
-        let mut acc = read_connect_handshake(name, timeout_sec, interrupted);
+        let mut acc = read_connect_handshake(name, timeout_sec, interrupted)?;
         // #931: The preamble's echo without its answer means the shell is still
         // starting (a slow rc file). Wait for the answer rather than typing a probe.
         if !answer.is_match(&acc)
@@ -242,35 +256,36 @@ fn detect_framing(
             && handshake_wait_sec > timeout_sec
             && !interrupted.load(Ordering::Relaxed)
         {
-            acc = read_connect_handshake(name, handshake_wait_sec, interrupted);
+            acc = read_connect_handshake(name, handshake_wait_sec, interrupted)?;
         }
         if answer.is_match(&acc) {
-            return (
+            return Some((
                 RunProfile {
                     uses_status_var: answer_digit.is_match(&acc),
                     bracket: find_subslice(&acc, b"\x1b[?2004").is_some(),
                     osc_read: etctl_osc133::contains_mark(&acc, b'D'),
                 },
                 true,
-            );
+            ));
         }
     }
 
     if interrupted.load(Ordering::Relaxed) {
-        return (RunProfile::default(), false);
+        return Some((RunProfile::default(), false));
     }
 
-    // Fallback: no connect marker. Defang `!` history expansion and send one probe.
-    let _ = write_bytes(name, b"set +o histexpand 2>/dev/null\n");
+    // Fallback: no connect marker. Use POSIX `command set` so shells like dash
+    // (where `set` is a special builtin that aborts the line on unsupported
+    // options) still execute the probe `echo` on the same line.
     let sentinel = format!("ETCTL_OSCPROBE_{}", random_hex_tag());
-    let probe_cmd = format!("echo \"{sentinel}=$status\"\n");
+    let probe_cmd = format!("command set +o histexpand 2>/dev/null; echo \"{sentinel}=$status\"\n");
     let acc = probe_read(
         name,
         probe_cmd.as_bytes(),
         &sentinel,
         timeout_sec,
         interrupted,
-    );
+    )?;
     let answered = Regex::new(&format!(r"{sentinel}=[0-9]*[\r\n]")).expect("valid regex");
     let digit = Regex::new(&format!(r"{sentinel}=[0-9]")).expect("valid regex");
     let prof = RunProfile {
@@ -279,7 +294,7 @@ fn detect_framing(
         osc_read: etctl_osc133::contains_mark(&acc, b'D'),
     };
     let conclusive = answered.is_match(&acc);
-    (prof, conclusive)
+    Some((prof, conclusive))
 }
 
 fn snapshot_prompt(
@@ -288,14 +303,8 @@ fn snapshot_prompt(
     quiet_ms: u64,
     await_activity: bool,
     interrupted: &AtomicBool,
-) -> PromptSnapshot {
-    let head = session_head_cursor(name);
-    if head < 0 {
-        return PromptSnapshot {
-            cursor: 0,
-            paste_on: true,
-        };
-    }
+) -> Option<PromptSnapshot> {
+    let head = session_head_cursor(name)?;
     let mut cursor = if head > 8192 { head - 8192 } else { 0 };
     let mut tail = Vec::new();
     let mut seeded = false;
@@ -307,12 +316,8 @@ fn snapshot_prompt(
         if interrupted.load(Ordering::Relaxed) {
             break;
         }
-        let Some((_, payload)) = one_shot(name, CTL_READ, &encode_cursor(cursor), false) else {
-            break;
-        };
-        let Some(read) = decode_read_resp(&payload) else {
-            break;
-        };
+        let (_, payload) = one_shot(name, CTL_READ, &encode_cursor(cursor), false)?;
+        let read = decode_read_resp(&payload)?;
         let grew = read.next_cursor != cursor;
         cursor = read.next_cursor;
         tail.extend_from_slice(&read.data);
@@ -338,7 +343,7 @@ fn snapshot_prompt(
         (Some(on_pos), Some(off_pos)) => on_pos > off_pos,
         (None, Some(_)) => false,
     };
-    PromptSnapshot { cursor, paste_on }
+    Some(PromptSnapshot { cursor, paste_on })
 }
 
 /// Run a command in a control session, writing its verbatim output to stdout
@@ -369,7 +374,11 @@ pub fn cmd_run(
             if let Some(cached) = read_framing_cache(name) {
                 cached
             } else {
-                let (detected, conclusive) = detect_framing(name, 3.0, timeout_sec, interrupted);
+                let Some((detected, conclusive)) =
+                    detect_framing(name, 3.0, timeout_sec, interrupted)
+                else {
+                    return 2;
+                };
                 if interrupted.load(Ordering::Relaxed) {
                     return 130;
                 }
@@ -382,7 +391,9 @@ pub fn cmd_run(
     };
 
     let osc_read = prof.osc_read;
-    let snap = snapshot_prompt(name, 2.0, 60, false, interrupted);
+    let Some(snap) = snapshot_prompt(name, 2.0, 60, false, interrupted) else {
+        return 2;
+    };
     if interrupted.load(Ordering::Relaxed) {
         return 130;
     }
@@ -420,12 +431,12 @@ pub fn cmd_run(
         Regex::new(&format!(r"(?:[\r\n]|\x07|\x1b\\){mark}\r?\n")).expect("valid marker regex");
 
     let mut acc = Vec::new();
-    let typed_at = Instant::now();
+    let mut typed_at = Instant::now();
     let deadline = typed_at + duration_from_secs(timeout_sec);
     let mut accepted = false;
     let mut last_data_at = typed_at;
 
-    while Instant::now() < deadline {
+    loop {
         if interrupted.load(Ordering::Relaxed) {
             return 130;
         }
@@ -471,9 +482,7 @@ pub fn cmd_run(
         };
 
         if let Some((body, code)) = extracted {
-            let mut stdout = io::stdout().lock();
-            let _ = stdout.write_all(&body);
-            let _ = stdout.flush();
+            let _ = write_stdout_all(&body);
             return code;
         }
 
@@ -498,13 +507,26 @@ pub fn cmd_run(
                 osc_read,
             };
             if etctl_run_guard::should_declare_parked(&ev) {
-                let _ = write_bytes(name, b"\x03");
-                let _ = snapshot_prompt(name, 2.0, 200, true, interrupted);
-                eprintln!(
-                    "etctl: command looks incomplete (shell parked on a continuation prompt); aborted"
-                );
-                return 125;
+                // While the ET transport is disconnected/reconnecting, the
+                // remote shell is not parked on a continuation prompt — let ET
+                // ride out the disconnect until the command timeout.
+                let disconnected = session_info(name)
+                    .get("connected")
+                    .is_some_and(|v| v == "0");
+                if disconnected {
+                    typed_at = now;
+                } else {
+                    let _ = write_bytes(name, b"\x03");
+                    let _ = snapshot_prompt(name, 2.0, 200, true, interrupted);
+                    eprintln!(
+                        "etctl: command looks incomplete (shell parked on a continuation prompt); aborted"
+                    );
+                    return 125;
+                }
             }
+        }
+        if Instant::now() >= deadline {
+            break;
         }
         sleep_interruptible(Duration::from_millis(80), interrupted);
     }

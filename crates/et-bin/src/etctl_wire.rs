@@ -8,12 +8,18 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use rustix::event::{poll, PollFd, PollFlags, Timespec};
+
 use crate::local_control;
 use crate::local_ipc;
+
+/// Maximum accepted timeout/wait duration (10 years), preventing panics in
+/// `Duration::from_secs_f64` and `Instant::now() + dur`.
+pub const MAX_TIMEOUT_SECS: f64 = 315_360_000.0;
 
 pub const CTL_WRITE: u8 = 1;
 pub const CTL_RESIZE: u8 = 2;
@@ -96,13 +102,13 @@ pub fn decode_transcript_resp(payload: &[u8]) -> Option<TranscriptRead> {
 }
 
 /// Resolve a session name (`work` -> `~/.et/control/work.sock`) or explicit socket path.
+///
+/// Bare session names never probe CWD so a stray `./<name>` socket cannot shadow
+/// `~/.et/control/<name>.sock`; pass an explicit path containing `/` (e.g. `./foo.sock`)
+/// to target a custom socket path.
 pub fn resolve_socket_path(name_or_path: &str) -> io::Result<PathBuf> {
-    let candidate = Path::new(name_or_path);
-    if fs::metadata(candidate).is_ok_and(|meta| meta.file_type().is_socket()) {
-        return Ok(candidate.to_path_buf());
-    }
     if name_or_path.contains('/') {
-        return Ok(candidate.to_path_buf());
+        return Ok(PathBuf::from(name_or_path));
     }
     if !local_control::valid_name(name_or_path) {
         return Err(io::Error::new(
@@ -110,7 +116,7 @@ pub fn resolve_socket_path(name_or_path: &str) -> io::Result<PathBuf> {
             format!("invalid control session name '{name_or_path}'"),
         ));
     }
-    Ok(local_control::control_dir_path()?.join(format!("{name_or_path}.sock")))
+    Ok(local_control::existing_control_dir()?.join(format!("{name_or_path}.sock")))
 }
 
 /// Connect to a control socket with a bounded timeout and verify same-user peer credentials.
@@ -232,30 +238,61 @@ pub fn session_info(name: &str) -> BTreeMap<String, String> {
     map
 }
 
-pub fn session_field(name: &str, key: &str) -> i64 {
-    let Some((_, payload)) = one_shot(name, CTL_INFO, b"", false) else {
-        return -1;
-    };
+pub fn session_field(name: &str, key: &str) -> Option<i64> {
+    let (_, payload) = one_shot(name, CTL_INFO, b"", false)?;
     let prefix = format!("{key}=");
     let text = String::from_utf8_lossy(&payload);
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix(&prefix) {
-            return rest.trim().parse::<i64>().unwrap_or(-1);
+            return rest.trim().parse::<i64>().ok();
         }
     }
-    -1
+    None
 }
 
-pub fn session_head_cursor(name: &str) -> i64 {
+pub fn session_head_cursor(name: &str) -> Option<i64> {
     session_field(name, "headCursor")
+}
+
+pub fn parse_non_negative_secs(raw: &str) -> Result<f64, String> {
+    let secs: f64 = raw
+        .parse()
+        .map_err(|_| format!("invalid duration in seconds '{raw}'"))?;
+    if !secs.is_finite() || !(0.0..=MAX_TIMEOUT_SECS).contains(&secs) {
+        return Err(format!(
+            "seconds must be a finite number between 0 and {MAX_TIMEOUT_SECS:.0} (got '{raw}')"
+        ));
+    }
+    Ok(secs)
 }
 
 pub fn duration_from_secs(secs: f64) -> Duration {
     if secs.is_finite() && secs > 0.0 {
-        Duration::from_secs_f64(secs)
+        Duration::from_secs_f64(secs.min(MAX_TIMEOUT_SECS))
     } else {
         Duration::ZERO
     }
+}
+
+/// True when stdout's downstream consumer (e.g. a pipe reader like `head`) has closed.
+///
+/// Requests `PollFlags::OUT` (not `empty()`) because macOS/XNU `poll()` only
+/// registers a kevent for non-zero event masks and would otherwise omit `HUP`/`ERR`.
+pub fn stdout_broken() -> bool {
+    let stdout = io::stdout();
+    let mut fds = [PollFd::new(&stdout, PollFlags::OUT)];
+    let zero = Timespec::default();
+    match poll(&mut fds, Some(&zero)) {
+        Ok(n) if n > 0 => fds[0].revents().intersects(PollFlags::ERR | PollFlags::HUP),
+        _ => false,
+    }
+}
+
+/// Write `bytes` to stdout and flush, preserving `BrokenPipe` for callers.
+pub fn write_stdout_all(bytes: &[u8]) -> io::Result<()> {
+    let mut stdout = io::stdout().lock();
+    stdout.write_all(bytes)?;
+    stdout.flush()
 }
 
 pub fn sleep_interruptible(total: Duration, interrupted: &AtomicBool) {
@@ -267,5 +304,28 @@ pub fn sleep_interruptible(total: Duration, interrupted: &AtomicBool) {
         }
         let step = (deadline - now).min(Duration::from_millis(25));
         std::thread::sleep(step);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeout_parser_rejects_non_finite_negative_and_huge_values() {
+        assert_eq!(parse_non_negative_secs("0"), Ok(0.0));
+        assert_eq!(parse_non_negative_secs("12.5"), Ok(12.5));
+        assert!(parse_non_negative_secs("-1").is_err());
+        assert!(parse_non_negative_secs("inf").is_err());
+        assert!(parse_non_negative_secs("nan").is_err());
+        assert!(parse_non_negative_secs("1e20").is_err());
+        assert!(parse_non_negative_secs("1e300").is_err());
+        // Defense in depth: direct conversion never panics.
+        assert_eq!(duration_from_secs(f64::INFINITY), Duration::ZERO);
+        assert_eq!(duration_from_secs(f64::NAN), Duration::ZERO);
+        assert_eq!(
+            duration_from_secs(1e300),
+            Duration::from_secs_f64(MAX_TIMEOUT_SECS)
+        );
     }
 }

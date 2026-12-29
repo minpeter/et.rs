@@ -1,0 +1,13 @@
+#!/bin/sh
+# VS Code / Cursor Remote-SSH stand-in. Close the remote session on client
+# hangup, and drop it if the client stays disconnected for more than one week.
+# Prefer `et` on PATH; fall back to the sibling binary for GUI hosts whose PATH
+# omits /opt/homebrew/bin or /usr/local/bin.
+if command -v et >/dev/null 2>&1; then
+    exec et --close-on-hangup --disconnect-timeout=10080 "$@"
+fi
+case "$0" in
+    */*) dir="${0%/*}" ;;
+    *) dir=. ;;
+esac
+exec "${dir:-/}/et" --close-on-hangup --disconnect-timeout=10080 "$@"

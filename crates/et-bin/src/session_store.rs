@@ -338,7 +338,7 @@ pub fn kill(
     }
 }
 
-fn list() -> Result<Vec<SavedSession>, String> {
+pub(crate) fn list() -> Result<Vec<SavedSession>, String> {
     let directory = sessions_dir()?;
     if !directory.exists() {
         return Ok(Vec::new());
@@ -426,7 +426,7 @@ fn printable_field(value: &str) -> bool {
     !value.is_empty() && !value.contains(['\r', '\n'])
 }
 
-fn load(name: &str) -> Result<SavedSession, String> {
+pub(crate) fn load(name: &str) -> Result<SavedSession, String> {
     if !valid_name(name) {
         return Err("session name is invalid".to_owned());
     }
@@ -504,7 +504,7 @@ fn home_dir() -> Result<PathBuf, String> {
     Err("could not determine the user home directory".to_owned())
 }
 
-fn sessions_dir() -> Result<PathBuf, String> {
+pub(crate) fn sessions_dir() -> Result<PathBuf, String> {
     Ok(home_dir()?.join(".et").join("sessions"))
 }
 

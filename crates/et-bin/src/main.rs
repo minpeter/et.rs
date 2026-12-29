@@ -4,14 +4,15 @@
 //!
 //! One compiled binary serves every EternalTerminal role:
 //! - `et`        → client (default)
+//! - `etctl`     → control CLI for backgrounded `et --ctl` sessions
 //! - `etserver`  → server
 //! - `etterminal`→ per-session terminal
 //! - `htm`       → headless terminal multiplexer client
 //! - `htmd`      → headless terminal multiplexer daemon
 //!
 //! Busybox-style symlinks (`ln -s et etserver`) select the role. The leading
-//! positional subcommand (`et server`, `et terminal`, `et htm`, `et htmd`) is
-//! an explicit fallback.
+//! positional subcommand (`et server`, `et terminal`, `et etctl`, `et htm`,
+//! `et htmd`) is an explicit fallback.
 
 use std::ffi::OsString;
 
@@ -56,6 +57,7 @@ fn dispatch(prog: &str, args: &[OsString]) -> Result<i32, clap::Error> {
     #[cfg(windows)]
     let prog = prog.strip_suffix(".exe").unwrap_or(prog);
     match prog {
+        "etctl" => return role("etctl", args),
         "etserver" => return role("etserver", args),
         "etterminal" => return role("etterminal", args),
         "htm" => return role("htm", args),
@@ -64,6 +66,7 @@ fn dispatch(prog: &str, args: &[OsString]) -> Result<i32, clap::Error> {
     }
     if let Some(first) = args.first().and_then(|s| s.to_str()) {
         match first {
+            "etctl" => return role("etctl", &args[1..]),
             "server" => return role("etserver", &args[1..]),
             "terminal" => return role("etterminal", &args[1..]),
             "htm" => return role("htm", &args[1..]),
@@ -77,6 +80,7 @@ fn dispatch(prog: &str, args: &[OsString]) -> Result<i32, clap::Error> {
 
 fn role(name: &str, args: &[OsString]) -> Result<i32, clap::Error> {
     match name {
+        "etctl" => crate::etctl::run(args),
         "etserver" => crate::server::run(args),
         "etterminal" => crate::terminal::run(args),
         "htm" => crate::htm::run_client(args),
@@ -99,6 +103,17 @@ mod deadline;
 mod delivery_gate;
 mod detach;
 mod error;
+mod etctl;
+#[cfg(any(unix, test))]
+mod etctl_osc133;
+#[cfg(unix)]
+mod etctl_run;
+#[cfg(any(unix, test))]
+mod etctl_run_guard;
+#[cfg(any(unix, test))]
+mod etctl_text;
+#[cfg(unix)]
+mod etctl_wire;
 mod forward_config;
 mod initial_connect;
 mod keepalive_clock;

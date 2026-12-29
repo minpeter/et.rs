@@ -132,6 +132,12 @@ jobs:
           for role in et etserver etterminal htm htmd; do
             assert_version "${binary_dir}/${role}" "$role" "$version"
           done
+          if [[ "$version" != 0.0.* && "$version" != 0.1.0 ]]; then
+            assert_version "${binary_dir}/etctl" etctl "$version"
+            [[ -f "${binary_dir}/et1" && -x "${binary_dir}/et1" && ! -L "${binary_dir}/et1" ]]
+            [[ -f "${binary_dir}/completions/et-completion.bash" ]]
+            [[ -f "${binary_dir}/completions/et-completion.zsh" ]]
+          fi
 
           cd "$start_dir"
           cleanup

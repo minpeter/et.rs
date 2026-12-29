@@ -106,8 +106,8 @@ The `et-v7.1.1` baseline contains `master` through `c3bd31b`. The reviewed tip i
 | [`a5e29af`](https://github.com/MisterTea/EternalTerminal/commit/a5e29afdf97b163cdc74331a58fbdb0514a466c5) | 2026-09-30 | product | skip | #873 client setup failures throw instead of exit(1); Connection drops writes when no handshake writer (hang fix). Product/reliability; et.rs already uses Result paths. No wire/auth change. PROTOCOL_VERSION stays 6. |
 | [`dc1dc63`](https://github.com/MisterTea/EternalTerminal/commit/dc1dc63dc6b6175168d4dbc52227608ed3cbc6d0) | 2026-09-30 | ci | skip | #877 OpenWrt package installs et1. Packaging/CI only. PROTOCOL_VERSION stays 6. |
 | [`bcc28abc`](https://github.com/MisterTea/EternalTerminal/commit/bcc28abc39d5445bd6f80efe518c8e5fdae125c4) | 2026-10-01 | product | skip | #878/#769 logging never redirects process stderr; foreground SSH already inherits it; background -f intentionally detaches stdio |
-| [`5129342`](https://github.com/MisterTea/EternalTerminal/commit/5129342ef5ce3185125d907b95ad6d15a36b1cb6) | 2026-10-02 | docs | skip | #876 README-only editor setup for upstream et1; et.rs does not package that wrapper or claim editor sleep-cycle verification. |
-| [`b2adbfd`](https://github.com/MisterTea/EternalTerminal/commit/b2adbfd1846ddf0448a73a37f14d65b3a1a8ec3e) | 2026-10-05 | product | skip | #820 etctl client CLI drives local `et --ctl` Unix sockets (ControlProtocol IPC, same class as #819). et.rs already has that control surface. Help-text-only `--ctl-socket` path. Not wire/auth/server. |
+| [`5129342`](https://github.com/MisterTea/EternalTerminal/commit/5129342ef5ce3185125d907b95ad6d15a36b1cb6) | 2026-10-02 | docs | **ported** | #876 README VS Code/Cursor Remote-SSH setup with packaged `et1`/`et1.cmd` (no editor sleep-cycle claim). |
+| [`b2adbfd`](https://github.com/MisterTea/EternalTerminal/commit/b2adbfd1846ddf0448a73a37f14d65b3a1a8ec3e) | 2026-10-05 | product | **ported** | #820 `etctl` busybox role (`etctl` / `et etctl`) driving Unix `et --ctl` sockets (all verbs, framing detection/cache, `gc`). |
 | [`8f66739`](https://github.com/MisterTea/EternalTerminal/commit/8f667391875832fb5f7035936eb51e08da679bc0) | 2026-10-07 | ci | skip | #884 C++ build hygiene / `-Werror`. et.rs uses Rust Result paths and its own daemonize; nothing to port. PROTOCOL_VERSION stays 6. |
 | [`8a92ea7`](https://github.com/MisterTea/EternalTerminal/commit/8a92ea76fc7b29c8316b924398b2c505d77177b1) | 2026-10-12 | product | **ported** | #880 replay recorded `session-bind@openssh.com` requests on forwarded agent connections and strip the agent's replies. Refusals are logged and tolerated. The recorder landed with #881; #879 still does not wire it into bootstrap ssh. PROTOCOL_VERSION stays 6. |
 | [`f830e25`](https://github.com/MisterTea/EternalTerminal/commit/f830e25fc20b6d66de6fcb91e08dd6743808a29c) | 2026-10-09 | product | skip | #886 Windows console NUL modifier keys. No raw KEY_EVENT_RECORD path. |
@@ -135,9 +135,9 @@ The `et-v7.1.1` baseline contains `master` through `c3bd31b`. The reviewed tip i
 | [`64173c4`](https://github.com/MisterTea/EternalTerminal/commit/64173c449c728e03366b27172f2f9b0be1934107) | 2026-10-10 | ci | skip | #894 pin third-party actions. |
 | [`9a82ff4`](https://github.com/MisterTea/EternalTerminal/commit/9a82ff470a9af83e8db5a12318df8ba286a347b5) | 2026-10-12 | ci | skip | #894 FreeBSD ccache 4. |
 | [`ade24de`](https://github.com/MisterTea/EternalTerminal/commit/ade24de1df69b9bd1cad8bafe51f928556f40bfa) | 2026-10-10 | product | **ported** | #895 iterative tmux control prelude. |
-| [`ed6067e`](https://github.com/MisterTea/EternalTerminal/commit/ed6067e5a39c66fdce61f302ba15bf429957581d) | 2026-10-10 | product | skip | #895 linear OSC 133 scan. No OSC parser in et.rs. |
+| [`ed6067e`](https://github.com/MisterTea/EternalTerminal/commit/ed6067e5a39c66fdce61f302ba15bf429957581d) | 2026-10-10 | product | **ported** | #895 linear OSC 133 scan (`etctl_osc133.rs`). |
 | [`d5025c2`](https://github.com/MisterTea/EternalTerminal/commit/d5025c2df0176981e5eb6a69603378970a218a9e) | 2026-10-12 | ci | skip | Merge #894. |
-| [`dd15b2b`](https://github.com/MisterTea/EternalTerminal/commit/dd15b2b119a2e29f070c73491e9afd7ce19a2359) | 2026-10-12 | product | **ported** | Merge #895. OSC scan skipped. |
+| [`dd15b2b`](https://github.com/MisterTea/EternalTerminal/commit/dd15b2b119a2e29f070c73491e9afd7ce19a2359) | 2026-10-12 | product | **ported** | Merge #895 (tmux prelude + linear OSC 133 scan). |
 | [`e02aefa`](https://github.com/MisterTea/EternalTerminal/commit/e02aefa2301a9544fe7a40564e612dcf122291e1) | 2026-10-12 | product | **ported** | Merge #881 recorder. #879 wiring not ported. |
 
 
@@ -381,11 +381,10 @@ stderr, and file logging never redirects that descriptor. Background `-f`
 intentionally detaches stdio rather than displaying interactive auth banners.
 
 [`fe0795c`](https://github.com/MisterTea/EternalTerminal/commit/fe0795c1dc6c42d13b50445681bf6a5b341ca64e)
-(`#858`) is `status: ported` for the wire field and the etserver/etterminal
-honor path. `InitialPayload.disconnect_timeout_seconds` is field 8 (seconds;
-0 means no timeout). The client `--disconnect-timeout` flag is minutes.
-et.rs `flowcontrol` moved to `InitialPayload` field 9. The `et1` wrapper
-script is not packaged. `PROTOCOL_VERSION` stays 6.
+(`#858`) is `status: ported` for the wire field, the etserver/etterminal
+honor path, and the packaged `et1`/`et1.cmd` wrappers. `InitialPayload.disconnect_timeout_seconds`
+is field 8 (seconds; 0 means no timeout). The client `--disconnect-timeout` flag is minutes.
+et.rs `flowcontrol` moved off field 8 (now field 1000). `PROTOCOL_VERSION` stays 6.
 
 [`a4bed0c`](https://github.com/MisterTea/EternalTerminal/commit/a4bed0cfabe64cc307bc0afb63c6512e4e85d4e8)
 (`#864`) is `status: ported`. The client reads the peer `CatchupBuffer` before
@@ -556,19 +555,19 @@ inherits stderr; background `-f` intentionally detaches it. `PROTOCOL_VERSION`
 stays 6.
 
 [`5129342`](https://github.com/MisterTea/EternalTerminal/commit/5129342ef5ce3185125d907b95ad6d15a36b1cb6)
-(`#876`) stays `status: skip`. This README-only change documents
-VS Code/Cursor Remote-SSH settings using upstream's installed `et1` wrapper.
-et.rs does not package `et1`; copying that installation claim would be incorrect.
-No runtime or wire change is required, and actual editor sleep-cycle verification
-remains unclaimed.
+(`#876`) is `status: ported`. README documents VS Code and Cursor Remote-SSH
+setup with the packaged `et1` / `et1.cmd` wrappers while keeping the explicit
+note that actual editor sleep cycles are not verified in CI.
 
 [`b2adbfd`](https://github.com/MisterTea/EternalTerminal/commit/b2adbfd1846ddf0448a73a37f14d65b3a1a8ec3e)
-(`#820`) stays `status: skip`. It adds a client-side `etctl`
-CLI that drives local `et --ctl` sessions over the Unix control socket
-(`ControlProtocol` IPC, same class as `#819`). et.rs already has that local
-control surface. The only `et` change is help text for the default
-`--ctl-socket` path (`~/.et/control/<name>.sock`). No wire, handshake, auth,
-crypto, server, or `PROTOCOL_VERSION` change.
+(`#820`) is `status: ported`. `etctl` is shipped as a busybox role (`etctl`
+symlink / `et etctl`) driving Unix `et --ctl` sockets across all verbs (`open`,
+`kill`, `run`, `read`, `expect`, `write`, `writeln --secret`, `key`, `wait`,
+`resize`, `sniff`, `observe`, `attach`, `sessions`, `info`, `gc`), including
+`#895` linear OSC 133 scanning (`etctl_osc133.rs`), `#929` OpenSSH time-string
+parsing for `gc --idle`, and `#931` slow-start / continuation-guard fixes.
+Windows prints an unsupported error (`--ctl` is Unix-only). No wire or
+`PROTOCOL_VERSION` change.
 
 [`8f66739`](https://github.com/MisterTea/EternalTerminal/commit/8f667391875832fb5f7035936eb51e08da679bc0)
 (`#884`) is `status: skip`. It fails the C++ build on
@@ -599,7 +598,8 @@ classified. Ported behavior:
   files, and checks every ancestor of the etserver directory. Telemetry
   storage is skipped because et.rs has no telemetry.
 - `#895` keeps a mid-line tmux control prelude in one loop, including a large
-  backlog. The OSC 133 scanner is skipped because et.rs has no OSC parser.
+  backlog, and parses OSC 133 prompt marks linearly in `etctl_osc133.rs` for
+  `etctl run`.
 - `#881` records the last non-forwarded bootstrap session-bind on a private
   proxy, including a Windows named pipe. At this earlier pin, `#879` had not
   yet handed that proxy to bootstrap ssh. The 2026-10-14 classification below
@@ -1688,9 +1688,9 @@ port PR.
 | sha | date | kind | status | note |
 | --- | --- | --- | --- | --- |
 | [`a23d924`](https://github.com/MisterTea/EternalTerminal/commit/a23d924a2f8c403df430f45e5bd12203cf95ab99) | 2026-12-01 | ci | skip | #939 GitHub Actions network retries and matrix fail-fast |
-| [`ac41799`](https://github.com/MisterTea/EternalTerminal/commit/ac4179911e8c7e329f28d759122271ebab6584e5) | 2026-12-01 | product | skip | #929 OpenSSH time-string parser; et.rs already equivalent (see below) |
+| [`ac41799`](https://github.com/MisterTea/EternalTerminal/commit/ac4179911e8c7e329f28d759122271ebab6584e5) | 2026-12-01 | product | **ported** | #929 OpenSSH time-string parser (`ControlPersist` and `etctl gc --idle`); see below |
 | [`fdf41f2`](https://github.com/MisterTea/EternalTerminal/commit/fdf41f26b4991e1a71003b668104210c52e1512e) | 2026-11-16 | ci | skip | #925 CMake link libanl for `getaddrinfo_a` |
-| [`d2d6f8d`](https://github.com/MisterTea/EternalTerminal/commit/d2d6f8d96534249e1abfdf7b59fb523ac37b8463) | 2026-11-16 | ci | skip | #925 CMake install `et1.cmd` only on Windows |
+| [`d2d6f8d`](https://github.com/MisterTea/EternalTerminal/commit/d2d6f8d96534249e1abfdf7b59fb523ac37b8463) | 2026-11-16 | ci | **ported** | #925 package `et1.cmd` in Windows release zips (and `et1` on Unix) |
 | [`d530064`](https://github.com/MisterTea/EternalTerminal/commit/d530064bef9a011f3df994d48bc1b5064c79a362) | 2026-11-16 | ci | skip | #925 CPack portable RPM metadata and `/usr/lib` systemd unit |
 | [`0b71fc1`](https://github.com/MisterTea/EternalTerminal/commit/0b71fc17e31c0c3d55b551188be45e289d827bc4) | 2026-11-16 | ci | skip | #925 release workflow and docs for Linux RPMs |
 | [`9eff963`](https://github.com/MisterTea/EternalTerminal/commit/9eff963fac10077f1ad0a2b15b231b4265928390) | 2026-11-17 | ci | skip | #925 verify RPM version against release tag before upload |
@@ -1702,22 +1702,23 @@ port PR.
 | [`dadf54d`](https://github.com/MisterTea/EternalTerminal/commit/dadf54dc4f13e3a1a094f4b3715bae2bdcf63f38) | 2026-12-03 | ci | skip | Merge #925 |
 | [`559a381`](https://github.com/MisterTea/EternalTerminal/commit/559a381ed27c518762f37eda23f4b43dee28d871) | 2026-12-04 | ci | skip | Merge #941 |
 
-### #929, #925, #939, #941 (skip)
+### #929, #925, #939, #941
 
-- **#929** (`ac41799`): upstream added `TimeParser.hpp` to parse OpenSSH time
-  strings (`[0-9]+[s|m|h|d|w]`) for `ControlPersist`, `ConnectTimeout`,
-  `ServerAliveInterval`, and `etctl gc --idle`. et.rs already has equivalent
-  behavior: `ControlPersist::from_str` in `crates/et-cli/src/client.rs`
-  (`parse_time_seconds`) already parses bare seconds and compound case-insensitive
-  `w/d/h/m/s` time strings with checked `u64` overflow and rejects negative,
-  empty, or trailing-junk inputs; `ServerAliveInterval` and `ConnectTimeout` are
-  resolved through system OpenSSH (`ssh -G` / `ssh`); and et.rs does not ship
-  `etctl` (see `#820`).
-- **#925** (`fdf41f2`..`431fd7f`, merge `dadf54d`), **#939** (`a23d924`), and
-  **#941** (`e9c07c7`, merge `559a381`): C++ CMake linking (`libanl`,
-  `CoreFoundation`), optional `libutempter` `dlopen` (et.rs does not use
-  `libutempter`), upstream RPM/Windows `et1.cmd` packaging, and GitHub Actions
-  retry/matrix CI only.
+- **#929** (`ac41799`, **ported**): upstream added `TimeParser.hpp` to parse
+  OpenSSH time strings (`[0-9]+[s|m|h|d|w]`) for `ControlPersist`,
+  `ConnectTimeout`, `ServerAliveInterval`, and `etctl gc --idle`. et.rs uses
+  `et_cli::client::parse_time_seconds` (bare seconds and compound
+  case-insensitive `w/d/h/m/s` with checked `u64` overflow, rejecting negative,
+  empty, or trailing-junk inputs) for both `ControlPersist` and `etctl gc --idle`;
+  `ServerAliveInterval` and `ConnectTimeout` remain resolved through system
+  OpenSSH (`ssh -G` / `ssh`).
+- **#925** (`d2d6f8d` **ported**; `fdf41f2`, `d530064`..`431fd7f`, merge
+  `dadf54d` skip), **#939** (`a23d924`), and **#941** (`e9c07c7`, merge
+  `559a381`): `scripts/package-release.sh` now packages `scripts/et1.cmd` in
+  Windows release zips (and `scripts/et1` in Unix release tarballs, Homebrew,
+  and AUR). C++ CMake linking (`libanl`, `CoreFoundation`), optional
+  `libutempter` `dlopen`, upstream RPM packaging, and GitHub Actions retry/matrix
+  CI remain skipped.
 
 ### #935: reconnectable X11 forwarding (ported)
 
@@ -1771,7 +1772,7 @@ Thirteen commits after [`559a381`](https://github.com/MisterTea/EternalTerminal/
 | sha | date | kind | status | note |
 | --- | --- | --- | --- | --- |
 | [`31e6147`](https://github.com/MisterTea/EternalTerminal/commit/31e61477b87b0b9e403301c2945a4c0b7a94ee5e) | 2026-12-07 | product | **ported** | #930 keep plain output in order under a stale tmux `-CC` latch |
-| [`3fc0d75`](https://github.com/MisterTea/EternalTerminal/commit/3fc0d7597fe58b6cdda873917c9f7f8bc81339d1) | 2026-12-08 | product | skip | #931 `etctl run` slow-start parked detection; et.rs does not ship `etctl` |
+| [`3fc0d75`](https://github.com/MisterTea/EternalTerminal/commit/3fc0d7597fe58b6cdda873917c9f7f8bc81339d1) | 2026-12-08 | product | **ported** | #931 `etctl run` slow-start wait, conclusive framing cache, and continuation-prompt parked guard (`etctl_run.rs`, `etctl_run_guard.rs`) |
 | [`0f0b542`](https://github.com/MisterTea/EternalTerminal/commit/0f0b5421d9534c105564de7601a61594641cd124) | 2026-12-08 | product | skip | #942 exit terminal pump on superseded router registration; et.rs already equivalent |
 | [`1a24ec0`](https://github.com/MisterTea/EternalTerminal/commit/1a24ec0fcd9950d90c19ec097b83c835c827c4cf) | 2026-12-08 | product | skip | Merge #942 |
 | [`1e7a769`](https://github.com/MisterTea/EternalTerminal/commit/1e7a769061c4e7b7c51b9424c561a3d540cee365) | 2026-12-10 | product | skip | #943 do not reset client keepalive timer on outbound writes; et.rs already equivalent |
@@ -1784,7 +1785,7 @@ Thirteen commits after [`559a381`](https://github.com/MisterTea/EternalTerminal/
 | [`51b4398`](https://github.com/MisterTea/EternalTerminal/commit/51b43987ea848ecf99e076091bfd8cd030c5f490) | 2026-12-15 | product | **ported** | #947 macOS `/dev/tty` `POLLNVAL` stdin fallback to readable TTY `stdout` |
 | [`1475ffa`](https://github.com/MisterTea/EternalTerminal/commit/1475ffa0a8e28ed72758e64c39acba39e98c7510) | 2026-12-15 | product | **ported** | Merge #944 (`5293928` ported, `b415279` skip) |
 
-### #930, #944, #946, #947 (ported) and #931, #942, #943 (skip)
+### #930, #931, #944, #946, #947 (ported) and #942, #943 (skip)
 
 - **#930** (`31e6147`, ported): `TerminalStream::promote_control` in
   `crates/et-core/src/output_interrupt.rs` now checks
@@ -1835,8 +1836,12 @@ Thirteen commits after [`559a381`](https://github.com/MisterTea/EternalTerminal/
   `client_terminal_loop_tests::stdin_pollnval_on_terminal_disables_polling_without_ending_session`,
   and `client::tests::reconnect_wait_sleeps_delay_when_input_closes`
   (not executed on macOS in this Linux verification).
-- **#931** (`3fc0d75`, skip): `EtctlMain.cpp` (`etctl run`) only; et.rs does not
-  ship `etctl` (same skip as `#820`/`#929`).
+- **#931** (`3fc0d75`, ported): `crates/et-bin/src/etctl_run.rs` and
+  `crates/et-bin/src/etctl_run_guard.rs` port the slow-start handshake wait,
+  conclusive-only framing cache write, and continuation-prompt parked-shell
+  guard (returning 125 after Ctrl-C recovery without interrupting commands that
+  already emitted execution evidence). Pinned by `etctl_run_guard::tests::*` and
+  `etctl_end_to_end::etctl_osc133_framings_and_issue_931_regressions`.
 - **#942** (`0f0b542`, merge `1a24ec0`, skip): `Registry::register`
   (`crates/et-server/src/registry.rs`) already refuses live duplicate ids
   (`RegistrationError::Duplicate`, replacing only when `peer_closed` is true),

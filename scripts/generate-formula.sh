@@ -49,18 +49,23 @@ class EtRs < Formula
     end
   end
 
-  # Both install \`et\`, \`etserver\`, \`etterminal\`, \`htm\` and \`htmd\`.
+  # Both install \`et\`, \`et1\`, \`etctl\`, \`etserver\`, \`etterminal\`, \`htm\` and \`htmd\`.
   conflicts_with "et", because: "et.rs is a drop-in replacement for EternalTerminal"
 
   def install
-    bin.install "et"
-    %w[etserver etterminal htm htmd].each do |role|
+    bin.install "et", "et1"
+    %w[etctl etserver etterminal htm htmd].each do |role|
       bin.install_symlink "et" => role
     end
+    bash_completion.install "completions/et-completion.bash" => "et"
+    bash_completion.install_symlink "et" => "et1"
+    bash_completion.install_symlink "et" => "etctl"
+    zsh_completion.install "completions/et-completion.zsh" => "_et"
   end
 
   test do
     assert_match "et version #{version}", shell_output("#{bin}/et --version")
+    assert_match "etctl version #{version}", shell_output("#{bin}/etctl --version")
   end
 end
 EOF

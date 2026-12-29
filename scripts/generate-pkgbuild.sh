@@ -47,10 +47,15 @@ _triple() {
 package() {
   cd "et-\$pkgver-\$(_triple)"
   install -Dm755 et "\$pkgdir/usr/bin/et"
+  install -Dm755 et1 "\$pkgdir/usr/bin/et1"
   # Busybox-style role dispatch by argv[0].
-  for role in etserver etterminal htm htmd; do
+  for role in etctl etserver etterminal htm htmd; do
     ln -s et "\$pkgdir/usr/bin/\$role"
   done
+  install -Dm644 completions/et-completion.bash "\$pkgdir/usr/share/bash-completion/completions/et"
+  ln -s et "\$pkgdir/usr/share/bash-completion/completions/et1"
+  ln -s et "\$pkgdir/usr/share/bash-completion/completions/etctl"
+  install -Dm644 completions/et-completion.zsh "\$pkgdir/usr/share/zsh/site-functions/_et"
   install -Dm644 etc/et.cfg "\$pkgdir/etc/et.cfg"
   install -Dm644 systemctl/et.service "\$pkgdir/usr/lib/systemd/system/et.service"
 }

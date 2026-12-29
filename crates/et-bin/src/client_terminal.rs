@@ -1018,23 +1018,6 @@ pub(crate) fn probe_poll_nval(fd: impl std::os::fd::AsFd) -> bool {
     }
 }
 
-#[cfg(unix)]
-pub(crate) fn stdin_should_use_stdout_tty(
-    stdin: impl std::os::fd::AsFd,
-    stdout: impl std::os::fd::AsFd,
-) -> bool {
-    let stdin_nval = probe_poll_nval(&stdin);
-    if !stdin_nval {
-        return false;
-    }
-    should_fallback_to_stdout_tty(
-        stdin_nval,
-        rustix::termios::isatty(&stdin),
-        rustix::termios::isatty(&stdout),
-        rustix::fs::fcntl_getfl(&stdout).ok(),
-    )
-}
-
 pub(crate) fn terminal_error(error: ConnError) -> ClientError {
     terminal_text(format!("terminal transport: {error}"))
 }

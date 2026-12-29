@@ -451,6 +451,22 @@ fn midline_tmux_cc_continuation_still_promotes_response_blocks() {
         stream.promote_control(chunk).as_deref(),
         Some(b" rest\n%begin 1 2\nplain body\n%end 1 2\n%output %0 flood\n".as_slice())
     );
+}
+
+#[test]
+fn pure_tmux_control_backlog_still_promotes_and_interrupt_filter_is_unchanged() {
+    // Pure `%` control backlog under an armed latch still promotes notifications
+    // ahead of `%output` floods.
+    let mut stream = TerminalStream::default();
+    stream.observe(b"%end 1 1 0\n");
+
+    let pane = format!("%output %0 {}\n", "y".repeat(4096));
+    let notify = b"%layout-change @1 vis\n";
+    let backlog = [pane.as_bytes(), notify.as_slice()].concat();
+    assert_eq!(
+        stream.promote_control(&backlog),
+        Some([notify.as_slice(), pane.as_bytes()].concat())
+    );
 
     // A mid-line `%output` continuation finishes its line first, then promotes
     // following control notifications ahead of queued `%output` lines.

@@ -104,58 +104,6 @@ pub(crate) struct PumpOptions<'a> {
     pub(crate) title_tracker: Option<&'a mut crate::session_store::TitleTracker>,
 }
 
-/// Unbuffered `Read` + `AsFd` adapter used when `#947` falls back from an
-/// unpollable `/dev/tty` stdin descriptor to a readable tty stdout descriptor.
-#[cfg(unix)]
-struct FdReader<F>(F);
-
-#[cfg(unix)]
-impl<F: std::os::fd::AsFd> std::os::fd::AsFd for FdReader<F> {
-    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
-        self.0.as_fd()
-    }
-}
-
-#[cfg(unix)]
-impl<F: std::os::fd::AsFd> Read for FdReader<F> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        rustix::io::read(self.0.as_fd(), buf).map_err(io::Error::from)
-    }
-}
-
-#[cfg(unix)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum InputPollAction {
-    Continue,
-    DisableInput { send_eof: bool },
-    CloseTerminal,
-}
-
-/// EternalTerminal #947: defensively handle `POLLNVAL` on terminal input so
-/// an unpollable stdin descriptor never spins the loop at 100% CPU or drops a
-/// live session, while preserving TTY HUP/ERR closure and pipe EOF semantics.
-#[cfg(unix)]
-fn classify_input_revents(
-    input: PollFlags,
-    stdin_is_terminal: bool,
-    binary_stdio: bool,
-) -> InputPollAction {
-    if input.contains(PollFlags::NVAL) {
-        return InputPollAction::DisableInput {
-            send_eof: binary_stdio,
-        };
-    }
-    if !input.contains(PollFlags::IN) && input.intersects(PollFlags::HUP | PollFlags::ERR) {
-        if stdin_is_terminal {
-            return InputPollAction::CloseTerminal;
-        }
-        return InputPollAction::DisableInput {
-            send_eof: binary_stdio,
-        };
-    }
-    InputPollAction::Continue
-}
-
 // Windows redirected stdin is a byte stream, not console events. Keep its
 // blocking ReadFile-backed read off the socket/keepalive loop with a bounded
 // queue. On session completion a blocked reader is detached until stdin closes

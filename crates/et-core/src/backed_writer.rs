@@ -457,7 +457,7 @@ mod tests {
     fn connected_backup_without_acknowledgements_keeps_upstream_cap() {
         // A peer that never acknowledges (upstream client) keeps 64 MiB.
         let mut w = writer(true);
-        let chunk = vec![0u8; 4 * 1024 * 1024 - 64];
+        let chunk = vec![0u8; 4 * 1024 * 1024 - (2 + MAC_LEN + PACKET_OVERHEAD_BYTES as usize)];
         for _ in 0..3 {
             w.write_packet(0, &chunk).unwrap();
         }
@@ -465,7 +465,7 @@ mod tests {
         for _ in 3..17 {
             w.write_packet(0, &chunk).unwrap();
         }
-        // 17 x ~4 MiB exceeds 64 MiB: only the oldest packet is gone.
+        // 17 x 4 MiB exceeds 64 MiB: only the oldest packet is gone.
         assert_eq!(w.recover(0), Err(RecoverError::TooFarBehind));
         assert_eq!(w.recover(1).unwrap().len(), 16);
     }

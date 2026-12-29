@@ -332,6 +332,14 @@ impl HandlerThreads {
         Ok(std::mem::take(&mut state.handles))
     }
 
+    pub(crate) fn count(&self) -> Result<usize, RuntimeError> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| RuntimeError::WorkerUnavailable)?;
+        Ok(state.handles.len())
+    }
+
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.state.lock().unwrap().handles.len()

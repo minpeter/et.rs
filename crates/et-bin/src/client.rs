@@ -814,7 +814,7 @@ fn reconnect_wait_aborted(delay: Duration, input: &crate::client_terminal::Recon
 
 /// Read `stdin` for up to `delay`: `true` on Ctrl-C, otherwise every byte
 /// read is appended to `input`.
-#[cfg(all(unix, test))]
+#[cfg(unix)]
 fn wait_for_interrupt(
     stdin: impl std::os::fd::AsFd,
     delay: Duration,
@@ -871,6 +871,7 @@ where
             std::thread::sleep(left);
         }
     };
+    let mut use_fallback = false;
     loop {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
@@ -879,11 +880,35 @@ where
         let Ok(timeout) = Timespec::try_from(remaining) else {
             return false;
         };
-        let mut descriptors = [PollFd::new(&stdin, PollFlags::IN)];
-        match poll(&mut descriptors, Some(&timeout)) {
-            Ok(0) => return false,
-            Ok(_) => {
-                if !descriptors[0].revents().contains(PollFlags::IN) {
+        let active_fd = if use_fallback {
+            fallback
+                .as_ref()
+                .expect("fallback enabled only when available")
+                .as_fd()
+        } else {
+            stdin.as_fd()
+        };
+        match poll_fd(active_fd, &timeout) {
+            Ok(None) => return false,
+            Ok(Some(revents)) => {
+                if revents.contains(PollFlags::NVAL) {
+                    if !use_fallback {
+                        if let Some(candidate) = fallback.as_ref() {
+                            if crate::client_terminal::should_fallback_to_stdout_tty(
+                                true,
+                                rustix::termios::isatty(&stdin),
+                                rustix::termios::isatty(candidate),
+                                rustix::fs::fcntl_getfl(candidate).ok(),
+                            ) {
+                                use_fallback = true;
+                                continue;
+                            }
+                        }
+                    }
+                    sleep_remaining();
+                    return false;
+                }
+                if !revents.contains(PollFlags::IN) {
                     sleep_remaining();
                     return false;
                 }
@@ -898,7 +923,7 @@ where
                     }
                     Ok(count) if bytes[..count].contains(&CTRL_C) => return true,
                     Ok(count) => input.keep(&bytes[..count]),
-                    Err(error) if error == rustix::io::Errno::INTR => {}
+                    Err(rustix::io::Errno::INTR | rustix::io::Errno::AGAIN) => continue,
                     Err(_) => {
                         sleep_remaining();
                         return false;

@@ -181,6 +181,7 @@ impl Runtime {
         // services terminal lifecycle events (and, on Unix, the router)
         // between accepts.
         let control_core = core.clone();
+        let control_lifecycle = lifecycle.clone();
         let listen_backlog = bound.listen_backlog();
         let listeners = bound.into_listeners();
         let control_worker =
@@ -191,6 +192,7 @@ impl Runtime {
                         listeners,
                         wake_reader,
                         lifecycle_events,
+                        control_lifecycle,
                         control_core,
                         #[cfg(unix)]
                         Some(control_router),

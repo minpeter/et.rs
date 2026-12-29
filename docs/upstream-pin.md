@@ -1776,7 +1776,7 @@ Thirteen commits after [`559a381`](https://github.com/MisterTea/EternalTerminal/
 | [`1a24ec0`](https://github.com/MisterTea/EternalTerminal/commit/1a24ec0fcd9950d90c19ec097b83c835c827c4cf) | 2026-12-08 | product | skip | Merge #942 |
 | [`1e7a769`](https://github.com/MisterTea/EternalTerminal/commit/1e7a769061c4e7b7c51b9424c561a3d540cee365) | 2026-12-10 | product | skip | #943 do not reset client keepalive timer on outbound writes; et.rs already equivalent |
 | [`2a775e5`](https://github.com/MisterTea/EternalTerminal/commit/2a775e5913991d8565ec5abf4c1ce27602971ad5) | 2026-12-10 | product | skip | Merge #943 |
-| [`7e61e28`](https://github.com/MisterTea/EternalTerminal/commit/7e61e2883bfc891d322bcae10a4d850fca848e67) | 2026-12-10 | product | **ported** | #946 bound `BackedWriter` per-packet overhead and reap finished session handler threads on disconnect; port-forward EOF cleanup already equivalent |
+| [`7e61e28`](https://github.com/MisterTea/EternalTerminal/commit/7e61e2883bfc891d322bcae10a4d850fca848e67) | 2026-12-10 | product | **ported** | #946 bound `BackedWriter` per-packet overhead and reap finished session handler threads on exit; port-forward EOF cleanup already equivalent |
 | [`ed08121`](https://github.com/MisterTea/EternalTerminal/commit/ed08121271e7ba2a66e860818dd97984b1de4510) | 2026-12-10 | ci | skip | #946 OpenWrt CI rootfs opkg cache |
 | [`5293928`](https://github.com/MisterTea/EternalTerminal/commit/5293928c1ea81f07554b848b73317662ccb68f7e) | 2026-12-10 | product | **ported** | #944 keep `-T`/`-W` stdio binary-safe (ported missed jumphost `no_pty` pipe-mode path) |
 | [`b415279`](https://github.com/MisterTea/EternalTerminal/commit/b41527931bdf96aab038967839c89fac8fda8769) | 2026-12-10 | product | skip | #944 client diagnostics to stderr; et.rs already equivalent |
@@ -1788,10 +1788,12 @@ Thirteen commits after [`559a381`](https://github.com/MisterTea/EternalTerminal/
 
 - **#930** (`31e6147`, ported): `TerminalStream::promote_control` in
   `crates/et-core/src/output_interrupt.rs` now checks
-  `tmux_cc_lines_are_control(bytes, self.block)` before promoting a chunk to the
+  `self.tmux_cc_lines_are_control(bytes)` before promoting a chunk to the
   control lane, keeping plain or blank lines in order under a stale tmux `-CC`
-  latch while continuing to promote `%begin .. %end/%error` response blocks.
-  Pinned by `keeps_plain_output_in_order_under_a_stale_tmux_cc_latch`.
+  latch (including at line boundaries) while continuing to promote mid-line
+  continuations and `%begin .. %end/%error` response blocks. Pinned by
+  `keeps_plain_output_in_order_under_a_stale_tmux_cc_latch` and
+  `midline_tmux_cc_continuation_still_promotes_response_blocks`.
 - **#944** (`5293928`, ported; `b415279`, skip; merge `1475ffa`): client loops
   and server `handle_new` already gated interrupt scanning on `!binary_stdio` /
   `no_pty`, while `run_jumphost` in `crates/et-server/src/runtime_handler.rs`
@@ -1804,20 +1806,28 @@ Thirteen commits after [`559a381`](https://github.com/MisterTea/EternalTerminal/
   `BackedWriter` in `crates/et-core/src/backed_writer.rs` now charges
   `PACKET_OVERHEAD_BYTES` per queued packet so tiny-packet floods cannot exceed
   the memory bound via allocator/header metadata (`backup_size_accounts_for_per_packet_overhead`),
-  and `HandlerThreads::reap` (`crates/et-server/src/runtime_state.rs`,
-  `runtime_lifecycle.rs`) reaps finished session handler threads on terminal
-  disconnect even when no new TCP connection arrives
-  (`finished_handlers_are_reaped_without_new_connections`). Port-forward local
+  and `HandlerExitGuard` + `LifecycleEvent::HandlerFinished` +
+  `HandlerThreads::reap` (`crates/et-server/src/runtime_state.rs`,
+  `runtime_lifecycle.rs`, `runtime_accept.rs`, `runtime.rs`) reap finished
+  session handler threads immediately on exit even on an idle server with no
+  new TCP connections or terminal disconnects
+  (`finished_handlers_are_reaped_without_new_connections`,
+  `handler_marked_finished_before_push_is_reaped_immediately`,
+  `finished_session_handler_is_reaped_on_idle_runtime`). Port-forward local
   source EOF map cleanup was already equivalent in
   `crates/et-net/src/forward_poll.rs::read_closed` and `forward_worker_state.rs`.
   `ed08121` is OpenWrt CI caching only.
 - **#947** (`51b4398`, ported): `crates/et-bin/src/client_terminal_loop.rs`
-  probes `stdin` with a zero-timeout `poll()`; when `POLLNVAL` is returned for a
-  TTY `stdin` alongside a readable TTY `stdout` (macOS `/dev/tty` behavior), it
-  duplicates `stdout` via `rustix::io::dup` (preserving `#![forbid(unsafe_code)]`)
-  as the polled input descriptor, and treats `PollFlags::NVAL` as non-spinning
-  input termination. Scope guards are pinned by
+  and `crates/et-bin/src/client.rs` (`reconnect_wait_aborted`) probe `stdin`
+  with a zero-timeout `poll()`; when `POLLNVAL` is returned for a TTY `stdin`
+  alongside a readable TTY `stdout` (macOS `/dev/tty` behavior), the terminal
+  loop duplicates `stdout` via `rustix::io::dup` (preserving
+  `#![forbid(unsafe_code)]`) as the polled input descriptor, reconnect backoff
+  polls `stdout` (and preserves its sleep delay on non-`IN` revents), and the
+  loop treats `PollFlags::NVAL` as non-spinning input termination. Scope guards
+  are pinned by
   `client_terminal_loop_tests::stdin_pollnval_fallback_requires_readable_tty_stdout`
+  and `client::tests::reconnect_wait_sleeps_delay_when_input_closes`
   (not executed on macOS in this Linux verification).
 - **#931** (`3fc0d75`, skip): `EtctlMain.cpp` (`etctl run`) only; et.rs does not
   ship `etctl` (same skip as `#820`/`#929`).

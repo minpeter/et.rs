@@ -153,14 +153,18 @@ fn should_fallback_to_stdout_input(
 }
 
 #[cfg(unix)]
-fn probe_stdin_poll_fallback(stdin: BorrowedFd<'_>, stdout: BorrowedFd<'_>) -> bool {
+pub(crate) fn probe_stdin_poll_fallback(stdin: BorrowedFd<'_>, stdout: BorrowedFd<'_>) -> bool {
     if !(stdin.is_terminal() && stdout.is_terminal()) {
         return false;
     }
     let mut probe = [PollFd::new(&stdin, PollFlags::IN)];
     let zero = Timespec::default();
-    if poll(&mut probe, Some(&zero)).is_err() {
-        return false;
+    loop {
+        match poll(&mut probe, Some(&zero)) {
+            Ok(_) => break,
+            Err(error) if error == rustix::io::Errno::INTR => {}
+            Err(_) => return false,
+        }
     }
     let Ok(stdout_flags) = rustix::fs::fcntl_getfl(stdout) else {
         return false;

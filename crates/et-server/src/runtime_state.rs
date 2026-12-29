@@ -1,8 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
+use std::thread::{JoinHandle, ThreadId};
 use std::time::Instant;
 
 use crate::registry::{RegistrationIdentity, Registry};
@@ -233,22 +233,43 @@ impl Drop for RawSocketGuard {
     }
 }
 
+struct HandlerThreadState {
+    handles: Vec<JoinHandle<()>>,
+    finished: HashSet<ThreadId>,
+}
+
 pub(crate) struct HandlerThreads {
-    handles: Mutex<Vec<JoinHandle<()>>>,
+    state: Mutex<HandlerThreadState>,
 }
 
 impl HandlerThreads {
     pub(crate) fn new() -> Self {
         Self {
-            handles: Mutex::new(Vec::new()),
+            state: Mutex::new(HandlerThreadState {
+                handles: Vec::new(),
+                finished: HashSet::new(),
+            }),
+        }
+    }
+
+    /// Record a handler thread that is in its final exit guard so the control
+    /// loop can join it immediately without waiting for another connection
+    /// (EternalTerminal #946).
+    pub(crate) fn mark_finished(&self, id: ThreadId) {
+        if let Ok(mut state) = self.state.lock() {
+            state.finished.insert(id);
         }
     }
 
     pub(crate) fn push(&self, handle: JoinHandle<()>) -> Result<(), RuntimeError> {
-        let completed = match self.handles.lock() {
-            Ok(mut handles) => {
-                let completed = Self::drain_finished(&mut handles);
-                handles.push(handle);
+        let completed = match self.state.lock() {
+            Ok(mut state) => {
+                let mut completed = Self::drain_finished(&mut state);
+                if state.finished.remove(&handle.thread().id()) {
+                    completed.push(handle);
+                } else {
+                    state.handles.push(handle);
+                }
                 completed
             }
             Err(_) => {
@@ -263,26 +284,28 @@ impl HandlerThreads {
     /// to arrive (EternalTerminal #946).
     pub(crate) fn reap(&self) -> Result<(), RuntimeError> {
         let completed = {
-            let mut handles = self
-                .handles
+            let mut state = self
+                .state
                 .lock()
                 .map_err(|_| RuntimeError::WorkerUnavailable)?;
-            Self::drain_finished(&mut handles)
+            Self::drain_finished(&mut state)
         };
         Self::join_completed(completed)
     }
 
-    fn drain_finished(handles: &mut Vec<JoinHandle<()>>) -> Vec<JoinHandle<()>> {
+    fn drain_finished(state: &mut HandlerThreadState) -> Vec<JoinHandle<()>> {
         let mut completed = Vec::new();
-        let mut pending = Vec::with_capacity(handles.len());
-        for existing in handles.drain(..) {
-            if existing.is_finished() {
+        let mut pending = Vec::with_capacity(state.handles.len());
+        for existing in state.handles.drain(..) {
+            let id = existing.thread().id();
+            let marked = state.finished.remove(&id);
+            if marked || existing.is_finished() {
                 completed.push(existing);
             } else {
                 pending.push(existing);
             }
         }
-        *handles = pending;
+        state.handles = pending;
         completed
     }
 
@@ -301,11 +324,17 @@ impl HandlerThreads {
     }
 
     pub(crate) fn take(&self) -> Result<Vec<JoinHandle<()>>, RuntimeError> {
-        let mut handles = self
-            .handles
+        let mut state = self
+            .state
             .lock()
             .map_err(|_| RuntimeError::WorkerUnavailable)?;
-        Ok(std::mem::take(&mut *handles))
+        state.finished.clear();
+        Ok(std::mem::take(&mut state.handles))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.state.lock().unwrap().handles.len()
     }
 }
 
@@ -339,7 +368,7 @@ mod handler_tests {
         workers
             .push(thread::spawn(move || stop_rx.recv().unwrap()))
             .unwrap();
-        let observed = workers.handles.lock().unwrap().len();
+        let observed = workers.len();
         let mut pending = workers.take().unwrap();
         stop_tx.send(()).unwrap();
         pending.pop().unwrap().join().unwrap();
@@ -368,14 +397,29 @@ mod handler_tests {
             .push(thread::spawn(move || stop_rx.recv().unwrap()))
             .unwrap();
         workers.reap().unwrap();
-        assert_eq!(workers.handles.lock().unwrap().len(), 1);
+        assert_eq!(workers.len(), 1);
         stop_tx.send(()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
-        while !workers.handles.lock().unwrap()[0].is_finished() && Instant::now() < deadline {
+        while !workers.state.lock().unwrap().handles[0].is_finished() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
         }
         workers.reap().unwrap();
-        assert_eq!(workers.handles.lock().unwrap().len(), 0);
+        assert_eq!(workers.len(), 0);
+    }
+
+    #[test]
+    fn handler_marked_finished_before_push_is_reaped_immediately() {
+        let workers = Arc::new(HandlerThreads::new());
+        let workers_clone = Arc::clone(&workers);
+        let (done_tx, done_rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            workers_clone.mark_finished(thread::current().id());
+            let _ = done_tx.send(());
+        });
+        done_rx.recv().unwrap();
+        workers.push(handle).unwrap();
+        assert_eq!(workers.len(), 0);
+        assert!(workers.state.lock().unwrap().finished.is_empty());
     }
 
     fn completed_handle() -> JoinHandle<()> {

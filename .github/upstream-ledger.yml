@@ -1262,7 +1262,7 @@ commits:
     date: "2026-12-07"
     kind: product
     status: ported
-    note: "#930 guard TerminalStream::promote_control with tmux_cc_lines_are_control so plain or blank lines under a stale tmux -CC latch stay in order while %begin..%end/%error response blocks stay promoted. Test: crates/et-core/tests/output_interrupt.rs::keeps_plain_output_in_order_under_a_stale_tmux_cc_latch. PROTOCOL_VERSION stays 6."
+    note: "#930 guard TerminalStream::promote_control with TerminalStream::tmux_cc_lines_are_control so plain or blank lines under a stale tmux -CC latch stay in order (including at line boundaries) while mid-line continuations and %begin..%end/%error response blocks stay promoted. Tests: crates/et-core/tests/output_interrupt.rs::keeps_plain_output_in_order_under_a_stale_tmux_cc_latch, midline_tmux_cc_continuation_still_promotes_response_blocks. PROTOCOL_VERSION stays 6."
     et_pr: 930
   - sha: 3fc0d7597fe58b6cdda873917c9f7f8bc81339d1
     date: "2026-12-08"
@@ -1298,7 +1298,7 @@ commits:
     date: "2026-12-10"
     kind: product
     status: ported
-    note: "#946 bound BackedWriter memory accounting with per-packet PACKET_OVERHEAD_BYTES (crates/et-core/src/backed_writer.rs) and reap finished session handler threads on terminal disconnect via HandlerThreads::reap (crates/et-server/src/runtime_state.rs, runtime_lifecycle.rs); port-forward local source EOF map cleanup is already equivalent in crates/et-net/src/forward_poll.rs::read_closed and forward_worker_state.rs. Tests: backup_size_accounts_for_per_packet_overhead, finished_handlers_are_reaped_without_new_connections. PROTOCOL_VERSION stays 6."
+    note: "#946 bound BackedWriter memory accounting with per-packet PACKET_OVERHEAD_BYTES (crates/et-core/src/backed_writer.rs) and reap finished session handler threads immediately on exit via HandlerExitGuard + LifecycleEvent::HandlerFinished + HandlerThreads::reap (crates/et-server/src/runtime_state.rs, runtime_lifecycle.rs, runtime_accept.rs, runtime.rs); port-forward local source EOF map cleanup is already equivalent in crates/et-net/src/forward_poll.rs::read_closed and forward_worker_state.rs. Tests: backup_size_accounts_for_per_packet_overhead, finished_handlers_are_reaped_without_new_connections, handler_marked_finished_before_push_is_reaped_immediately, finished_session_handler_is_reaped_on_idle_runtime. PROTOCOL_VERSION stays 6."
     et_pr: 946
   - sha: ed08121271e7ba2a66e860818dd97984b1de4510
     date: "2026-12-10"
@@ -1328,7 +1328,7 @@ commits:
     date: "2026-12-15"
     kind: product
     status: ported
-    note: "#947 probe stdin with zero-timeout poll() in crates/et-bin/src/client_terminal_loop.rs; on POLLNVAL with TTY stdin and readable TTY stdout (macOS /dev/tty), duplicate stdout via rustix::io::dup as the polled input fd and treat PollFlags::NVAL as non-spinning termination. Test: client_terminal_loop_tests::stdin_pollnval_fallback_requires_readable_tty_stdout. Not executed on macOS in this Linux verification. PROTOCOL_VERSION stays 6."
+    note: "#947 probe stdin with zero-timeout poll() in crates/et-bin/src/client_terminal_loop.rs and client.rs::reconnect_wait_aborted; on POLLNVAL with TTY stdin and readable TTY stdout (macOS /dev/tty), duplicate/poll stdout as the input fd, treat PollFlags::NVAL as non-spinning termination, and preserve reconnect backoff delay on non-IN poll revents. Tests: client_terminal_loop_tests::stdin_pollnval_fallback_requires_readable_tty_stdout, client::tests::reconnect_wait_sleeps_delay_when_input_closes. Not executed on macOS in this Linux verification. PROTOCOL_VERSION stays 6."
     et_pr: 947
   - sha: 1475ffa0a8e28ed72758e64c39acba39e98c7510
     date: "2026-12-15"

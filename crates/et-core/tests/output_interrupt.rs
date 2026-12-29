@@ -363,6 +363,10 @@ fn keeps_plain_output_in_order_under_a_stale_tmux_cc_latch() {
 
     let log = b"     Running unittests src/lib.rs\n\nrunning 2 tests\ntest a ... ok\n%done\n\ntest result: ok\n\n     Running tests/it.rs\n";
     assert_eq!(stream.promote_control(log), None);
+    // Even a single leading plain or blank line followed by a `%` line at a
+    // line boundary must not be reordered under a stale latch.
+    assert_eq!(stream.promote_control(b"plain output line\n%done\n"), None);
+    assert_eq!(stream.promote_control(b"\n%done\n"), None);
 
     let mut queue = queue();
     queue.push(terminal(b"%end 1 1 0\n")).unwrap();
@@ -371,4 +375,15 @@ fn keeps_plain_output_in_order_under_a_stale_tmux_cc_latch() {
     queue.push(terminal(&log[..40])).unwrap();
     queue.push(terminal(&log[40..])).unwrap();
     assert_eq!(drain(&mut queue), log);
+}
+
+#[test]
+fn midline_tmux_cc_continuation_still_promotes_response_blocks() {
+    let mut stream = TerminalStream::default();
+    stream.observe(b"%output %0 partial");
+    let chunk = b" rest\n%output %0 flood\n%begin 1 2\nplain body\n%end 1 2\n";
+    assert_eq!(
+        stream.promote_control(chunk).as_deref(),
+        Some(b" rest\n%begin 1 2\nplain body\n%end 1 2\n%output %0 flood\n".as_slice())
+    );
 }

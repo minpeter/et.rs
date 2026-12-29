@@ -703,11 +703,16 @@ fn retry_transient<T>(
 #[cfg(unix)]
 fn reconnect_wait_aborted(delay: Duration, input: &crate::client_terminal::ReconnectInput) -> bool {
     use std::io::IsTerminal;
+    use std::os::fd::AsFd;
 
     let stdin = std::io::stdin();
     if !stdin.is_terminal() {
         std::thread::sleep(delay);
         return false;
+    }
+    let stdout = std::io::stdout();
+    if crate::client_terminal_loop::probe_stdin_poll_fallback(stdin.as_fd(), stdout.as_fd()) {
+        return wait_for_interrupt(&stdout, delay, input);
     }
     wait_for_interrupt(&stdin, delay, input)
 }
@@ -738,6 +743,7 @@ fn wait_for_interrupt(
             Ok(0) => return false,
             Ok(_) => {
                 if !descriptors[0].revents().contains(PollFlags::IN) {
+                    std::thread::sleep(remaining);
                     return false;
                 }
                 // Read the descriptor directly: bytes left in std's stdin
@@ -1338,6 +1344,21 @@ mod tests {
         let input = crate::client_terminal::ReconnectInput::default();
         typed.write_all(b"x\x03").unwrap();
         assert!(wait_for_interrupt(&local, Duration::from_secs(10), &input));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reconnect_wait_sleeps_delay_when_input_closes() {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(writer);
+        let input = crate::client_terminal::ReconnectInput::default();
+        let start = std::time::Instant::now();
+        assert!(!wait_for_interrupt(
+            &reader,
+            Duration::from_millis(40),
+            &input
+        ));
+        assert!(start.elapsed() >= Duration::from_millis(25));
     }
 
     #[test]

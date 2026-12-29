@@ -865,3 +865,35 @@ fn failed_reconnect_keeps_a_half_read_packet_and_output_sent_meanwhile() {
     assert_eq!(TerminalBuffer::decode(forwarded.payload()).unwrap(), more);
     runtime.shutdown().unwrap();
 }
+
+#[test]
+fn finished_session_handler_is_reaped_on_idle_runtime() {
+    // Upstream #946: an exited TCP session handler must be joined by the
+    // control loop without waiting for a new TCP connection or a terminal
+    // disconnect event.
+    let directory = TestDirectory::new();
+    let router_path = select_router_path_for(
+        rustix::process::getuid().as_raw(),
+        Some(&directory.socket()),
+        None,
+        None,
+    )
+    .unwrap();
+    let mut runtime = Runtime::start(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, router_path).unwrap();
+    let address = runtime.tcp_addresses()[0];
+
+    let stream = TcpStream::connect(address).unwrap();
+    let deadline = Instant::now() + TIMEOUT;
+    while runtime.core.handlers.len() == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(runtime.core.handlers.len(), 1);
+    drop(stream);
+
+    let deadline = Instant::now() + TIMEOUT;
+    while runtime.core.handlers.len() > 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(runtime.core.handlers.len(), 0);
+    runtime.shutdown().unwrap();
+}

@@ -10,7 +10,7 @@ use rustix::event::{poll, PollFd, PollFlags};
 
 use crate::runtime_error::RuntimeError;
 use crate::runtime_handler;
-use crate::runtime_lifecycle::Lifecycle;
+use crate::runtime_lifecycle::{Lifecycle, LifecycleEvent, LifecycleSender};
 use crate::runtime_state::RuntimeCore;
 #[cfg(unix)]
 use crate::{router::RouterError, router_loop::RouterPoll};
@@ -42,6 +42,7 @@ pub(crate) fn run(
     listeners: Vec<TcpListener>,
     mut wake_reader: LocalStream,
     mut lifecycle: Lifecycle,
+    lifecycle_sender: LifecycleSender,
     core: Arc<RuntimeCore>,
     #[cfg(unix)] mut router: Option<ControlRouter>,
 ) -> Result<(), RuntimeError> {
@@ -124,7 +125,7 @@ pub(crate) fn run(
             if !is_ready {
                 return true;
             }
-            match accept_ready(listener, &core) {
+            match accept_ready(listener, &core, &lifecycle_sender, &mut first_error) {
                 Ok(()) => true,
                 Err(error) => {
                     // Like the dedicated accept thread it replaces: a failed
@@ -242,7 +243,24 @@ fn poll_timeout(deadline: std::time::Instant, now: std::time::Instant) -> rustix
         .expect("sweep and registration deadlines fit timespec")
 }
 
-fn accept_ready(listener: &TcpListener, core: &Arc<RuntimeCore>) -> Result<(), RuntimeError> {
+struct HandlerExitGuard {
+    core: Arc<RuntimeCore>,
+    lifecycle: LifecycleSender,
+}
+
+impl Drop for HandlerExitGuard {
+    fn drop(&mut self) {
+        self.core.handlers.mark_finished(thread::current().id());
+        self.lifecycle.send(LifecycleEvent::HandlerFinished);
+    }
+}
+
+fn accept_ready(
+    listener: &TcpListener,
+    core: &Arc<RuntimeCore>,
+    lifecycle: &LifecycleSender,
+    first_error: &mut Option<RuntimeError>,
+) -> Result<(), RuntimeError> {
     loop {
         match listener.accept() {
             Ok((stream, _)) => {
@@ -279,13 +297,34 @@ fn accept_ready(listener: &TcpListener, core: &Arc<RuntimeCore>) -> Result<(), R
                 }
                 let guard = core.raw_sockets.track(&stream)?;
                 let worker_core = core.clone();
+                let exit_core = core.clone();
+                let exit_lifecycle = lifecycle.clone();
                 let worker = thread::Builder::new()
                     .name("et-session-handler".to_owned())
                     .spawn(move || {
+                        let _exit = HandlerExitGuard {
+                            core: exit_core,
+                            lifecycle: exit_lifecycle,
+                        };
                         runtime_handler::handle(stream, worker_core, guard, pre_auth_guard)
                     });
                 match worker {
-                    Ok(worker) => core.handlers.push(worker)?,
+                    Ok(worker) => {
+                        if let Err(error) = core.handlers.push(worker) {
+                            match error {
+                                RuntimeError::WorkerPanicked(_) => {
+                                    // Record the panic for shutdown reporting,
+                                    // matching `LifecycleEvent::HandlerFinished`,
+                                    // without stopping the live TCP listener.
+                                    crate::diag::info(format!(
+                                        "reaped panicked session handler: {error}"
+                                    ));
+                                    first_error.get_or_insert(error);
+                                }
+                                other => return Err(other),
+                            }
+                        }
+                    }
                     Err(error) => {
                         // The closure is dropped here, releasing its socket and
                         // admission permit. Keep the listener supervised and

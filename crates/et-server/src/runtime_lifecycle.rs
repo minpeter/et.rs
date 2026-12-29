@@ -17,6 +17,8 @@ pub(crate) enum LifecycleEvent {
     TerminalDisconnected(RegistrationIdentity),
     /// A terminal re-registered a live PTY: its recovery grace needs sweeps.
     TerminalResumed,
+    /// A TCP session handler thread is exiting and ready to be reaped.
+    HandlerFinished,
     /// The runtime is shutting down: close the router this thread drives.
     #[cfg(unix)]
     StopRouter,
@@ -138,6 +140,14 @@ impl Lifecycle {
                 Ok(LifecycleEvent::TerminalResumed) => {
                     self.next_sweep.get_or_insert(now + SWEEP_INTERVAL);
                 }
+                Ok(LifecycleEvent::HandlerFinished) => {
+                    if let Err(error) = core.handlers.reap() {
+                        crate::diag::info(format!(
+                            "could not reap finished handler threads: {error}"
+                        ));
+                        self.first_error.get_or_insert(error);
+                    }
+                }
                 #[cfg(unix)]
                 Ok(LifecycleEvent::StopRouter) => self.router_stop = true,
                 Ok(LifecycleEvent::Shutdown) | Err(TryRecvError::Disconnected) => return true,
@@ -228,6 +238,10 @@ fn terminal_disconnected(
             ));
             first_error.get_or_insert(RuntimeError::SessionTable(error));
         }
+    }
+    if let Err(error) = core.handlers.reap() {
+        crate::diag::info(format!("could not reap finished handler threads: {error}"));
+        first_error.get_or_insert(error);
     }
     // The removed session and its replay queues are out of scope; now return
     // their freed allocator pages to the kernel.

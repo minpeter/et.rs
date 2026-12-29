@@ -3,6 +3,8 @@ use std::collections::VecDeque;
 #[cfg(unix)]
 use std::io::{self, IsTerminal, Read, Write};
 #[cfg(unix)]
+use std::os::fd::{AsFd, BorrowedFd};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 #[cfg(unix)]
 use std::time::{Duration, Instant};
@@ -133,6 +135,43 @@ pub(crate) fn redirected_input<R: std::io::Read + Send + 'static>(
     Ok(receiver)
 }
 
+/// Decide whether a `POLLNVAL` stdin descriptor should fall back to reading
+/// from `stdout` (EternalTerminal #947). On macOS, `et host </dev/tty` gives a
+/// `/dev/tty` stdin where `poll()` returns `POLLNVAL` immediately, spinning
+/// the event loop while `stdout` still points at the readable controlling PTY.
+#[cfg(unix)]
+fn should_fallback_to_stdout_input(
+    stdin_revents: PollFlags,
+    stdin_is_tty: bool,
+    stdout_is_tty: bool,
+    stdout_flags: rustix::fs::OFlags,
+) -> bool {
+    stdin_revents.contains(PollFlags::NVAL)
+        && stdin_is_tty
+        && stdout_is_tty
+        && (stdout_flags & rustix::fs::OFlags::ACCMODE) != rustix::fs::OFlags::WRONLY
+}
+
+#[cfg(unix)]
+pub(crate) fn probe_stdin_poll_fallback(stdin: BorrowedFd<'_>, stdout: BorrowedFd<'_>) -> bool {
+    if !(stdin.is_terminal() && stdout.is_terminal()) {
+        return false;
+    }
+    let mut probe = [PollFd::new(&stdin, PollFlags::IN)];
+    let zero = Timespec::default();
+    loop {
+        match poll(&mut probe, Some(&zero)) {
+            Ok(_) => break,
+            Err(error) if error == rustix::io::Errno::INTR => {}
+            Err(_) => return false,
+        }
+    }
+    let Ok(stdout_flags) = rustix::fs::fcntl_getfl(stdout) else {
+        return false;
+    };
+    should_fallback_to_stdout_input(probe[0].revents(), true, true, stdout_flags)
+}
+
 #[cfg(unix)]
 pub fn pump<F>(
     connection: &mut Connection,
@@ -145,6 +184,23 @@ pub fn pump<F>(
 where
     F: FnMut(&mut Connection) -> Result<ReconnectOutcome, ClientError>,
 {
+    if options.read_stdin && probe_stdin_poll_fallback(io::stdin().as_fd(), io::stdout().as_fd()) {
+        let fallback = rustix::io::dup(io::stdout())
+            .map(std::fs::File::from)
+            .map_err(|error| {
+                terminal_io("duplicating readable tty stdout for input", error.into())
+            })?;
+        return pump_with_stdin_mode(
+            connection,
+            wake,
+            options,
+            forwarder,
+            reconnect,
+            reconnect_input,
+            fallback,
+            true,
+        );
+    }
     pump_with_stdin_mode(
         connection,
         wake,
@@ -1029,8 +1085,10 @@ where
         }
         // IN|HUP still owns unread pipe bytes, possibly more than one input
         // chunk. Drain those on later turns, servicing pending writes first.
-        if !input.contains(PollFlags::IN) && input.intersects(PollFlags::HUP | PollFlags::ERR) {
-            if stdin_is_terminal {
+        // Also stop polling on NVAL so an invalid/closed stdin never spins.
+        match classify_stdin_poll_status(input, stdin_is_terminal, binary_stdio) {
+            StdinPollAction::KeepPolling => {}
+            StdinPollAction::CloseSession => {
                 finish_pending_recovering(
                     connection,
                     &mut reconnect,
@@ -1042,11 +1100,14 @@ where
                     .map_err(|error| terminal_io("stopping terminal output", error))?;
                 return Ok(remote_exit.finish_code());
             }
-            // Remove a closed pipe from poll to avoid a permanent HUP spin.
-            // Do not close the remote session or abandon a replay-owned frame;
-            // output, forwarding, recovery and keepalives still belong to it.
-            read_stdin = false;
-            input_eof_pending = binary_stdio;
+            StdinPollAction::DisableInput { send_eof } => {
+                // Remove a closed pipe, `-T` input, or unpollable (`POLLNVAL`)
+                // stdin from poll to avoid a permanent spin. Do not close the
+                // remote session or abandon a replay-owned frame; output,
+                // forwarding, recovery and keepalives still belong to it.
+                read_stdin = false;
+                input_eof_pending = send_eof;
+            }
         }
         let now = Instant::now();
         // Acknowledge by volume as well as probe on the idle deadline,
@@ -1090,6 +1151,41 @@ where
         }
         if producers_polled {
             local_turn = false;
+        }
+    }
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StdinPollAction {
+    KeepPolling,
+    DisableInput { send_eof: bool },
+    CloseSession,
+}
+
+/// Classify non-readable stdin poll status (`HUP` / `ERR` / `NVAL`).
+///
+/// `POLLNVAL` on a terminal stdin (such as macOS `/dev/tty` when stdout is not
+/// a readable TTY, EternalTerminal #947) and `-T` (`binary_stdio`) must stop
+/// polling stdin rather than terminating the session early and dropping remote
+/// output. Real terminal hangup/error in interactive PTY mode still closes the
+/// session.
+#[cfg(unix)]
+fn classify_stdin_poll_status(
+    revents: PollFlags,
+    stdin_is_terminal: bool,
+    binary_stdio: bool,
+) -> StdinPollAction {
+    if revents.contains(PollFlags::IN)
+        || !revents.intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL)
+    {
+        return StdinPollAction::KeepPolling;
+    }
+    if !binary_stdio && stdin_is_terminal && !revents.contains(PollFlags::NVAL) {
+        StdinPollAction::CloseSession
+    } else {
+        StdinPollAction::DisableInput {
+            send_eof: binary_stdio,
         }
     }
 }

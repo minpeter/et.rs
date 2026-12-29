@@ -20,11 +20,11 @@ Recorded 2026-08-21 from GitHub (`gh` / REST). Ledger classified 2026-10-14.
 | Baseline / latest release tag | [`et-v7.1.1`](https://github.com/MisterTea/EternalTerminal/releases/tag/et-v7.1.1) (moved from `et-v7.1.0` on 2026-10-30, from `et-v7.0.0` on 2026-10-28) |
 | Baseline / release commit | [`a8318ca4598756ca3c5f4711cce12a65faeff57d`](https://github.com/MisterTea/EternalTerminal/commit/a8318ca4598756ca3c5f4711cce12a65faeff57d) |
 | Default branch | `master` |
-| Pin tip (last classified) | [`559a381`](https://github.com/MisterTea/EternalTerminal/commit/559a381ed27c518762f37eda23f4b43dee28d871) (merge of #941 macOS CoreFoundation link, after #935 reconnectable X11 forwarding, #929 OpenSSH time strings, #925 RPM packaging, and #939 CI retries, reviewed 2026-12-06) |
+| Pin tip (last classified) | [`1475ffa`](https://github.com/MisterTea/EternalTerminal/commit/1475ffa0a8e28ed72758e64c39acba39e98c7510) (merge of #944 binary-safe `-T`/`-W` stdio, after #947 macOS `/dev/tty` `POLLNVAL` stdin fallback, #946 `BackedWriter`/handler-reap bounds, #943 keepalive, #942 router re-registration, #931 `etctl`, and #930 tmux `-CC` stale-latch guard, reviewed 2026-12-26) |
 | et.rs wire version | **protocol v6** (`PROTOCOL_VERSION = 6` in `crates/et-core/src/lib.rs`, README) |
 | ET wire version at this pin | still **protocol v6** (`PROTOCOL_VERSION = 6` in `src/base/Headers.hpp` on both `et-v7.1.1` and `master`) |
 
-The `et-v7.1.1` baseline contains `master` through `c3bd31b`. The reviewed tip is 55 commits later (`#914` through `#941`); those commits are classified below. The ledger keeps all commits classified between `et-v7.0.0` and `c3bd31b` as history; unclassified commits after the baseline would be drift. The product-parity ports below passed combined Linux verification: 824 tests passed, none failed, and two existing tests were ignored. Formatting, workspace clippy, Windows GNU/macOS ARM binary cross-checks, and release/AUR packaging checks passed. Real OpenSSH mux clients exercised the Rust master; no live C++ peer, native Windows/macOS runtime, or actual VS Code sleep cycle was tested in this port. `ported` covers the behavior described in each row, including its explicit limitations, not unrestricted product parity. Protocol remains v6.
+The `et-v7.1.1` baseline contains `master` through `c3bd31b`. The reviewed tip is 68 commits later (`#914` through `#947`); those commits are classified below. The ledger keeps all commits classified between `et-v7.0.0` and `c3bd31b` as history; unclassified commits after the baseline would be drift. The product-parity ports below passed combined Linux verification: 824 tests passed, none failed, and two existing tests were ignored. Formatting, workspace clippy, Windows GNU/macOS ARM binary cross-checks, and release/AUR packaging checks passed. Real OpenSSH mux clients exercised the Rust master; no live C++ peer, native Windows/macOS runtime, or actual VS Code sleep cycle was tested in this port. `ported` covers the behavior described in each row, including its explicit limitations, not unrestricted product parity. Protocol remains v6.
 
 ## Ledger (classified 2026-10-12)
 
@@ -1760,3 +1760,92 @@ on `ubuntu-latest`:
   permissions (`0400` in `0711` dir) and cleanup.
 
 No upstream commits through `559a381` remain in `backlog` or `porting`.
+
+## Ledger (classified 2026-12-26)
+
+Thirteen commits after [`559a381`](https://github.com/MisterTea/EternalTerminal/commit/559a381ed27c518762f37eda23f4b43dee28d871)
+(tracked by [#231](https://github.com/minpeter/et.rs/issues/231)).
+`et-v7.1.1` is still the latest release; `PROTOCOL_VERSION` stays **6** on
+`et-v7.1.1` and `master`. No wire or protobuf fields changed in this window.
+
+| sha | date | kind | status | note |
+| --- | --- | --- | --- | --- |
+| [`31e6147`](https://github.com/MisterTea/EternalTerminal/commit/31e61477b87b0b9e403301c2945a4c0b7a94ee5e) | 2026-12-07 | product | **ported** | #930 keep plain output in order under a stale tmux `-CC` latch |
+| [`3fc0d75`](https://github.com/MisterTea/EternalTerminal/commit/3fc0d7597fe58b6cdda873917c9f7f8bc81339d1) | 2026-12-08 | product | skip | #931 `etctl run` slow-start parked detection; et.rs does not ship `etctl` |
+| [`0f0b542`](https://github.com/MisterTea/EternalTerminal/commit/0f0b5421d9534c105564de7601a61594641cd124) | 2026-12-08 | product | skip | #942 exit terminal pump on superseded router registration; et.rs already equivalent |
+| [`1a24ec0`](https://github.com/MisterTea/EternalTerminal/commit/1a24ec0fcd9950d90c19ec097b83c835c827c4cf) | 2026-12-08 | product | skip | Merge #942 |
+| [`1e7a769`](https://github.com/MisterTea/EternalTerminal/commit/1e7a769061c4e7b7c51b9424c561a3d540cee365) | 2026-12-10 | product | skip | #943 do not reset client keepalive timer on outbound writes; et.rs already equivalent |
+| [`2a775e5`](https://github.com/MisterTea/EternalTerminal/commit/2a775e5913991d8565ec5abf4c1ce27602971ad5) | 2026-12-10 | product | skip | Merge #943 |
+| [`7e61e28`](https://github.com/MisterTea/EternalTerminal/commit/7e61e2883bfc891d322bcae10a4d850fca848e67) | 2026-12-10 | product | **ported** | #946 bound `BackedWriter` per-packet overhead and reap finished session handler threads on exit; port-forward EOF cleanup already equivalent |
+| [`ed08121`](https://github.com/MisterTea/EternalTerminal/commit/ed08121271e7ba2a66e860818dd97984b1de4510) | 2026-12-10 | ci | skip | #946 OpenWrt CI rootfs opkg cache |
+| [`5293928`](https://github.com/MisterTea/EternalTerminal/commit/5293928c1ea81f07554b848b73317662ccb68f7e) | 2026-12-10 | product | **ported** | #944 keep `-T`/`-W` stdio binary-safe (ported missed jumphost `no_pty` pipe-mode path) |
+| [`b415279`](https://github.com/MisterTea/EternalTerminal/commit/b41527931bdf96aab038967839c89fac8fda8769) | 2026-12-10 | product | skip | #944 client diagnostics to stderr; et.rs already equivalent |
+| [`a0fb11b`](https://github.com/MisterTea/EternalTerminal/commit/a0fb11b85decd85b75917eadb6998a4af1d639fe) | 2026-12-14 | product | **ported** | Merge #946 (`7e61e28` ported, `ed08121` CI skip) |
+| [`51b4398`](https://github.com/MisterTea/EternalTerminal/commit/51b43987ea848ecf99e076091bfd8cd030c5f490) | 2026-12-15 | product | **ported** | #947 macOS `/dev/tty` `POLLNVAL` stdin fallback to readable TTY `stdout` |
+| [`1475ffa`](https://github.com/MisterTea/EternalTerminal/commit/1475ffa0a8e28ed72758e64c39acba39e98c7510) | 2026-12-15 | product | **ported** | Merge #944 (`5293928` ported, `b415279` skip) |
+
+### #930, #944, #946, #947 (ported) and #931, #942, #943 (skip)
+
+- **#930** (`31e6147`, ported): `TerminalStream::promote_control` in
+  `crates/et-core/src/output_interrupt.rs` now checks
+  `self.tmux_cc_lines_are_control(bytes)` before promoting a chunk to the
+  control lane, keeping plain or blank lines in order under a stale tmux `-CC`
+  latch (including at line boundaries) while continuing to promote mid-line
+  continuations and `%begin .. %end/%error` response blocks. Pinned by
+  `keeps_plain_output_in_order_under_a_stale_tmux_cc_latch` and
+  `midline_tmux_cc_continuation_still_promotes_response_blocks`.
+- **#944** (`5293928`, ported; `b415279`, skip; merge `1475ffa`): client loops
+  and server `handle_new` already gated interrupt scanning on `!binary_stdio` /
+  `no_pty`, while `run_jumphost` in `crates/et-server/src/runtime_handler.rs`
+  created `ActiveSession::new` without passing `payload.no_pty`; ported via
+  `ActiveSession::new_with_pipe(..., payload.no_pty.unwrap_or(false))` and
+  pinned end-to-end through `run_jumphost` + `BridgeMode::Jumphost` by
+  `runtime_recovery_test::pipe_mode_jumphost_preserves_output_on_binary_interrupt_bytes`.
+  `b415279` (client diagnostics to stderr) is already equivalent in
+  `crates/et-bin/src/client.rs` (`eprintln!`) and `crates/et-cli/src/logging.rs`.
+- **#946** (`7e61e28`, ported; `ed08121`, skip; merge `a0fb11b`):
+  `BackedWriter` in `crates/et-core/src/backed_writer.rs` now charges
+  `PACKET_OVERHEAD_BYTES` per queued packet consistently across `backup_size`,
+  `disconnected_bytes`, `reserve_write`, and `has_capacity` so tiny-packet
+  floods cannot exceed the memory bound via allocator/header metadata
+  (`backup_size_accounts_for_per_packet_overhead`,
+  `has_capacity_matches_reserve_write_at_disconnect_buffer_boundary`),
+  and `HandlerExitGuard` + `LifecycleEvent::HandlerFinished` +
+  `HandlerThreads::reap` (`crates/et-server/src/runtime_state.rs`,
+  `runtime_lifecycle.rs`, `runtime_accept.rs`, `runtime.rs`) reap finished
+  session handler threads immediately on exit even on an idle server with no
+  new TCP connections or terminal disconnects
+  (`finished_handlers_are_reaped_without_new_connections`,
+  `handler_marked_finished_before_push_is_reaped_immediately`,
+  `finished_session_handler_is_reaped_on_idle_runtime`). Port-forward local
+  source EOF map cleanup was already equivalent in
+  `crates/et-net/src/forward_poll.rs::read_closed` and `forward_worker_state.rs`.
+  `ed08121` is OpenWrt CI caching only.
+- **#947** (`51b4398`, ported): `crates/et-bin/src/client_terminal_loop.rs`
+  and `crates/et-bin/src/client.rs` (`reconnect_wait_aborted`) probe `stdin`
+  with a zero-timeout `poll()`; when `POLLNVAL` is returned for a TTY `stdin`
+  alongside a readable TTY `stdout` (macOS `/dev/tty` behavior), the terminal
+  loop duplicates `stdout` via `rustix::io::dup` (preserving
+  `#![forbid(unsafe_code)]`) as the polled input descriptor, reconnect backoff
+  polls `stdout` (and sleeps remaining deadline on non-`IN`, EOF, or read/poll
+  errors), and the loop disables stdin polling on `PollFlags::NVAL` without
+  ending the session early when stdout is not a readable TTY (`local_session.rs`
+  mux/control input is outside this port's scope). Scope guards are pinned by
+  `client_terminal_loop_tests::stdin_pollnval_fallback_requires_readable_tty_stdout`,
+  `client_terminal_loop_tests::stdin_pollnval_on_terminal_disables_polling_without_ending_session`,
+  and `client::tests::reconnect_wait_sleeps_delay_when_input_closes`
+  (not executed on macOS in this Linux verification).
+- **#931** (`3fc0d75`, skip): `EtctlMain.cpp` (`etctl run`) only; et.rs does not
+  ship `etctl` (same skip as `#820`/`#929`).
+- **#942** (`0f0b542`, merge `1a24ec0`, skip): `Registry::register`
+  (`crates/et-server/src/registry.rs`) already refuses live duplicate ids
+  (`RegistrationError::Duplicate`, replacing only when `peer_closed` is true),
+  tracks a unique `RegistrationIdentity` per registration, and
+  `terminal_disconnected` detaches superseded sessions (`ActiveSession::detach`).
+- **#943** (`1e7a769`, merge `2a775e5`, skip): `KeepaliveClock`
+  (`crates/et-bin/src/keepalive_clock.rs`) already never resets the deadline on
+  outbound writes, calling `alive()` only on inbound packets and
+  `ReconnectOutcome::Recovered` (already pinned by
+  `silent_link_reconnects_two_intervals_after_the_last_packet_even_while_typing`).
+
+No upstream commits through `1475ffa` remain in `backlog` or `porting`.

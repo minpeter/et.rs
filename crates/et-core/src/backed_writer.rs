@@ -23,6 +23,29 @@ pub const DISCONNECT_BUFFER_BYTES: i64 = 64 * 1024 * 1024;
 pub const MAX_RECOVERY_BACKUP_BYTES: i64 = 76 * 1024 * 1024;
 pub const MAX_BACKUP_PACKETS: usize = 262_144;
 pub const MAX_DISCONNECT_PACKETS: usize = 262_144;
+/// Per-packet container overhead (`Vec<u8>` header + `Arc` pointer) included
+/// in `backup_size` and `disconnected_bytes` accounting (EternalTerminal #946)
+/// so tiny-packet floods cannot pin unbounded heap overhead under the 64 MiB
+/// byte cap.
+pub const PACKET_OVERHEAD_BYTES: i64 =
+    (std::mem::size_of::<Vec<u8>>() + std::mem::size_of::<std::sync::Arc<Vec<u8>>>()) as i64;
+
+/// Total memory bytes accounted for a queued packet with `payload_len` bytes:
+/// 2-byte inner header + payload + AEAD MAC + per-packet container overhead.
+fn entry_bytes_for_payload(payload_len: i64) -> Option<i64> {
+    if payload_len < 0 {
+        return None;
+    }
+    payload_len
+        .checked_add((2 + MAC_LEN) as i64)?
+        .checked_add(PACKET_OVERHEAD_BYTES)
+}
+
+/// Total memory bytes accounted for a stored `backup` frame (which has a
+/// 4-byte length prefix in addition to its encrypted wire length).
+fn frame_memory_bytes(frame: &[u8]) -> i64 {
+    (frame.len() - 4) as i64 + PACKET_OVERHEAD_BYTES
+}
 /// Acknowledged replay history kept while connected. Packets the peer has
 /// not acknowledged are never trimmed by this cap, only by
 /// [`MAX_BACKUP_BYTES`] / [`MAX_BACKUP_PACKETS`].
@@ -142,22 +165,24 @@ impl BackedWriter {
         }
     }
 
+    fn has_entry_capacity(&self, entry_bytes: i64) -> bool {
+        self.connected
+            || (self
+                .disconnected_bytes
+                .checked_add(entry_bytes)
+                .is_some_and(|total| total <= DISCONNECT_BUFFER_BYTES)
+                && self.disconnected_packets < MAX_DISCONNECT_PACKETS
+                && self
+                    .backup_size
+                    .checked_add(entry_bytes)
+                    .is_some_and(|total| total <= MAX_RECOVERY_BACKUP_BYTES))
+    }
+
     pub fn reserve_write(&mut self, header: u8, payload_len: usize) -> Option<ReservedWrite> {
-        let packet_len = 2 + payload_len;
-        let wire_len = i64::try_from(packet_len + MAC_LEN).unwrap_or(i64::MAX);
-        let disconnected_fits = i64::try_from(packet_len)
+        let entry_bytes = i64::try_from(payload_len)
             .ok()
-            .and_then(|length| self.disconnected_bytes.checked_add(length))
-            .is_some_and(|total| total <= DISCONNECT_BUFFER_BYTES);
-        let recovery_fits = self
-            .backup_size
-            .checked_add(wire_len)
-            .is_some_and(|total| total <= MAX_RECOVERY_BACKUP_BYTES);
-        if !self.connected
-            && (!disconnected_fits
-                || self.disconnected_packets >= MAX_DISCONNECT_PACKETS
-                || !recovery_fits)
-        {
+            .and_then(entry_bytes_for_payload);
+        if !self.connected && !entry_bytes.is_some_and(|bytes| self.has_entry_capacity(bytes)) {
             return None;
         }
         let packet_wire_len = 2 + payload_len + MAC_LEN;
@@ -180,17 +205,18 @@ impl BackedWriter {
         frame: std::sync::Arc<Vec<u8>>,
     ) -> WriterOutcome {
         let packet_wire_len = reserved.packet_wire_len;
+        let entry_bytes = packet_wire_len as i64 + PACKET_OVERHEAD_BYTES;
         self.unacknowledged_bytes += packet_wire_len as i64;
         if !self.connected {
             self.backup.push_front(frame);
-            self.backup_size += packet_wire_len as i64;
+            self.backup_size += entry_bytes;
             self.sequence += 1;
-            self.disconnected_bytes += packet_wire_len as i64;
+            self.disconnected_bytes += entry_bytes;
             self.disconnected_packets += 1;
             return WriterOutcome::BufferedOnly;
         }
         self.backup.push_front(std::sync::Arc::clone(&frame));
-        self.backup_size += packet_wire_len as i64;
+        self.backup_size += entry_bytes;
         self.sequence += 1;
         // Trim acknowledged history to the connected caps; unacknowledged
         // packets (all of them for a peer that never acknowledges) may still
@@ -205,13 +231,13 @@ impl BackedWriter {
             let Some(old) = self.backup.pop_back() else {
                 break;
             };
-            self.backup_size -= (old.len() - 4) as i64;
+            self.backup_size -= frame_memory_bytes(&old);
         }
         while self.backup_size > MAX_BACKUP_BYTES || self.backup.len() > MAX_BACKUP_PACKETS {
             let Some(old) = self.backup.pop_back() else {
                 break;
             };
-            self.backup_size -= (old.len() - 4) as i64;
+            self.backup_size -= frame_memory_bytes(&old);
         }
         self.release_slack_capacity();
         WriterOutcome::Send(frame)
@@ -289,7 +315,7 @@ impl BackedWriter {
         }
         while self.backup.len() > keep {
             if let Some(old) = self.backup.pop_back() {
-                self.backup_size -= (old.len() - 4) as i64;
+                self.backup_size -= frame_memory_bytes(&old);
             }
         }
         self.release_slack_capacity();
@@ -323,7 +349,7 @@ impl BackedWriter {
             let Some(old) = self.backup.pop_back() else {
                 break;
             };
-            self.backup_size -= (old.len() - 4) as i64;
+            self.backup_size -= frame_memory_bytes(&old);
         }
         self.release_slack_capacity();
     }
@@ -348,15 +374,8 @@ impl BackedWriter {
 
     pub fn has_capacity(&self, bytes: i64) -> bool {
         self.connected
-            || (self
-                .disconnected_bytes
-                .checked_add(bytes)
-                .is_some_and(|total| total <= DISCONNECT_BUFFER_BYTES)
-                && self.disconnected_packets < MAX_DISCONNECT_PACKETS
-                && self
-                    .backup_size
-                    .checked_add(bytes)
-                    .is_some_and(|total| total <= MAX_RECOVERY_BACKUP_BYTES))
+            || entry_bytes_for_payload(bytes)
+                .is_some_and(|entry_bytes| self.has_entry_capacity(entry_bytes))
     }
 
     pub fn sequence(&self) -> i64 {
@@ -651,5 +670,77 @@ mod tests {
             w.write_packet(0, b"y").unwrap(),
             WriterOutcome::Send(_)
         ));
+    }
+
+    #[test]
+    fn backup_size_accounts_for_per_packet_overhead() {
+        // Upstream #946: backup byte accounting includes per-packet container
+        // overhead, and stays balanced across acknowledge/eviction cycles.
+        let mut w = writer(true);
+        let wire_len = (2 + 1 + MAC_LEN) as i64;
+        for _ in 0..10 {
+            w.write_packet(0, b"x").unwrap();
+        }
+        assert_eq!(w.backup_size, 10 * (wire_len + PACKET_OVERHEAD_BYTES));
+        w.acknowledge(w.sequence());
+        assert_eq!(w.backup_size, 10 * (wire_len + PACKET_OVERHEAD_BYTES));
+        // Writing enough tiny packets to push past the slack trims cleanly
+        // without underflowing or drifting `backup_size`.
+        let total = ACK_RETAIN_SLACK_PACKETS + 50;
+        for _ in 10..total {
+            w.write_packet(0, b"x").unwrap();
+        }
+        w.acknowledge(w.sequence());
+        assert_eq!(
+            w.backup_size,
+            ACK_RETAIN_SLACK_PACKETS as i64 * (wire_len + PACKET_OVERHEAD_BYTES)
+        );
+    }
+
+    #[test]
+    fn has_capacity_matches_reserve_write_at_disconnect_buffer_boundary() {
+        let mut w = writer(false);
+        let per_packet_overhead = entry_bytes_for_payload(0).unwrap();
+        assert_eq!(
+            per_packet_overhead,
+            (2 + MAC_LEN) as i64 + PACKET_OVERHEAD_BYTES
+        );
+
+        // Fill `disconnected_bytes` in three chunks plus a remainder so that
+        // exactly one empty packet (`per_packet_overhead`) still fits.
+        let chunk = vec![0u8; 20 * 1024 * 1024];
+        for _ in 0..3 {
+            assert!(w.has_capacity(chunk.len() as i64));
+            assert_eq!(
+                w.write_packet(0, &chunk).unwrap(),
+                WriterOutcome::BufferedOnly
+            );
+        }
+        let target_before_last = DISCONNECT_BUFFER_BYTES - per_packet_overhead;
+        let remainder_payload_len =
+            (target_before_last - w.disconnected_bytes - per_packet_overhead) as usize;
+        assert!(w.has_capacity(remainder_payload_len as i64));
+        assert_eq!(
+            w.write_packet(0, &vec![0u8; remainder_payload_len])
+                .unwrap(),
+            WriterOutcome::BufferedOnly
+        );
+        assert_eq!(w.disconnected_bytes, target_before_last);
+        assert_eq!(w.backup_size, target_before_last);
+
+        // 1 payload byte exceeds the boundary once framing + MAC + overhead are
+        // included; both `has_capacity` and `reserve_write` must agree.
+        assert!(!w.has_capacity(1));
+        assert_eq!(w.write_packet(0, b"x").unwrap(), WriterOutcome::Skipped);
+
+        // An empty packet fits the exact remaining overhead budget.
+        assert!(w.has_capacity(0));
+        assert_eq!(w.write_packet(0, b"").unwrap(), WriterOutcome::BufferedOnly);
+        assert_eq!(w.disconnected_bytes, DISCONNECT_BUFFER_BYTES);
+        assert_eq!(w.backup_size, DISCONNECT_BUFFER_BYTES);
+
+        // Now even an empty packet is rejected by both `has_capacity` and `write_packet`.
+        assert!(!w.has_capacity(0));
+        assert_eq!(w.write_packet(0, b"").unwrap(), WriterOutcome::Skipped);
     }
 }

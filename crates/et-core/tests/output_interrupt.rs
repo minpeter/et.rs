@@ -352,3 +352,47 @@ fn a_plain_exit_line_does_not_enter_tmux_control_mode() {
     assert_eq!(queue.flush_terminal_on_interrupt(), flood.len());
     assert!(drain(&mut queue).is_empty());
 }
+
+#[test]
+fn keeps_plain_output_in_order_under_a_stale_tmux_cc_latch() {
+    // Upstream #930: a shell printing `%end 1 1 0\n` arms the tmux -CC latch,
+    // after which plain output containing blank lines or `%` lines must not be
+    // reordered by control promotion.
+    let mut stream = TerminalStream::default();
+    stream.observe(b"%end 1 1 0\n");
+
+    let log = b"     Running unittests src/lib.rs\n\nrunning 2 tests\ntest a ... ok\n%done\n\ntest result: ok\n\n     Running tests/it.rs\n";
+    assert_eq!(stream.promote_control(log), None);
+    // Even a single leading plain or blank line followed by a `%` line at a
+    // line boundary must not be reordered under a stale latch.
+    assert_eq!(stream.promote_control(b"plain output line\n%done\n"), None);
+    assert_eq!(stream.promote_control(b"\n%done\n"), None);
+
+    let mut queue = queue();
+    queue.push(terminal(b"%end 1 1 0\n")).unwrap();
+    assert!(queue.pop().is_some());
+
+    // Push past `FLUSH_THRESHOLD` (64 KiB) so `promote_terminal_control`
+    // actually runs on the queued backlog and verifies that `%done` / blank
+    // lines are not reordered ahead of plain output.
+    let flood = format!(
+        "     Running unittests src/lib.rs\n\nrunning 2 tests\n{}\ntest a ... ok\n%done\n\ntest result: ok\n\n     Running tests/it.rs\n",
+        "x".repeat(70 * 1024)
+    );
+    assert!(flood.len() > et_core::output_interrupt::FLUSH_THRESHOLD);
+    let split = 40 * 1024;
+    queue.push(terminal(&flood.as_bytes()[..split])).unwrap();
+    queue.push(terminal(&flood.as_bytes()[split..])).unwrap();
+    assert_eq!(drain(&mut queue), flood.as_bytes());
+}
+
+#[test]
+fn midline_tmux_cc_continuation_still_promotes_response_blocks() {
+    let mut stream = TerminalStream::default();
+    stream.observe(b"%output %0 partial");
+    let chunk = b" rest\n%output %0 flood\n%begin 1 2\nplain body\n%end 1 2\n";
+    assert_eq!(
+        stream.promote_control(chunk).as_deref(),
+        Some(b" rest\n%begin 1 2\nplain body\n%end 1 2\n%output %0 flood\n".as_slice())
+    );
+}

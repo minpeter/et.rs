@@ -183,7 +183,7 @@ jobs:
           name: windows-runtime-${{ github.sha }}
           path: windows-runtime-artifact/
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 7
 
       - name: Exercise native HTM transport and panes
         run: cargo test -p et-htm -- --test-threads=1 --nocapture
